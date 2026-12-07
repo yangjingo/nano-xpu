@@ -1,0 +1,148 @@
+# RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
+
+- 方案状态：草案，待评审。
+- 实施状态：未实现本 RFC 新机制；现有 CLI、CPU 验证和 PD 契约保持原状态。
+- 验证状态：本 RFC 的代码预算、设备及 Agent 对照实验均未执行。
+- 作者 / 维护人：根据项目讨论整理；维护人待确认。
+- 创建 / 更新日期：2026-12-07。
+- 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
+- 关联：[Roadmap](../roadmap.md)、[RFC-0001](0001-serve-qwen-colocated.md)、[RFC-0002](0002-router-oneclick-pd.md)、[Synapse 图文调研 PR #26](https://github.com/yangjingo/Synapse/pull/26)。
+- 反馈对象：项目维护者；重点确认代码预算统计范围、插件边界、变更控制与设备验收顺序。
+
+## 1. 摘要
+
+Nano-XPU 的首要目标是使 Agent 能低成本理解、修改、验证和持续演进推理系统。易用性与第一方核心生产代码不超过 10,000 行是硬约束。PD、EPD、AFD、跨代际和跨厂商适配是检验这些目标的场景。本文提出轻量的架构扩展点、Vendor Plugin 与独立优化循环；不要求本轮实现通用热更新或任意计算图编排。
+
+## 2. 背景、现状与问题
+
+当前文本 PD 设计通过 StageEngine 进行 Prefill/Decode 角色控制，通过 KVDescriptor 描述 KV，通过 KVConnector 传输，并由 LeaseTable 保证资源生命周期。真实 NIXL/P/D 和设备验证仍受既有 RFC 门槛约束。若直接为每种架构和每种硬件复制执行路径，核心复杂度将随组合增长。
+
+| 已核查事实 | 基线证据 | 影响 |
+| --- | --- | --- |
+| 调度决策与 Block 操作在 Scheduler 中关联 | [scheduler.py](https://github.com/yangjingo/nano-xpu/blob/69b7f92b3e5bc37042add731ee172883c5c8e204/nanoxpu/engine/scheduler.py) | 先分离决策与资源操作，避免为每个实验修改账本。 |
+| ModelRunner 管理 CUDA、NCCL、模型和 Graph | [model_runner.py](https://github.com/yangjingo/nano-xpu/blob/69b7f92b3e5bc37042add731ee172883c5c8e204/nanoxpu/engine/model_runner.py) | 逐步明确平台、执行逻辑和资源所有权。 |
+| StageEngine 只接受 P/D，要求 TP=1 | [stage_engine.py](https://github.com/yangjingo/nano-xpu/blob/69b7f92b3e5bc37042add731ee172883c5c8e204/nanoxpu/engine/stage_engine.py) | EPD 新增 E→P 契约；AFD 不能仅新增角色。 |
+| KVConnector 已定义可见性与 fence | [connector.py](https://github.com/yangjingo/nano-xpu/blob/69b7f92b3e5bc37042add731ee172883c5c8e204/nanoxpu/kv/connector.py) | Feature/Activation 可复用传输安全机制，不能复用数据语义。 |
+
+## 3. 目标、非目标与约束
+
+1. Agent First：组件、契约、结构化诊断和独立验收允许 Agent 完成局部变更。
+2. Keep It Nano：核心第一方生产代码 ≤10,000 LoC；代码预算纳入 CI。
+3. Easy by Default：同一 CLI、声明式配置、部署预检和可读错误供人和 Agent 使用。
+4. Vendor over Reinvention：优先复用外部算子库和硬件专项优化，不把设备判断扩散至核心。
+5. Built to Evolve：建立可复现基线；先独立实例验证，后按实测瓶颈引入受限热更新。
+
+非目标：本轮不复制 RSInfer 微内核，不实现全量动态热加载，不承诺完整 EPD/AFD 或跨厂商数据面，不修改既有 RFC 的设备 Gate，不保证性能领先。
+
+LoC 统计拟用固定版本 cloc，对所有第一方生产源码（Python/C++/CUDA 等）、CLI、控制面、构建/插件胶水与第一方专项实现计入，测试、文档、生成文件和真正独立维护的第三方库不计入。禁止靠目录移动、压缩格式或拆仓规避。先建立实际基线与可审计文件清单；若超预算，先减复杂度，不能默认为已有余量。具体统计脚本与范围需维护者确认。
+
+## 4. 设计方案
+
+### 4.1 职责与完整流程
+
+核心定义请求、资源、调度和通信语义；架构扩展点定义执行边界；Vendor 扩展点提供具体设备实现；外部 Agent 负责优化闭环。
+
+```mermaid
+flowchart TD
+    A[External Agent] -->|inspect / plan| C[CLI and Control]
+    C --> K[Core: contracts and state]
+    K --> S[Architecture extensions]
+    K --> V[Vendor extensions]
+    S --> E[Stage or Layer execution]
+    V --> H[Platform / Operator / Strategy]
+    A --> Q[Independent verification]
+    Q -->|accepted evidence| A
+```
+
+EPD：先建立多模态合部基线。Encoder 产生 embedding 及模型所需的位置信息，FeatureDescriptor 标识布局、请求与 generation，FeatureConnector 使 P 侧获得计算可见的数据。P 侧执行模型融合输入，依照 RFC-0002 向 D 侧交接 KV。Feature 资源仅在消费或明确 fence 后回收。E+PD 和 E/P/D 均需能力校验；纯文本不调用 Encoder。
+
+AFD：先在现有 Qwen3DecoderLayer 内把 FFN 调用提取为本地执行器，再增加 RemoteFFN。A 侧保留 Attention、KV、LayerNorm、residual 与模型层序，F 侧加载所需 FFN 权重并返回 activation。每次传输绑定 request/batch、step、layer、microbatch、generation；响应匹配后 A 才进入下一层。首版同步 Dense，后续异步流水线与 MoE 需要单独验收。
+
+硬件：Plugin 通过显式配置和能力声明选择 Platform、Operator、Communication、Graph 与 Strategy；Core 校验形状、格式、设备能力和生命周期。Vendor 的高性能实现通过版本固定的 wheel/submodule 引入。第一方适配计入 LoC。独立的架构插件和硬件插件仅为设计边界，不要求第一版新增通用插件框架。
+
+### 4.2 接口与代码落点
+
+| 路径 / 符号 | 调用方与时机 | 输入 / 输出及校验 | 前置 / 后置条件 |
+| --- | --- | --- | --- |
+| engine/scheduler.py（已有）；Policy Protocol（拟议） | Scheduler 每步 | immutable snapshot → decision；预算/序列校验 | Policy 不直接修改 Block/Lease |
+| engine/stage_engine.py（已有）；EncoderStage（拟议） | Router 选定 E | media → FeatureDescriptor | 绑定模型/processor/generation |
+| kv/connector.py（已有）；独立 Feature/Activation 契约（拟议） | 消费方传输 | 类型化 descriptor 与 handle | wait_compute_visible 成功才能计算 |
+| models/qwen3.py（已有）；FFNExecutor（拟议） | DecoderLayer | layer/step/context + hidden → hidden | 返回匹配请求和 generation；禁止错层消费 |
+| Platform/Backend Registry（拟议） | Worker 初始化 | capability/profile → implementation | 不支持组合显式拒绝 |
+| deployment/planner.py（已有）；inspect/doctor/verify（拟议） | 启动前与运行时 | 配置/结构化结果 | 无设备时不能伪造推理结果 |
+
+保留现有 `nano-xpu serve plan -f cluster.yaml` 与 `serve -f cluster.yaml`。新命令先定义 JSON schema 和退出码，不承诺已经可用；任何配置格式调整应保证现有配置兼容或提供明确迁移。
+
+### 4.3 状态、资源与失败处理
+
+| 场景 | 对外行为 | 资源处理 | 恢复条件 |
+| --- | --- | --- | --- |
+| 插件缺失、能力或版本不匹配 | plan/doctor 拒绝 | 不启动候选 | 安装匹配版本并重新预检 |
+| Feature/KV/Activation 超时 | 返回失败或停止受影响批次 | 不凭超时释放；保留或 quarantine | 正向 fence 证明无访问 |
+| Graph、layout 或权重不兼容 | 拒绝局部替换 | 排空、重建或重启 | 独立正确性验证通过 |
+| Agent 候选失败 | 不提升基线 | 保留原基线；停止候选实例 | 独立验收后才提升 |
+| 代码预算超限 | CI Gate 失败（拟议） | 不降低验收标准 | 删除冗余或缩小设计 |
+
+### 4.4 设计与实现差异
+
+本 RFC 为新提案，未实施上述接口和 Gate；既有 PD 契约以 RFC-0002 为准。CPU 测试与真实设备验证结果仍在 [testing.md](../testing.md) 中维护。
+
+## 5. 备选方案与取舍
+
+| 方案 | 收益 | 代价与决定 |
+| --- | --- | --- |
+| 直接在 Core 增加架构/硬件分支 | 首次开发可能较快 | 组合增长导致复杂度扩散，不作为长期方式 |
+| 完整复制 RSInfer Microkernel | 支持统一热更新与事务 | 机制体积、故障边界与验证成本较高，暂缓 |
+| 明确 Protocol/Registry + 隔离候选 | 局部开发、独立验证、易于回退 | 仍有冷启动成本，当前采用 |
+| 外部 Vendor Library | 复用性能和设备经验 | 需要固定版本、许可证和能力验证，采用 |
+
+## 6. 实施拆分与依赖
+
+| 任务 | 交付 | 依赖 | 完成条件 |
+| --- | --- | --- | --- |
+| T3-01 | 实际 LoC 基线、清单及 CI Gate | 无 | 固定统计口径、超限失败；当前超限则列重构计划 |
+| T3-02 | AGENTS 入口、模块契约与 JSON inspect/doctor | T3-01 | 无设备可查架构，缺设备明确失败 |
+| T3-03 | Policy 与状态边界、Reference 回放 | T3-01 | 原调度回归通过；非法决策不改变状态 |
+| T3-04 | Platform/Vendor 最小接口与版本锁 | T3-01 | 原 CUDA 路径保持行为；独立插件可测 |
+| T3-05 | 完成现有 Qwen/PD 设备 Gate | RFC-0001/0002 | 原有验收通过 |
+| T3-06 | EPD 合部基线、Feature 契约及 E/P/D | T3-04/05 | CPU 协议 + 真实多模态设备对照 |
+| T3-07 | Dense AFD 与独立权重加载 | T3-03/04；CUDA 合部通过 | 逐层及端到端数值对照 |
+| T3-08 | 实验 Identity、独立评测与优化记录 | T3-01/02 | 固定基线、候选、结果和失败记录 |
+| T3-09 | 受限热更新 spike | T3-08；实测重启瓶颈 | 资源与 Graph 失效验证；不满足则继续冷启动 |
+
+T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE 和跨厂商快速路径另行 RFC。
+
+## 7. 验证设计与实际结果
+
+| 用例 | 前置 / 操作 | 判定 | 状态 |
+| --- | --- | --- | --- |
+| TC-01 LoC | 固定工具、统计基线与候选；注入超限变更 | 计数可复现、超限拒绝 | 未执行 |
+| TC-02 Policy | CPU replay、非法决定、preemption | 合法行为一致；非法无状态副作用 | 未执行 |
+| TC-03 EPD | 固定多模态模型、媒体和 tokenizer；合部对比分离 | embedding/logits/output 按预设容差；取消不泄漏 | 未执行 |
+| TC-04 AFD | 固定 Qwen3 Dense；本地 FFN 对比远端 | 层输出和 residual 正确；错代/错层拒绝 | 未执行 |
+| TC-05 Vendor | 固定设备及依赖；对照 Reference | 能力预检、数值正确和真实设备运行 | 未执行 |
+| TC-06 Evolution | 固定 Agent/预算/任务/验收；多轮候选 | 记录 tokens、文件数、LoC、时间、GPU hours、独立通过率 | 未执行 |
+| TC-07 Failure | 注入传输超时、迟到完成、重启 | 不提前释放；候选失败不污染基线 | 未执行 |
+
+性能实验固定模型、设备、输入、并发、预热、重复次数和统计口径；独立验收同时观察 TTFT、TPOT、goodput 与正确性。先分别测首次开发和重复优化，再判断热更新是否值得；无数据不宣称优于 vLLM/DeepInfer/RSInfer。
+
+## 8. 反串讲与未决问题
+
+一个 Agent 新增 EPD 时，先用合部多模态输出建立 Golden，再修改 Encoder/Feature/Planner，不需要重写 P→D KV 协议。下一轮 Agent 只优化 Encoder batching，使用独立候选验证收益。如果改动触及 embedding 格式或模型身份，就不能假设旧缓存可复用。AFD 的通信在每层发生，不能直接套用 EPD 一次性交接的调度方式。
+
+为什么有效：有限契约降低修改范围，独立评测约束结果。什么时候无效：新能力需要改变已有协议、设备能力不足或核心接口假设不成立。代价：抽象与测试本身需要维护；过度抽象会违反 10K 目标。证伪：同口径任务中 Agent 成本未下降、核心膨胀或设备正确性无法维持。
+
+待决：实际 LoC 与预算余量、最小插件接口粒度、跨设备容差、真正的 NIXL/Mooncake 支持、何时值得引入在线变更。暂不解决通用微内核、任意模型支持和完整生产多机 AFD。
+
+## 9. 评审结论与交付回填
+
+方案待评审；无本 RFC 生产代码修改；未执行 LoC、CI、GPU/NPU 或 Agent benchmark。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
+
+## 10. 参考资料
+
+- [Synapse 调研与图稿 PR](https://github.com/yangjingo/Synapse/pull/26)
+- [vLLM Hardware Plugin RFC](https://github.com/vllm-project/vllm/issues/11162) 与 [AFD Plugin](https://github.com/vllm-project/afd-plugin)
+- [DeepInfer Platform](https://github.com/deepseek-ai/DeepInfer/blob/main/deepinfer/platform.py) 与 [Vendor build](https://github.com/deepseek-ai/DeepInfer/blob/main/scripts/build_vendor.sh)
+- [RSInfer](https://github.com/open-agent-infra/RSInfer) 与 [HiCache 演进记录](https://github.com/open-agent-infra/RSInfer/blob/master/doc/rsi/2026-11-27-hicache-on-a-live-engine.md)
+
+外部资料用于设计参考，链接未全部固定到 commit；本文不以它们声称 Nano-XPU 已有对应功能。

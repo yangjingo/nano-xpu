@@ -4,14 +4,19 @@
 
 # Nano-XPU
 
-**A lightweight LLM inference runtime, evolving toward heterogeneous, stage-disaggregated serving.**
+**Agent-Native. Under 10K Lines (design budget). Built to Evolve.**
 
 Nano-XPU is a lightweight LLM inference runtime forked from
-[nano-vllm](https://github.com/GeeeekExplorer/nano-vllm). It keeps a compact,
-readable codebase for fast offline inference **today**, and is evolving toward
-**heterogeneous serving** — letting accelerators from different vendors and
-hardware generations collaboratively serve one model through stage-disaggregated
-architectures such as PD, EPD, and AFD.
+[nano-vllm](https://github.com/GeeeekExplorer/nano-vllm), designed to make
+inference systems easy for agents and humans to understand, modify, verify,
+and continuously improve.
+
+Our design priorities are Agent First, Keep It Nano (a hard target of at most
+10,000 lines of first-party production code), Easy by Default, and Vendor over
+Reinvention. PD, EPD, AFD and heterogeneous hardware are research scenarios
+for validating architectural evolvability. The target and proposed verification
+gates are described in [RFC-0003](docs/rfcs/0003-agent-native-evolution.md); the current code size has not yet
+been audited against the budget.
 
 > 🚧 Cross-vendor / cross-generation disaggregation (PD · EPD · AFD) is on the
 > roadmap, not yet implemented. The current release ships the nano-vllm
@@ -81,9 +86,11 @@ See `bench.py` for the benchmark script.
 
 ## Roadmap
 
-Nano-XPU is heading toward heterogeneous, stage-disaggregated serving. The
-following directions are **planned** (not yet implemented) and welcome
-contributions:
+Nano-XPU prioritizes agent-friendly, verifiable evolution. The proposed
+evolution track introduces explicit component contracts, structured inspection,
+independent experiments, a code-budget gate, and hardware-specific Vendor
+extensions. The following architecture and hardware research directions remain
+**planned** (not yet implemented) and welcome contributions:
 
 - **Cross-vendor acceleration** — coordinate NVIDIA GPUs, Ascend NPUs, and other
   AI accelerators within one inference pipeline.

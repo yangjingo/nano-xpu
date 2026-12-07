@@ -47,5 +47,6 @@ RFC（Request for Comments，征求意见稿）用于在实现前讨论问题、
 
 - [RFC-0001：nano-xpu serve 服务化与切分支持](0001-serve-qwen-colocated.md)
 - [RFC-0002：router 与一键部署](0002-router-oneclick-pd.md)
+- [RFC-0003：Agent-Native 与持续演进](0003-agent-native-evolution.md)
 - [CPU 验证指南与结果](../testing.md)
 - [部署操作与验收边界](../deployment.md)

@@ -1,18 +1,17 @@
 # Nano-XPU Roadmap
 
-> **面向跨代际、跨厂商加速器与阶段解耦的大模型异构推理运行时。**
+> **面向 Agent 自主开发、持续修改、独立验证与架构演进的轻量级推理运行时。**
 
-Nano-XPU 基于 [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) 演进。项目不追求一开始完整替代 vLLM 或 SGLang，而是优先形成一个：
+项目首要设计目标是 Agent 友好、持续迭代与易用性。第一方核心生产代码不超过 10,000 行是硬约束；当前实际代码量尚未按拟议口径核验。PD、EPD、AFD、跨代际和跨厂商硬件是验证场景。完整提案见 [RFC-0003](rfcs/0003-agent-native-evolution.md)。
 
-- 架构清晰、易于理解和修改；
-- 最大程度复用社区已有算子与后端；
-- 能真实跑通 Ascend A2/A3 和跨厂商 PD；
-- 数据协议可验证、后端可扩展；
-- 适合作为异构推理研究与工程验证底座；
+| 优先级 | 设计方向 | 验收依据 |
+| --- | --- | --- |
+| P0 | Agent First / Keep It Nano / Easy by Default | 局部变更、可执行契约、10K 预算、统一 CLI |
+| P1 | 可组合与可持续演进 | Policy/State 解耦、独立实验、证据及 Vendor 扩展点 |
+| P2 | 架构与硬件验证 | PD、EPD、AFD、同平台至跨厂商设备 Gate |
+| P3 | 持续性能优化 | 固定基线、正确性与性能评测；必要时引入受限热更新 |
 
-的轻量级推理运行时。
-
-> 核心工程原则：**Nano-XPU 先成为社区算子的集成器与异构运行时，再成为性能算子的创新者。**
+核心演进主线：建立代码预算与可观测入口 → 明确组件与状态边界 → 独立评测与优化记录 → 按实测收益引入局部在线变更。架构验证主线保留原有合部 → PD → EPD → AFD 以及同代 → 跨代 → 跨厂商路径；两条主线并行，不改变既有设备 Gate。第三方算子通过固定版本 Vendor 库引入，第一方适配胶水仍计入预算。
 
 ### 当前优先交付：Server 拉起 Qwen P/D 合部服务
 
@@ -30,9 +29,9 @@ Nano-XPU 基于 [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) 演进�
 
 ## 1. 项目定位
 
-> **让不同代际、不同厂商的 AI 加速器，在最适合的推理阶段协同工作。**
+> **让 Agent 以最小必要的系统复杂度持续推进推理架构。**
 
-项目重点不是"同一套代码分别运行在不同设备"，而是让不同硬件池共同完成同一个模型请求：
+异构研究方向仍然关注让不同硬件池共同完成同一个模型请求，例如：
 
 ```text
 Ascend A3 Prefill → Ascend A2 Decode
@@ -40,7 +39,7 @@ RTX 5090   Prefill → Ascend A2 Decode      （正确性与协议验证 Case）
 NVIDIA     Encoder → Ascend Prefill → Ascend Decode
 ```
 
-当前优先级：
+阶段解耦验证顺序：
 
 ```text
 PD → EPD → AFD
