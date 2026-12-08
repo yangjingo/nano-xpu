@@ -6,7 +6,7 @@
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-07 / 2026-12-08。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
-- 关联：[Roadmap](../roadmap.md)、[RFC-0001](0001-serve-qwen-colocated.md)、[RFC-0002](0002-router-oneclick-pd.md)、[Synapse 图文调研 PR #26](https://github.com/yangjingo/Synapse/pull/26)。
+- 关联：[Roadmap](../roadmap.md)、[RFC-0001](0001-serve-qwen-colocated.md)、[RFC-0002](0002-router-oneclick-pd.md)、[RFC-0004](0004-composable-kv-data-plane.md)、[RFC-0005](0005-composable-execution-plane.md)、[Synapse 图文调研 PR #26](https://github.com/yangjingo/Synapse/pull/26)。
 - 反馈对象：项目维护者；重点确认代码预算统计范围、插件边界、变更控制与设备验收顺序。
 
 ## 1. 摘要
@@ -91,6 +91,45 @@ AFD：先在现有 Qwen3DecoderLayer 内把 FFN 调用提取为本地执行器�
 
 本 RFC 为新提案，未实施上述接口和 Gate；既有 PD 契约以 RFC-0002 为准。CPU 测试与真实设备验证结果仍在 [testing.md](../testing.md) 中维护。
 
+### 4.5 最小 Atom Contract：数据面和执行面共用的前置抽象
+
+**Atom 是可独立定位、替换和验证的语义组件；Vendor Plugin 提供其外部实现。** 原子粒度以独立测试和资源边界为准，不是每个函数都要变成 Atom。RFC-0004（数据面）与 RFC-0005（执行面）在此契约验收后，通过组合 Atom 开展实验，不各自新增一套 Registry、状态机或变更协议。
+
+| 类别 | 典型 Atom | 生命周期 |
+| --- | --- | --- |
+| Logic | Policy、Stage、Attention、FFN、LayoutTransform、Transfer/Store 操作 | 可独立选择实现；只通过类型化契约访问状态 |
+| State | Weights、KVPool、Lease、Communicator、IO Queue、Workspace | 由明确 Owner 创建、持有、fence、释放；不会因 Logic 替换自动释放 |
+| Artifact | Graph、编译产物、Packed Weight、传输注册 | 从具体实现与状态派生；绑定失效时重建，不假设可保留 |
+
+以下为拟议的静态声明示例（不是现有 YAML，也不要求引入通用 DI 容器）：
+
+```yaml
+atoms:
+  - id: kv_pool
+    kind: state
+    provides: [kv.pool@1]
+    impl: builtin.paged_kv
+  - id: attention
+    kind: logic
+    provides: [attention.gqa@1]
+    requires: [kv.pool@1, platform@1]
+    impl: vendor.cuda.flash_attn
+  - id: decode_graph
+    kind: artifact
+    requires: [attention.gqa@1, kv.pool@1]
+    impl: vendor.cuda.graph
+```
+
+每个 Atom 描述稳定 ID、提供/依赖的版本化契约、设备/模型能力、实现及依赖版本、状态所有者、失效条件和独立测试入口。具体 shape、dtype、layout、同步/异步和错误语义定义在对应 Protocol；不使用无类型 dict 隐藏不兼容。组合在启动前确定，Planner 拒绝缺失/重复 provider、版本或能力不匹配、不可解析依赖；首版只验证初始化依赖 DAG（运行时请求循环不属于 DAG），按依赖顺序初始化，失败逆序清理，Graph Capture 后热路径使用预绑定调用，不在每 token 做通用插件查找。
+
+变更计划先用显式规则区分 Config、Logic、State/Artifact/Topology；生成 `affected_atoms`、`retained_state`、`invalidate_artifacts`、`required_tests`。同一接口不保证同一数值或状态语义；未知兼容性按排空/冷启动处理。候选身份记录代码、配置、模型指纹、Vendor 构建版本及拓扑。首版采用隔离候选实例和独立冷启动验收，在线 Apply 只在 T3-09 有实测需求且验证通过后实现。
+
+共同前置 Gate A0：T3-01/02/03/04/08 的最小相关能力须有可执行证据，包括 LoC 基线、Atom 契约解析、原 CUDA 路径回归、资源所有权/故障清理、候选身份及独立测试入口；任一缺失时 RFC-0004/0005 可做独立 CPU/API spike，但不得宣称完成原子组合验收。新增能力如果要求 Core 改动，应记录原因并重新审视原子边界，不以零 Core 修改为强制假象。
+
+![Atom composition shared by data and execution planes](images/agent-native-atom-composition.svg)
+
+**Figure 5: Shared atom contracts.** 两个 RFC 复用同一个组合计划、状态生命周期和独立评测机制。图示为目标职责，不代表新增运行时层或已经实现的 API。
+
 ## 5. 备选方案与取舍
 
 | 方案 | 收益 | 代价与决定 |
@@ -140,7 +179,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审；无本 RFC 生产代码修改；未执行 LoC、CI、GPU/NPU 或 Agent benchmark。新增四张可编辑 SVG 示意图，与 Synapse 图稿共用设计语义；已检查相对引用及 SVG 结构，实际浏览器渲染与窄屏视觉验收待完成。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
+方案待评审；无本 RFC 生产代码修改；未执行 LoC、CI、GPU/NPU 或 Agent benchmark。新增五张可编辑 SVG 示意图，与 Synapse 图稿共用设计语义；已检查相对引用及 SVG 结构，实际浏览器渲染与窄屏视觉验收待完成。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
 
 ## 10. 参考资料
 

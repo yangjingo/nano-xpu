@@ -18,6 +18,11 @@ for validating architectural evolvability. The target and proposed verification
 gates are described in [RFC-0003](docs/rfcs/0003-agent-native-evolution.md); the current code size has not yet
 been audited against the budget.
 
+Two follow-on design proposals exercise the shared Atom Core after its
+acceptance gates: [KV Data Plane](docs/rfcs/0004-composable-kv-data-plane.md) (Mooncake / NIXL /
+MFlashKV) and [Execution Plane](docs/rfcs/0005-composable-execution-plane.md) (DeepInfer-inspired
+GPU/NPU vendor operators). Both are proposals, not shipped features.
+
 > 🚧 Cross-vendor / cross-generation disaggregation (PD · EPD · AFD) is on the
 > roadmap, not yet implemented. The current release ships the nano-vllm
 > inference base. See [Roadmap](#roadmap).

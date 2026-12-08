@@ -13,6 +13,17 @@
 
 核心演进主线：建立代码预算与可观测入口 → 明确组件与状态边界 → 独立评测与优化记录 → 按实测收益引入局部在线变更。架构验证主线保留原有合部 → PD → EPD → AFD 以及同代 → 跨代 → 跨厂商路径；两条主线并行，不改变既有设备 Gate。第三方算子通过固定版本 Vendor 库引入，第一方适配胶水仍计入预算。
 
+### 原子化底座之后的两项组合验证（设计草案）
+
+共同前置条件为 [RFC-0003 §4.5](rfcs/0003-agent-native-evolution.md#45-最小-atom-contract数据面和执行面共用的前置抽象) 的 Atom Gate A0：共享契约、显式状态所有权、组合计划、身份、独立验收和 10K 预算均需可执行证据。
+
+| 方向 | 组合实验 | 前置 |
+| --- | --- | --- |
+| [RFC-0004 · KV Data Plane](rfcs/0004-composable-kv-data-plane.md) | NIXL/Mooncake TE → Store → MFlashKV；传输、缓存与 SSD 原子独立 | A0 + 原 PD Gate；Push 单独修订协议 |
+| [RFC-0005 · Execution Plane](rfcs/0005-composable-execution-plane.md) | GPU/NPU Platform + Operator + Strategy；先 Qwen3 Dense，后 DeepSeek 模型专用算子 | A0 + 原 CUDA/Qwen Gate；专用模型/设备另行验收 |
+
+两条研究线可并行做独立 spike，完成组合验收必须依赖 A0。任何一方修改 KV layout 或模型身份时，都要通过另一方的相容性合同。此处不替换 RFC-0001/0002 的设备验收顺序，也不宣称已实现原子底座或新后端。
+
 ### 当前优先交付：Server 拉起 Qwen P/D 合部服务
 
 先完成本地 CPU 服务链路验证，再通过 `nano-xpu serve -f cluster.yaml` 验收 CUDA 上的 Qwen3 P/D 合部、TP 多卡切分和 chunked prefill，随后推进多实例、Ascend 合部与 P/D 分离。具体 Issue 草案、接口、示例脚本和验收见 [RFC-0001：通过 nano-xpu serve 启动 Qwen P/D 合部服务](rfcs/0001-serve-qwen-colocated.md)。
