@@ -4,7 +4,7 @@
 - 实施状态：未实现本 RFC 新机制；现有 CLI、CPU 验证和 PD 契约保持原状态。
 - 验证状态：本 RFC 的代码预算、设备及 Agent 对照实验均未执行。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
-- 创建 / 更新日期：2026-12-07。
+- 创建 / 更新日期：2026-12-07 / 2026-12-08。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
 - 关联：[Roadmap](../roadmap.md)、[RFC-0001](0001-serve-qwen-colocated.md)、[RFC-0002](0002-router-oneclick-pd.md)、[Synapse 图文调研 PR #26](https://github.com/yangjingo/Synapse/pull/26)。
 - 反馈对象：项目维护者；重点确认代码预算统计范围、插件边界、变更控制与设备验收顺序。
@@ -42,23 +42,27 @@ LoC 统计拟用固定版本 cloc，对所有第一方生产源码（Python/C++/
 
 核心定义请求、资源、调度和通信语义；架构扩展点定义执行边界；Vendor 扩展点提供具体设备实现；外部 Agent 负责优化闭环。
 
-```mermaid
-flowchart TD
-    A[External Agent] -->|inspect / plan| C[CLI and Control]
-    C --> K[Core: contracts and state]
-    K --> S[Architecture extensions]
-    K --> V[Vendor extensions]
-    S --> E[Stage or Layer execution]
-    V --> H[Platform / Operator / Strategy]
-    A --> Q[Independent verification]
-    Q -->|accepted evidence| A
-```
+![Nano-XPU proposed core, architecture and vendor extension boundaries](images/agent-native-nanoxpu-overview.svg)
+
+**Figure 1: Nano-XPU evolution boundaries.** Agent 通过 CLI、配置和独立评测驱动演进；Core 定义语义和生命周期，架构扩展点与 Vendor 扩展点分别定义执行结构及设备实现。虚线框标识第一方生产代码预算；框外的第一方生产扩展实现同样计入预算，不以目录或仓库边界规避。目标设计，非当前实现。
 
 EPD：先建立多模态合部基线。Encoder 产生 embedding 及模型所需的位置信息，FeatureDescriptor 标识布局、请求与 generation，FeatureConnector 使 P 侧获得计算可见的数据。P 侧执行模型融合输入，依照 RFC-0002 向 D 侧交接 KV。Feature 资源仅在消费或明确 fence 后回收。E+PD 和 E/P/D 均需能力校验；纯文本不调用 Encoder。
 
+![Proposed EPD topology with feature and KV handoffs](images/agent-native-nanoxpu-epd.svg)
+
+**Figure 2: Proposed EPD topology.** Router 选择角色；E→P Feature 和 P→D KV 使用独立的数据契约。绿色实线表示 payload 方向，虚线表示完成通知的逻辑方向，不代表固定传输发起方。ACK、计算可见性和安全释放的具体顺序以对应 Connector 契约为准。拟议设计。
+
 AFD：先在现有 Qwen3DecoderLayer 内把 FFN 调用提取为本地执行器，再增加 RemoteFFN。A 侧保留 Attention、KV、LayerNorm、residual 与模型层序，F 侧加载所需 FFN 权重并返回 activation。每次传输绑定 request/batch、step、layer、microbatch、generation；响应匹配后 A 才进入下一层。首版同步 Dense，后续异步流水线与 MoE 需要单独验收。
 
+![Proposed AFD layer exchange with local residual and remote FFN](images/agent-native-nanoxpu-afd.svg)
+
+**Figure 3: Proposed AFD layer exchange.** A 侧保留 LayerNorm、residual、Attention KV 和层序；F 侧保留 FFN 权重并返回 Activation。每层等待相应结果后推进，首版采用同步 Dense；MoE 与异步流水线待单独设计验证。
+
 硬件：Plugin 通过显式配置和能力声明选择 Platform、Operator、Communication、Graph 与 Strategy；Core 校验形状、格式、设备能力和生命周期。Vendor 的高性能实现通过版本固定的 wheel/submodule 引入。第一方适配计入 LoC。独立的架构插件和硬件插件仅为设计边界，不要求第一版新增通用插件框架。
+
+![Outer architecture development and inner recursive optimization loop](images/agent-native-nanoxpu-evolution-loop.svg)
+
+**Figure 4: Two evolution loops.** 外循环以设计、实现和独立设备验收建立可运行基线；内循环在基线上反复进行诊断、候选变更、评测和基线提升。首次架构开发不要求热更新，失败的候选不得成为新基线。图示为拟议过程。
 
 ### 4.2 接口与代码落点
 
@@ -136,7 +140,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审；无本 RFC 生产代码修改；未执行 LoC、CI、GPU/NPU 或 Agent benchmark。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
+方案待评审；无本 RFC 生产代码修改；未执行 LoC、CI、GPU/NPU 或 Agent benchmark。新增四张可编辑 SVG 示意图，与 Synapse 图稿共用设计语义；已检查相对引用及 SVG 结构，实际浏览器渲染与窄屏视觉验收待完成。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
 
 ## 10. 参考资料
 
