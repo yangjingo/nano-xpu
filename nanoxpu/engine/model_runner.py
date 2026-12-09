@@ -6,11 +6,13 @@ from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, STEP, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, STEP, cuda_execution_plan
 from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.layers.dense_ops import TorchDense, TorchCollective, bind_dense
 import torch.nn.functional as F
+from nanoxpu.layers.pointwise_ops import bind_pointwise
+from nanoxpu.vendor.torch_ops import TorchPointwise
 from nanoxpu.engine.weights import ModelWeights
 from nanoxpu.engine.step import StepExecutor, execute_step
 from nanoxpu.kv.storage import PagedKVPool
@@ -47,6 +49,7 @@ class ModelRunner:
                 torch.set_default_device("cuda")
                 model = Qwen3ForCausalLM(hf_config, deps["attention.gqa@1"], deps["ffn.dense@1"])
                 bind_dense(model, deps["linear.dense@1"], deps["collective.tp@1"])
+                bind_pointwise(model, deps["operator.pointwise@1"])
                 return model
 
             weights = ModelWeights(create, load_model, config.model, torch.cuda.synchronize)
@@ -98,6 +101,7 @@ class ModelRunner:
             LOCAL_FFN.id: lambda _: Bound(LocalFFNExecutor()),
             DENSE_OPS.id: lambda _: Bound(TorchDense(F)),
             COLLECTIVE.id: lambda _: Bound(TorchCollective(dist)),
+            POINTWISE.id: lambda _: Bound(TorchPointwise()),
             MODEL_WEIGHTS.id: bind_weights,
             SAMPLER.id: lambda _: Bound(Sampler()),
             PHYSICAL_KV.id: bind_kv,

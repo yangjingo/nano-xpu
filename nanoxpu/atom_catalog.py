@@ -54,8 +54,13 @@ COLLECTIVE = Atom("collective", "logic", "nanoxpu.layers.dense_ops.TorchCollecti
                   capabilities=("cuda",), tests=("tests/test_dense_atoms.py",))
 
 
+POINTWISE = Atom("pointwise", "logic", "nanoxpu.vendor.torch_ops.TorchPointwise",
+                 ("operator.pointwise@1",), ("platform.cuda.lifecycle@1",),
+                 capabilities=("cuda",), tests=("tests/test_pointwise_atom.py",))
+
+
 MODEL_WEIGHTS = Atom("model_weights", "state", "nanoxpu.engine.weights.ModelWeights",
-                     ("model.weights@1",), ("platform.cuda.lifecycle@1", "attention.gqa@1", "ffn.dense@1", "linear.dense@1", "collective.tp@1"),
+                     ("model.weights@1",), ("platform.cuda.lifecycle@1", "attention.gqa@1", "ffn.dense@1", "linear.dense@1", "collective.tp@1", "operator.pointwise@1"),
                      owner="model-runner", capabilities=("cuda",),
                      tests=("tests/test_weight_atom.py", "tests/test_model_atom_wiring.py"))
 
@@ -81,7 +86,7 @@ STEP = Atom("step", "logic", "nanoxpu.engine.step.StepExecutor",
 
 
 def cuda_execution_plan(enforce_eager=True):
-    atoms = (CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV)
+    atoms = (CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV)
     if enforce_eager:
         return resolve(atoms + (STEP,), ("cuda",))
     graph_step = Atom(STEP.id, STEP.kind, STEP.impl, STEP.provides,
