@@ -158,3 +158,22 @@ def topology_plan(mode):
                   tests=("tests/deployment/test_controller.py",),
                   sources=("nanoxpu/deployment/router.py",))
     return resolve((topology, router))
+
+
+def control_plan(mode):
+    ledger = Atom("deployment_ledger", "state", "nanoxpu.deployment.ledger.DeploymentLedger",
+                  ("control.ledger@1",), owner="controller",
+                  tests=("tests/deployment/test_controller.py",),
+                  sources=("nanoxpu/deployment/ledger.py", "nanoxpu/deployment/state.py"))
+    transport = Atom("deployment_rpc", "logic", "nanoxpu.deployment.ssh.SSHExecutor",
+                     ("control.rpc@1",), tests=("tests/deployment/test_controller.py",),
+                     sources=("nanoxpu/deployment/ssh.py",))
+    http = Atom("readiness", "state", "nanoxpu.deployment.readiness.ReadinessClient",
+                ("control.http@1",), owner="controller", tests=("tests/deployment/test_controller.py",),
+                sources=("nanoxpu/deployment/readiness.py",))
+    controller = Atom("controller", "logic", "nanoxpu.deployment.controller.Controller",
+                      ("control.deploy@1",), ("control.ledger@1", "control.rpc@1",
+                       "control.http@1", "architecture.topology@1", "router.adapter@1"),
+                      tests=("tests/deployment/test_controller.py",),
+                      sources=("nanoxpu/deployment/controller.py",))
+    return resolve(topology_plan(mode).atoms + (ledger, transport, http, controller))

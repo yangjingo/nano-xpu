@@ -6,8 +6,12 @@ from nanoxpu.deployment.topology import topology_for
 from nanoxpu.deployment.router import RouterAdapter
 
 
-def bind_topology(mode):
-    return bind_registered(topology_plan(mode), {
+def topology_factories(mode):
+    return {
         "topology": lambda _: Bound(topology_for(mode)),
         "router_adapter": lambda deps: Bound(RouterAdapter(deps["architecture.topology@1"])),
-    }).start()
+    }
+
+
+def bind_topology(mode):
+    return bind_registered(topology_plan(mode), topology_factories(mode)).start()

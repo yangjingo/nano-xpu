@@ -195,3 +195,18 @@ def test_restart_generations_change(tmp_path):
     controller.up()
     assert all(fixture.records[key]["generation"] != generation for key, generation in first.items())
     controller.down()
+
+
+def test_control_atom_plan_owns_ledger_and_binds_injected_transports(tmp_path):
+    controller, fixture = setup_controller(tmp_path)
+    try:
+        assert controller.control_atoms.get("control.rpc@1") is fixture
+        assert controller.control_atoms.get("control.ledger@1") is controller.ledger
+        assert controller.control_atoms.get("control.http@1").client is controller.http
+        assert {a["status"] for a in controller.runtime_snapshot()["atoms"]} == {"ACTIVE"}
+        assert controller.up()["ready"]
+        assert controller.down()["phase"] == "STOPPED"
+    finally:
+        controller.close()
+    assert controller.control_atoms.closed and not controller.http.is_closed
+    controller.http.close()
