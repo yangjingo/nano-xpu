@@ -6,14 +6,14 @@ from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, STEP, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, STEP, cuda_execution_plan
 from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
-from nanoxpu.layers.dense_ops import TorchDense, TorchCollective, bind_dense
+from nanoxpu.layers.dense_ops import TorchDense, TorchCollective
 import torch.nn.functional as F
-from nanoxpu.layers.pointwise_ops import bind_pointwise
 from nanoxpu.vendor.torch_ops import TorchPointwise
 from nanoxpu.engine.weights import ModelWeights
+from nanoxpu.engine.model_execution import ModelExecution, UnboundOperator
 from nanoxpu.engine.step import StepExecutor, execute_step
 from nanoxpu.kv.storage import PagedKVPool
 from nanoxpu.engine.cuda_graph import CUDAGraphRunner
@@ -38,6 +38,7 @@ class ModelRunner:
         self.event = event
         self.graph_runner = None
         self.step_executor = None
+        self.model_executor = None
 
         def bind_platform(_):
             platform = CUDAPlatform(torch, dist)
@@ -47,16 +48,27 @@ class ModelRunner:
             def create():
                 torch.set_default_dtype(hf_config.dtype)
                 torch.set_default_device("cuda")
-                model = Qwen3ForCausalLM(hf_config, deps["attention.gqa@1"], deps["ffn.dense@1"])
-                bind_dense(model, deps["linear.dense@1"], deps["collective.tp@1"])
-                bind_pointwise(model, deps["operator.pointwise@1"])
-                return model
+                unbound = UnboundOperator()
+                return Qwen3ForCausalLM(hf_config, unbound, unbound)
 
             weights = ModelWeights(create, load_model, config.model, torch.cuda.synchronize)
             def close():
                 weights.close()
                 self.model = None
             return Bound(weights, close, weights.start)
+
+        def bind_model_exec(deps):
+            executor = ModelExecution(deps["model.weights@1"].model, deps["attention.gqa@1"],
+                                      deps["ffn.dense@1"], deps["linear.dense@1"],
+                                      deps["collective.tp@1"], deps["operator.pointwise@1"],
+                                      torch.cuda.synchronize)
+            self.model_executor = executor
+
+            def close():
+                executor.close()
+                self.model_executor = None
+
+            return Bound(executor, close, executor.start)
 
         def bind_kv(deps):
             self.model = deps["model.weights@1"].model
@@ -75,7 +87,7 @@ class ModelRunner:
             return Bound(pool, close, start)
 
         def bind_graph(deps):
-            graph = CUDAGraphRunner(torch, deps["model.weights@1"].model, config)
+            graph = CUDAGraphRunner(torch, deps["model.exec@1"].model, config)
             self.graph_runner = graph
 
             def close():
@@ -103,6 +115,7 @@ class ModelRunner:
             COLLECTIVE.id: lambda _: Bound(TorchCollective(dist)),
             POINTWISE.id: lambda _: Bound(TorchPointwise()),
             MODEL_WEIGHTS.id: bind_weights,
+            MODEL_EXEC.id: bind_model_exec,
             SAMPLER.id: lambda _: Bound(Sampler()),
             PHYSICAL_KV.id: bind_kv,
             STEP.id: bind_step,
@@ -253,8 +266,8 @@ class ModelRunner:
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
         graph = self.graph_runner
         if is_prefill or graph is None or not graph.supports(input_ids.size(0)):
-            return self.model.compute_logits(self.model(input_ids, positions))
-        return self.model.compute_logits(graph.replay(input_ids, positions, get_context()))
+            return self.model_executor.logits(self.model_executor.forward(input_ids, positions))
+        return self.model_executor.logits(graph.replay(input_ids, positions, get_context()))
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         if self.step_executor is not None:

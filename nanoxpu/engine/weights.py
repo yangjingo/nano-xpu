@@ -1,7 +1,8 @@
 """Owner of a loaded model instance; no device dependency at import time.
 
-The model includes layer bindings and parameters. A new model implementation
-requires a cold start; this is not an independently migratable weight store.
+The model includes its structural modules and parameters; selected operator
+bindings belong to ModelExecution. Structural model changes still require a
+cold start; this is not a raw-tensor migration store.
 """
 
 

@@ -28,7 +28,8 @@ def test_partial_weight_load_failure_remains_owned_until_fenced():
     assert owner.model is None
 
 
-def test_model_binding_declares_operator_dependencies():
+def test_model_weights_and_execution_have_separate_dependencies():
     atoms = {a.id: a for a in cuda_execution_plan().atoms}
     assert atoms["model_weights"].kind == "state"
-    assert {"attention.gqa@1", "ffn.dense@1"} <= set(atoms["model_weights"].requires)
+    assert atoms["model_weights"].requires == ("platform.cuda.lifecycle@1",)
+    assert {"model.weights@1", "attention.gqa@1", "ffn.dense@1"} <= set(atoms["model_exec"].requires)
