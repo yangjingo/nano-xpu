@@ -224,3 +224,15 @@ def test_ssh_rejects_invalid_local_file_paths(field, value, example_files):
     data["ssh"][field] = value
     with pytest.raises(ValueError, match="SSH file path"):
         type(profile).model_validate(data)
+
+
+def test_cancel_new_attempt_preserves_old_stopped_owner_and_all_tombstones(tmp_path, request_data):
+    root = tmp_path / "state"
+    record = helper(root, request_data)
+    stop(root, record["owner"])
+    for owner in ("failed-candidate-one", "failed-candidate-two"):
+        assert stop(root, owner)["phase"] == "ABSENT"
+        assert read_json(root / "fixture/worker/state.json")["owner"] == record["owner"]
+    for owner in ("failed-candidate-one", "failed-candidate-two"):
+        response = helper(root, {**request_data, "owner": owner}, check=False)
+        assert not response["ok"] and "already cancelled" in response["error"]

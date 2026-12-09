@@ -45,6 +45,8 @@ class ControlFixture:
             record = self.records.get(role_id)
             if record is None:
                 return {"phase": "ABSENT"}
+            if record["owner"] != payload["owner"] and record["phase"] == "STOPPED":
+                return {"phase": "ABSENT"}
             assert record["owner"] == payload["owner"]
             record["phase"] = "STOPPED"
             return record

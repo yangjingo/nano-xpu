@@ -189,7 +189,8 @@ def start(request, root, *, status_check=status):
     record_path = directory / "state.json"
     with file_lock(Path(root) / "host.lock"):
         stopped = read_json(directory / "stop.json")
-        if request.owner and stopped and stopped.get("owner") == request.owner:
+        if request.owner and (read_json(directory / "cancelled" / (safe_name(request.owner) + ".json"))
+                              or (stopped and stopped.get("owner") == request.owner)):
             raise RuntimeError("this start attempt was already cancelled")
         existing = read_json(record_path)
         if existing and existing["phase"] not in ("STOPPED", "FAILED"):
@@ -245,12 +246,22 @@ def stop(request, root):
     path = directory / "state.json"
     with file_lock(Path(root) / "host.lock"), file_lock(directory / "stop.lock"):
         record = read_json(path)
+        def cancel_attempt():
+            # A separate tombstone per nonce cannot be overwritten by a later stop.
+            atomic_json(directory / "cancelled" / (safe_name(request.owner) + ".json"), {"owner": request.owner})
+
         if record is None:
-            # Fence a delayed start RPC with the same nonce, even if no process exists yet.
-            atomic_json(directory / "stop.json", {"owner": request.owner})
+            cancel_attempt()
             return {"phase": "ABSENT"}
         if record["owner"] != request.owner:
+            # A failed new start can leave an older, already stopped ledger.
+            # Fence only the new nonce, never signal or rewrite the old owner.
+            if (record["phase"] == "STOPPED" and owned_process(record.get("worker")) is None
+                    and owned_process(record.get("supervisor")) is None):
+                cancel_attempt()
+                return {"phase": "ABSENT"}
             raise RuntimeError("stop ownership differs from the recorded run")
+        cancel_attempt()
         supervisor = owned_process(record.get("supervisor"))
         if record["phase"] != "STOPPED" and supervisor is not None:
             atomic_json(directory / "stop.json", {"owner": request.owner})
