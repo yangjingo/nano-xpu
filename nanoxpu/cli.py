@@ -18,6 +18,7 @@ def main(argv=None):
                           "execution_plan_identity": cuda_execution_plan().identity,
                           "graph_execution_plan": cuda_execution_plan(False).public_dict(),
                           "graph_execution_plan_identity": cuda_execution_plan(False).identity,
+                          "tp_execution_plan": cuda_execution_plan(True, 2).public_dict(),
                           "runtime": runtime_identity()}, sort_keys=True))
         return
     if argv == ["runtime-info"]:

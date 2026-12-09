@@ -1,12 +1,9 @@
-import pickle
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
-from multiprocessing.shared_memory import SharedMemory
-from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform, CUDADeviceOps
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, STEP, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, STEP, TP_CHANNEL, cuda_execution_plan
 from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.layers.dense_ops import TorchDense, TorchCollective
@@ -16,6 +13,7 @@ from nanoxpu.engine.weights import ModelWeights
 from nanoxpu.engine.model_execution import ModelExecution, UnboundOperator
 from nanoxpu.engine.step import StepExecutor, execute_step
 from nanoxpu.engine.batch import BatchBuilder
+from nanoxpu.engine.tp_channel import TPChannel
 from nanoxpu.kv.storage import PagedKVPool
 from nanoxpu.engine.cuda_graph import CUDAGraphRunner
 
@@ -40,6 +38,7 @@ class ModelRunner:
         self.graph_runner = None
         self.step_executor = None
         self.model_executor = None
+        self.channel = None
 
         def bind_platform(_):
             platform = CUDAPlatform(torch, dist)
@@ -115,6 +114,10 @@ class ModelRunner:
 
             return Bound(self.step_executor, close)
 
+        def bind_channel(_):
+            self.channel = TPChannel(config, rank, event, dist.barrier)
+            return Bound(self.channel, self.channel.close, self.channel.start)
+
         default_dtype = torch.get_default_dtype()
         factories = {
             CUDA_PLATFORM.id: bind_platform,
@@ -133,7 +136,9 @@ class ModelRunner:
         }
         if not self.enforce_eager:
             factories[CUDA_GRAPH.id] = bind_graph
-        self.platform_atoms = Bindings(cuda_execution_plan(self.enforce_eager), factories)
+        if self.world_size > 1:
+            factories[TP_CHANNEL.id] = bind_channel
+        self.platform_atoms = Bindings(cuda_execution_plan(self.enforce_eager, self.world_size), factories)
         try:
             self.platform_atoms.start()
             self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
@@ -141,14 +146,8 @@ class ModelRunner:
             torch.set_default_device("cpu")
             torch.set_default_dtype(default_dtype)
 
-        if self.world_size > 1:
-            if rank == 0:
-                self.shm = SharedMemory(name=shared_memory_name(config.instance_id, config.engine_generation), create=True, size=2**20)
-                dist.barrier()
-            else:
-                dist.barrier()
-                self.shm = SharedMemory(name=shared_memory_name(config.instance_id, config.engine_generation))
-                self.loop()
+        if self.world_size > 1 and rank > 0:
+            self.loop()
 
     def runtime_snapshot(self):
         result = self.platform_atoms.snapshot()
@@ -157,11 +156,6 @@ class ModelRunner:
         return result
 
     def exit(self):
-        if self.world_size > 1:
-            self.shm.close()
-            dist.barrier()
-            if self.rank == 0:
-                self.shm.unlink()
         self.platform_atoms.close()
         self.model = None
 
@@ -173,21 +167,10 @@ class ModelRunner:
                 break
 
     def read_shm(self):
-        assert self.world_size > 1 and self.rank > 0
-        self.event.wait()
-        n = int.from_bytes(self.shm.buf[0:4], "little")
-        method_name, *args = pickle.loads(self.shm.buf[4:n+4])
-        self.event.clear()
-        return method_name, args
+        return self.channel.read()
 
     def write_shm(self, method_name, *args):
-        assert self.world_size > 1 and self.rank == 0
-        data = pickle.dumps([method_name, *args])
-        n = len(data)
-        self.shm.buf[0:4] = n.to_bytes(4, "little")
-        self.shm.buf[4:n+4] = data
-        for event in self.event:
-            event.set()
+        self.channel.write(method_name, *args)
 
     def call(self, method_name, *args):
         if self.world_size > 1 and self.rank == 0:

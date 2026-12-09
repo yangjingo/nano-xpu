@@ -105,10 +105,20 @@ STEP = Atom("step", "logic", "nanoxpu.engine.step.StepExecutor",
             tests=("tests/test_step_atom.py",))
 
 
-def cuda_execution_plan(enforce_eager=True):
+TP_CHANNEL = Atom("tp_channel", "state", "nanoxpu.engine.tp_channel.TPChannel",
+                  ("worker.tp_channel@1",), ("platform.cuda.lifecycle@1", "exec.step@1"),
+                  owner="model-runner", capabilities=("cuda", "tp"),
+                  tests=("tests/test_tp_channel_atom.py",))
+
+
+def cuda_execution_plan(enforce_eager=True, world_size=1):
     atoms = (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, BATCH, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV)
     if enforce_eager:
-        return resolve(atoms + (STEP,), ("cuda",))
-    graph_step = Atom(STEP.id, STEP.kind, STEP.impl, STEP.provides,
-                      STEP.requires + ("exec.graph@1",), tests=STEP.tests)
-    return resolve(atoms + (CUDA_GRAPH, graph_step), ("cuda",))
+        atoms += (STEP,)
+    else:
+        graph_step = Atom(STEP.id, STEP.kind, STEP.impl, STEP.provides,
+                          STEP.requires + ("exec.graph@1",), tests=STEP.tests)
+        atoms += (CUDA_GRAPH, graph_step)
+    if world_size > 1:
+        return resolve(atoms + (TP_CHANNEL,), ("cuda", "tp"))
+    return resolve(atoms, ("cuda",))
