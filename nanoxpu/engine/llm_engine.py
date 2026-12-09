@@ -135,9 +135,21 @@ class LLMEngine:
                     conn.close()
 
     def inspect_atoms(self):
-        """Local rank only; remote ranks are not attested by this snapshot."""
+        """Read worker identities at their safe point; CPU test adapters may be local only."""
+        self.host_atoms._check_owner()
+        if self._applying or self._in_step:
+            raise RuntimeError("cannot inspect a group during an active step/change")
+        try:
+            group = getattr(self.model_runner, "inspect_group", None)
+            workers = group() if callable(group) else [self.model_runner.runtime_snapshot()]
+        except BaseException:
+            if not self.apply_healthy():
+                self._execution_failed = True
+                if self.change_peers:
+                    self.workers.stop(timeout=1)
+            raise
         return {"host": self.host_atoms.snapshot(), "scheduler": self.scheduler.runtime_snapshot(),
-                "local_worker": self.model_runner.runtime_snapshot()}
+                "local_worker": workers[0], "workers": workers}
 
     def _require_serving(self):
         self.host_atoms._check_owner()

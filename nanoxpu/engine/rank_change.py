@@ -43,6 +43,8 @@ def participate(connection, txid, base, target, apply, healthy, timeout):
 
     try:
         apply(before_commit)
+        if decision != (txid, "commit", target) or not healthy(target):
+            raise ChangeUncertain("rank did not commit requested identity")
         committed = True
     except Exception:
         if decision == (txid, "commit", target):

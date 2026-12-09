@@ -81,3 +81,39 @@ def test_missing_ack_is_not_success_or_safe_rollback():
         runtime.close()
         parent.close()
         child.close()
+
+
+def peer_loses_commit_ack(conn):
+    txid, base, target = conn.recv()
+    conn.send((txid, "prepared", target))
+    assert conn.recv() == (txid, "commit", target)
+    conn.close()  # Simulate rank death immediately after the commit decision.
+
+
+def test_lost_commit_ack_never_rolls_back_committed_local_rank():
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=peer_loses_commit_ack, args=(child,))
+    process.start()
+    child.close()
+    runtime, old, new, _ = build()
+
+    def apply(barrier):
+        return runtime.apply(new, base_identity=old.identity, replacements={"logic": lambda _: Bound("new")},
+                             quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
+    try:
+        with pytest.raises(ChangeUncertain, match="restart group"):
+            coordinate([parent], base=old.identity, target=new.identity,
+                       dispatch=lambda tx, _: parent.send((tx, old.identity, new.identity)),
+                       apply=apply, healthy=lambda identity: runtime.ready and runtime.plan.identity == identity,
+                       timeout=10)
+        # The caller must fail the group closed, not try to resume the old identity.
+        assert runtime.plan.identity == new.identity
+        assert runtime.get("logic@1") == "new"
+    finally:
+        runtime.close()
+        parent.close()
+        process.join(5)
+        if process.is_alive():
+            process.kill()
+            process.join(5)

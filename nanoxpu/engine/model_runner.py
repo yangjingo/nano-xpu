@@ -16,7 +16,9 @@ from nanoxpu.engine.step import bind_step_executor
 from nanoxpu.engine.warmup import WorkerWarmup
 from nanoxpu.engine.batch import BatchBuilder
 from nanoxpu.engine.tp_channel import TPChannel
-from nanoxpu.engine.rank_change import coordinate, participate, ChangeUncertain
+from nanoxpu.engine.rank_change import coordinate, participate, receive, ChangeUncertain
+from time import monotonic
+from uuid import uuid4
 from nanoxpu.kv.storage import PagedKVPool
 from nanoxpu.engine.cuda_graph import CUDAGraphRunner
 
@@ -261,6 +263,44 @@ class ModelRunner:
             self.step_executor = None
             raise
 
+    def inspect_group(self, timeout=10):
+        """Read matching identities from all TP ranks at their command safe point."""
+        self.platform_atoms._check_owner()
+        if self.rank != 0 or not self.apply_healthy():
+            raise RuntimeError("worker group is unavailable")
+        local = self.runtime_snapshot()
+        if self.world_size == 1:
+            return [local]
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("positive inspection timeout required")
+        txid = uuid4().hex
+        deadline = monotonic() + timeout
+        try:
+            self.write_shm("_rank_snapshot", txid)
+            snapshots = [local]
+            for rank, peer in enumerate(self.change_peers, 1):
+                reply = receive(peer, deadline)
+                if (not isinstance(reply, tuple) or len(reply) != 3 or
+                    reply[:2] != (txid, "snapshot")):
+                    raise ChangeUncertain("invalid rank snapshot acknowledgement")
+                snapshot = reply[2]
+                if (snapshot["rank"] != rank or snapshot["generation"] != local["generation"]
+                    or snapshot["plan_identity"] != local["plan_identity"] or not snapshot["ready"]
+                    or snapshot["change_failed"]):
+                    raise ChangeUncertain("rank identities or health do not match")
+                snapshots.append(snapshot)
+            return snapshots
+        except BaseException:
+            # An unread ACK cannot be allowed to contaminate a future transaction.
+            self.change_failed = True
+            self.step_executor = None
+            raise
+
+    def _rank_snapshot(self, txid):
+        if self.rank == 0:
+            raise RuntimeError("snapshot request is rank-local")
+        self.change_conn.send((txid, "snapshot", self.runtime_snapshot()))
+
     def runtime_snapshot(self):
         result = self.platform_atoms.snapshot()
         result["rank"] = self.rank
@@ -294,7 +334,7 @@ class ModelRunner:
     def call(self, method_name, *args):
         if self.change_failed:
             raise RuntimeError("worker change failed; process restart required")
-        if method_name not in ("run", "exit", "_rank_change"):
+        if method_name not in ("run", "exit", "_rank_change", "_rank_snapshot"):
             raise ValueError("unsupported worker command")
         if self.world_size > 1 and self.rank == 0:
             self.write_shm(method_name, *args)
