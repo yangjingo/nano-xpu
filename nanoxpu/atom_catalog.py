@@ -177,3 +177,29 @@ def control_plan(mode):
                       tests=("tests/deployment/test_controller.py",),
                       sources=("nanoxpu/deployment/controller.py",))
     return resolve(topology_plan(mode).atoms + (ledger, transport, http, controller))
+
+
+def frontend_plan():
+    gate = Atom("admission_gate", "state", "nanoxpu.server.admission.AdmissionGate",
+                ("frontend.gate@1",), owner="event-loop", tests=("tests/server/test_app.py",),
+                sources=("nanoxpu/server/admission.py",))
+    executor = Atom("engine_executor", "state", "concurrent.futures.ThreadPoolExecutor",
+                    ("frontend.executor@1",), owner="event-loop", tests=("tests/server/test_app.py",))
+    codec = Atom("request_codec", "logic", "nanoxpu.server.codec.RequestCodec",
+                 ("frontend.codec@1",), tests=("tests/server/test_stage_http.py",),
+                 sources=("nanoxpu/server/codec.py", "nanoxpu/server/schema.py"))
+    service = Atom("engine_service", "logic", "nanoxpu.server.app.EngineService",
+                   ("frontend.service@1",), ("frontend.gate@1", "frontend.executor@1", "frontend.codec@1"),
+                   tests=("tests/server/test_app.py",), sources=("nanoxpu/server/app.py",))
+    return resolve((gate, executor, codec, service))
+
+
+def service_engine_plan(engine_impl):
+    engine = Atom("service_engine", "state", engine_impl, ("service.engine@1",), owner="engine-thread",
+                  tests=("tests/server/test_engine.py", "tests/engine/test_stage_engine.py"),
+                  sources=("nanoxpu/server/engine.py",))
+    metadata = Atom("service_capabilities", "logic", "nanoxpu.server.metadata.Capabilities",
+                    ("service.capabilities@1",), ("service.engine@1",),
+                    tests=("tests/server/test_stage_http.py",),
+                    sources=("nanoxpu/server/metadata.py",))
+    return resolve((engine, metadata))

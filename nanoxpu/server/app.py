@@ -4,8 +4,6 @@ from contextlib import asynccontextmanager
 import logging
 import hmac
 import os
-import time
-import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -13,9 +11,13 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from nanoxpu.server.engine import InvalidRequest
-from nanoxpu.server.schema import ChatRequest, PrefillRequest, DecodeRequest, DecodeKV
 from nanoxpu.server.metadata import Capabilities, server_info
 from nanoxpu.kv.leases import LeaseCapacityError
+from nanoxpu.server.admission import AdmissionGate, AdmissionBusy, AdmissionClosed
+from nanoxpu.server.codec import RequestCodec
+from nanoxpu.atom_catalog import frontend_plan, service_engine_plan
+from nanoxpu.atom_registry import bind_registered
+from nanoxpu.atoms import Bound
 
 logger = logging.getLogger(__name__)
 
@@ -33,28 +35,73 @@ class EngineService:
         self.config = config
         self.factory = factory
         self.on_fatal = on_fatal
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nano-engine")
+        def bind_executor(_):
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nano-engine")
+            return Bound(executor, lambda: executor.shutdown(wait=True))
+
+        self.frontend_atoms = bind_registered(frontend_plan(), {
+            "admission_gate": lambda _: Bound(AdmissionGate()),
+            "engine_executor": bind_executor,
+            "request_codec": lambda _: Bound(RequestCodec(config)),
+            "engine_service": lambda _: Bound(self),
+        }).start()
+        self.gate = self.frontend_atoms.get("frontend.gate@1")
+        self.executor = self.frontend_atoms.get("frontend.executor@1")
+        self.codec = self.frontend_atoms.get("frontend.codec@1")
         self.engine = None
-        self.ready = False
-        self.failed = False
-        self.active = None
+        self.engine_atoms = None
         self.capabilities = None
         self.maintenance_task = None
+
+    @property
+    def ready(self):
+        return self.gate.ready
+
+    @ready.setter
+    def ready(self, value):
+        self.gate.ready = value
+
+    @property
+    def failed(self):
+        return self.gate.failed
+
+    @property
+    def active(self):
+        return self.gate.active
 
     async def run(self, function, *args):
         return await asyncio.get_running_loop().run_in_executor(self.executor, function, *args)
 
     def initialize(self):
         self.engine = self.factory(self.config)
-        self.engine.start()
-        capabilities = getattr(self.engine, "capabilities", None)
-        if capabilities is not None:
-            self.capabilities = Capabilities.model_validate(capabilities)
-        if self.config.role != "colocated" and (
-            self.capabilities is None or not self.capabilities.connector_ready
-            or self.capabilities.transport == "none" or self.capabilities.layout_digest is None
-        ):
-            raise RuntimeError("P/D cannot become ready without an initialized connector and KV layout")
+        engine = self.engine
+        impl = f"{type(engine).__module__}.{type(engine).__qualname__}"
+
+        def bind_metadata(deps):
+            capabilities = getattr(deps["service.engine@1"], "capabilities", None)
+            capabilities = Capabilities.model_validate(capabilities) if capabilities is not None else None
+            if self.config.role != "colocated" and (
+                capabilities is None or not capabilities.connector_ready
+                or capabilities.transport == "none" or capabilities.layout_digest is None
+            ):
+                raise RuntimeError("P/D cannot become ready without an initialized connector and KV layout")
+            return Bound(capabilities)
+
+        self.engine_atoms = bind_registered(service_engine_plan(impl), {
+            "service_engine": lambda _: Bound(engine, engine.close, engine.start),
+            "service_capabilities": bind_metadata,
+        })
+        self.engine_atoms.start()
+        self.capabilities = self.engine_atoms.get("service.capabilities@1")
+
+    def close_engine(self):
+        if self.engine_atoms is not None:
+            self.engine_atoms.close()
+        self.engine = None
+
+    async def runtime_snapshot(self):
+        engine = await self.run(self.engine_atoms.snapshot) if self.engine_atoms is not None else None
+        return {"frontend": self.frontend_atoms.snapshot(), "engine": engine}
 
     async def start(self):
         await self.run(self.initialize)
@@ -63,9 +110,7 @@ class EngineService:
             self.maintenance_task = asyncio.create_task(self.maintain())
 
     def fail(self):
-        if not self.failed:
-            self.failed = True
-            self.ready = False
+        if self.gate.fail():
             self.on_fatal()
 
     async def maintain(self):
@@ -84,24 +129,7 @@ class EngineService:
     async def complete(self, request):
         try:
             result = await self.run(self.engine.complete, request)
-            response = {
-                "id": "chatcmpl-" + uuid.uuid4().hex,
-                "object": "chat.completion", "created": int(time.time()),
-                "model": self.config.served_model_name,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": result.text}, "finish_reason": result.finish_reason}],
-                "usage": {"prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens,
-                          "total_tokens": result.prompt_tokens + result.completion_tokens},
-            }
-            if self.config.role == "prefill":
-                transfer = DecodeKV.model_validate(result.kv_transfer_params)
-                if (transfer.remote_engine_id != self.config.instance_id
-                    or transfer.nano.generation != self.config.engine_generation
-                    or transfer.nano.expires_at <= time.time()):
-                    raise RuntimeError("prefill returned invalid lease ownership")
-                response["kv_transfer_params"] = transfer.model_dump()
-            elif result.kv_transfer_params is not None:
-                raise RuntimeError("internal metadata must not appear in a final completion")
-            return response
+            return self.codec.response(result)
         except InvalidRequest as exc:
             return error(400, str(exc), "invalid_request")
         except LeaseCapacityError:
@@ -112,11 +140,8 @@ class EngineService:
             self.fail()
             return error(500, "Engine generation failed; restart the server", "engine_failed")
 
-    def release(self, task):
-        # The task, not the HTTP connection, owns the slot until computation ends.
-        self.active = None
-        if not task.cancelled():
-            task.exception()
+    def submit(self, request):
+        return self.gate.claim(lambda: self.complete(request))
 
     async def close(self):
         self.ready = False
@@ -131,10 +156,9 @@ class EngineService:
             if self.active is not None:
                 await asyncio.shield(self.active)
             if self.engine is not None:
-                await self.run(self.engine.close)
-                self.engine = None
+                await self.run(self.close_engine)
         finally:
-            self.executor.shutdown(wait=True)
+            self.frontend_atoms.close()
 
 
 def create_app(config, engine_factory, *, internal_token=None):
@@ -199,30 +223,18 @@ def create_app(config, engine_factory, *, internal_token=None):
                 body.extend(chunk)
                 if len(body) > 1024 * 1024:
                     return error(413, "Request body exceeds 1 MiB", "request_too_large")
-            schema = {"colocated": ChatRequest, "prefill": PrefillRequest, "decode": DecodeRequest}[config.role]
-            request = schema.model_validate_json(body)
-            if config.role != "colocated":
-                request.bind_request_id(http_request.headers.get("x-request-id"))
-                if len(request.kv_transfer_params.model_dump_json().encode()) > 64 * 1024:
-                    raise ValueError("KV metadata exceeds 64 KiB")
-            if config.role == "decode":
-                transfer = request.kv_transfer_params
-                peers = dict(entry.split("=", 1) for entry in config.prefill_peers)
-                if peers.get(transfer.remote_engine_id) != transfer.nano.generation:
-                    raise ValueError("unknown prefill instance or stale generation")
-                if transfer.nano.expires_at <= time.time():
-                    raise ValueError("KV lease expired")
+            request = service.codec.parse(body, http_request.headers.get("x-request-id"))
         except (ValidationError, ValueError):
             # Do not echo inputs, credentials or remote registration metadata.
             return error(400, "Request does not match the worker role or lease identity", "invalid_request")
         if request.model != config.served_model_name:
             return error(404, "Unknown model", "model_not_found")
-        if service.active is not None:
+        try:
+            task = service.submit(request)
+        except AdmissionClosed:
+            return error(503, "Engine not ready", "engine_not_ready")
+        except AdmissionBusy:
             return error(429, "Engine is busy", "engine_busy")
-        # No await between checking and claiming the slot on this event loop.
-        task = asyncio.create_task(service.complete(request))
-        service.active = task
-        task.add_done_callback(service.release)
         return await asyncio.shield(task)
 
     return app

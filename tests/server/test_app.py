@@ -249,3 +249,16 @@ time.sleep(10)
     result = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=5)
     assert result.returncode == 1
     assert "shutdown timed out" in result.stderr
+
+
+def test_frontend_and_owner_thread_engine_have_actual_atom_snapshots(tmp_path):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            report = await app.state.service.runtime_snapshot()
+            assert {a["status"] for a in report["frontend"]["atoms"]} == {"ACTIVE"}
+            assert {a["status"] for a in report["engine"]["atoms"]} == {"ACTIVE"}
+            assert app.state.service.engine is engine
+            assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
+        assert app.state.service.frontend_atoms.closed
+        assert engine.closed == 1
+    asyncio.run(scenario())
