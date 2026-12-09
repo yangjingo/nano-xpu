@@ -6,11 +6,11 @@ from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, STEP, cuda_execution_plan
 from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.engine.weights import ModelWeights
-from nanoxpu.engine.step import execute_step
+from nanoxpu.engine.step import StepExecutor, execute_step
 from nanoxpu.kv.storage import PagedKVPool
 from nanoxpu.engine.cuda_graph import CUDAGraphRunner
 
@@ -33,6 +33,7 @@ class ModelRunner:
         self.rank = rank
         self.event = event
         self.graph_runner = None
+        self.step_executor = None
 
         def bind_platform(_):
             platform = CUDAPlatform(torch, dist)
@@ -76,6 +77,16 @@ class ModelRunner:
 
             return Bound(graph, close, graph.capture)
 
+        def bind_step(deps):
+            self.step_executor = StepExecutor(rank, self.prepare_prefill, self.prepare_decode,
+                                              self.prepare_sample, self.run_model,
+                                              deps["sample.tokens@1"], reset_context)
+
+            def close():
+                self.step_executor = None
+
+            return Bound(self.step_executor, close)
+
         default_dtype = torch.get_default_dtype()
         factories = {
             CUDA_PLATFORM.id: bind_platform,
@@ -84,6 +95,7 @@ class ModelRunner:
             MODEL_WEIGHTS.id: bind_weights,
             SAMPLER.id: lambda _: Bound(Sampler()),
             PHYSICAL_KV.id: bind_kv,
+            STEP.id: bind_step,
         }
         if not self.enforce_eager:
             factories[CUDA_GRAPH.id] = bind_graph
@@ -235,6 +247,9 @@ class ModelRunner:
         return self.model.compute_logits(graph.replay(input_ids, positions, get_context()))
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+        if self.step_executor is not None:
+            return self.step_executor(seqs, is_prefill)
+        # Initialization warmup precedes physical KV allocation and graph capture.
         return execute_step(seqs, is_prefill, self.rank, self.prepare_prefill, self.prepare_decode,
                             self.prepare_sample, self.run_model, self.sampler, reset_context)
 

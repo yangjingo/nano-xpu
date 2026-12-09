@@ -36,3 +36,17 @@ def test_step_failure_resets_context():
     with pytest.raises(RuntimeError):
         execute_step([], True, 0, fail, fail, fail, fail, fail, lambda: events.append("reset"))
     assert events == ["reset"]
+
+
+def test_bound_step_has_same_semantics_and_depends_on_graph_only_when_enabled():
+    from nanoxpu.engine.step import StepExecutor
+    events = []
+    step = StepExecutor(0, lambda _: ("ids", "pos"), lambda _: ("d", "p"),
+                        lambda _: "temp", lambda *args: args,
+                        lambda logits, temps: SimpleNamespace(tolist=lambda: [logits, temps]),
+                        lambda: events.append("reset"))
+    assert step([], True) == [("ids", "pos", True), "temp"]
+    assert events == ["reset"]
+    eager = next(a for a in cuda_execution_plan(True).atoms if a.id == "step")
+    graph = next(a for a in cuda_execution_plan(False).atoms if a.id == "step")
+    assert "exec.graph@1" not in eager.requires and "exec.graph@1" in graph.requires

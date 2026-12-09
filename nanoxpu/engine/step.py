@@ -10,3 +10,16 @@ def execute_step(seqs, is_prefill, rank, prepare_prefill, prepare_decode,
         return sampler(logits, temperatures).tolist() if rank == 0 else None
     finally:
         reset_context()
+
+
+class StepExecutor:
+    """Bound step invocation; no registry lookups in the request hot path."""
+    def __init__(self, rank, prepare_prefill, prepare_decode, prepare_sample, run_model, sampler, reset_context):
+        self.rank = rank
+        self.prepare_prefill, self.prepare_decode = prepare_prefill, prepare_decode
+        self.prepare_sample, self.run_model = prepare_sample, run_model
+        self.sampler, self.reset_context = sampler, reset_context
+
+    def __call__(self, seqs, is_prefill):
+        return execute_step(seqs, is_prefill, self.rank, self.prepare_prefill, self.prepare_decode,
+                            self.prepare_sample, self.run_model, self.sampler, self.reset_context)

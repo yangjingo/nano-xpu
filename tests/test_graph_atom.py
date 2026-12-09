@@ -18,7 +18,7 @@ def test_graph_buckets_cover_exact_capacity(size, expected):
 def test_graph_is_optional_and_invalidated_by_operator_change():
     eager, captured = cuda_execution_plan(True), cuda_execution_plan(False)
     assert all(a.kind != "artifact" for a in eager.atoms)
-    assert captured.atoms[-1].id == "cuda_graph"
+    assert [a.id for a in captured.atoms][-2:] == ["cuda_graph", "step"]
     candidate = resolve(tuple(replace(a, impl="candidate.gqa") if a.id == CUDA_GQA.id else a
                               for a in captured.atoms), captured.capabilities)
     impact = change_plan(captured, candidate)

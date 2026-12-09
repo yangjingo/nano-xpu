@@ -67,6 +67,15 @@ CUDA_GRAPH = Atom("cuda_graph", "artifact", "nanoxpu.engine.cuda_graph.CUDAGraph
                   owner="model-runner", capabilities=("cuda",), tests=("tests/test_graph_atom.py",))
 
 
+STEP = Atom("step", "logic", "nanoxpu.engine.step.StepExecutor",
+            ("exec.step@1",), ("model.weights@1", "sample.tokens@1", "kv.physical@1"),
+            tests=("tests/test_step_atom.py",))
+
+
 def cuda_execution_plan(enforce_eager=True):
     atoms = (CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV)
-    return resolve(atoms if enforce_eager else atoms + (CUDA_GRAPH,), ("cuda",))
+    if enforce_eager:
+        return resolve(atoms + (STEP,), ("cuda",))
+    graph_step = Atom(STEP.id, STEP.kind, STEP.impl, STEP.provides,
+                      STEP.requires + ("exec.graph@1",), tests=STEP.tests)
+    return resolve(atoms + (CUDA_GRAPH, graph_step), ("cuda",))
