@@ -1,4 +1,3 @@
-from functools import lru_cache
 import torch
 from torch import nn
 
@@ -31,7 +30,6 @@ class RotaryEmbedding(nn.Module):
         return self.pointwise_ops.rope(positions, query, key, self.cos_sin_cache)
 
 
-@lru_cache(1)
 def get_rope(
     head_size: int,
     rotary_dim: int,

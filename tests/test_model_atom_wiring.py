@@ -41,7 +41,11 @@ def test_qwen3_binds_selected_attention_and_ffn_in_every_layer(monkeypatch):
                              num_hidden_layers=3, tie_word_embeddings=False)
     attention, ffn = object(), object()
     model = qwen["Qwen3ForCausalLM"](config, attention, ffn)
+    other = qwen["Qwen3ForCausalLM"](config, attention, ffn)
+    rope = model.model.layers[0].self_attn.rotary_emb
+    assert other.model.layers[0].self_attn.rotary_emb is not rope
     for index, layer in enumerate(model.model.layers):
         assert layer.layer_id == index
         assert layer.self_attn.attn.ops is attention
         assert layer.ffn_executor is ffn
+        assert layer.self_attn.rotary_emb is rope

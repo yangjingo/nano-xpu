@@ -27,6 +27,7 @@ class Qwen3Attention(nn.Module):
         rope_theta: float = 10000,
         rope_scaling: dict | None = None,
         attention_ops: GQAOps | None = None,
+        rotary_emb=None,
     ) -> None:
         super().__init__()
         tp_size = dist.get_world_size()
@@ -56,7 +57,7 @@ class Qwen3Attention(nn.Module):
         )
         if isinstance(rope_scaling, dict):
             rope_theta = rope_scaling.get("rope_theta", rope_theta)
-        self.rotary_emb = get_rope(
+        self.rotary_emb = rotary_emb if rotary_emb is not None else get_rope(
             self.head_dim,
             rotary_dim=self.head_dim,
             max_position=max_position,
@@ -129,6 +130,7 @@ class Qwen3DecoderLayer(nn.Module):
         attention_ops: GQAOps | None = None,
         ffn_executor: FFNExecutor | None = None,
         layer_id: int = 0,
+        rotary_emb=None,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -144,6 +146,7 @@ class Qwen3DecoderLayer(nn.Module):
             rope_theta=getattr(config, "rope_theta", 1000000),
             rope_scaling=getattr(config, "rope_scaling", None),
             attention_ops=attention_ops,
+            rotary_emb=rotary_emb,
         )
         self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
@@ -179,7 +182,13 @@ class Qwen3Model(nn.Module):
     ) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, attention_ops, ffn_executor, i) for i in range(config.num_hidden_layers)])
+        layers = []
+        rotary_emb = None
+        for i in range(config.num_hidden_layers):
+            layer = Qwen3DecoderLayer(config, attention_ops, ffn_executor, i, rotary_emb)
+            rotary_emb = layer.self_attn.rotary_emb
+            layers.append(layer)
+        self.layers = nn.ModuleList(layers)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
