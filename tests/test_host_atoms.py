@@ -12,7 +12,9 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
     calls = []
 
     class Runner:
-        def __init__(self, config, rank, events):
+        def __init__(self, config, rank, events, **options):
+            assert options["selected_plan"].identity == selected.identity
+            assert options["providers"][0].atom == alternate
             config.num_kvcache_blocks = 16
             calls.append(("start", rank))
 
@@ -37,7 +39,16 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
     spec = importlib.util.spec_from_file_location("test_host_llm", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    llm = module.LLMEngine(str(tmp_path), tensor_parallel_size=1)
+    from dataclasses import replace
+    from nanoxpu.atom_catalog import cuda_execution_plan, CUDA_GQA
+    from nanoxpu.atoms import Bound, resolve
+    from nanoxpu.atom_registry import Provider
+    default = cuda_execution_plan(False)
+    alternate = replace(CUDA_GQA, impl="test.registered_gqa")
+    selected = resolve(tuple(alternate if a.id == alternate.id else a for a in default.atoms), default.capabilities)
+    llm = module.LLMEngine(str(tmp_path), tensor_parallel_size=1,
+                           worker_manifest=selected.public_dict(),
+                           worker_providers=(Provider(alternate, lambda _: Bound(object())),))
     try:
         snap = llm.inspect_atoms()
         assert {a["status"] for a in snap["host"]["atoms"]} == {"ACTIVE"}

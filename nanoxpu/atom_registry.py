@@ -45,7 +45,7 @@ class ProviderRegistry:
         return Bindings(plan, self.factories(plan, available_capabilities=available_capabilities))
 
 
-def bind_registered(default: Plan, factories, *, selected: Plan | None = None, alternatives=()):
+def select_factories(default: Plan, factories, *, selected: Plan | None = None, alternatives=()):
     """Compose a scope using explicitly registered providers.
 
     All original slots, their interface and ownership are mandatory; only
@@ -63,4 +63,9 @@ def bind_registered(default: Plan, factories, *, selected: Plan | None = None, a
             raise ValueError("manifest changes scope contract or ownership")
     base = ProviderRegistry.from_plan(default, factories)
     registry = ProviderRegistry((*base.entries.values(), *alternatives))
-    return registry.bind(target, available_capabilities=default.capabilities)
+    return target, registry.factories(target, available_capabilities=default.capabilities)
+
+
+def bind_registered(default: Plan, factories, *, selected: Plan | None = None, alternatives=()):
+    target, bound_factories = select_factories(default, factories, selected=selected, alternatives=alternatives)
+    return Bindings(target, bound_factories)

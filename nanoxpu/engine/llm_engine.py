@@ -1,4 +1,5 @@
 import atexit
+import pickle
 from dataclasses import fields
 from time import perf_counter
 from tqdm.auto import tqdm
@@ -13,16 +14,34 @@ from nanoxpu.engine.model_runner import ModelRunner
 from nanoxpu.engine.process_lifecycle import WorkerProcesses
 from nanoxpu.engine.host_step import HostStep
 from nanoxpu.atoms import Bound
-from nanoxpu.atom_registry import bind_registered
-from nanoxpu.atom_catalog import host_plan
+from nanoxpu.atom_registry import bind_registered, select_factories
+from nanoxpu.atom_catalog import host_plan, cuda_execution_plan
+from nanoxpu.atom_manifest import parse_manifest
+from nanoxpu.atoms import Plan
 
 
 class LLMEngine:
 
-    def __init__(self, model, **kwargs):
+    def __init__(self, model, *, worker_manifest=None, worker_providers=(), **kwargs):
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
+        worker_options = {}
+        if worker_manifest is not None or worker_providers:
+            default = cuda_execution_plan(config.enforce_eager, config.tensor_parallel_size)
+            selected = worker_manifest if isinstance(worker_manifest, Plan) else (
+                parse_manifest(worker_manifest) if worker_manifest is not None else default)
+            providers = tuple(worker_providers)
+            # Validate before starting any rank. Real factories are bound inside
+            # ModelRunner; this preflight imports no manifest-selected code.
+            select_factories(default, {a.id: lambda _: Bound(None) for a in default.atoms},
+                             selected=selected, alternatives=providers)
+            worker_options = {"selected_plan": selected, "providers": providers}
+            if config.tensor_parallel_size > 1:
+                try:
+                    pickle.dumps(worker_options)
+                except Exception as exc:
+                    raise ValueError("TP provider factories must be spawn-picklable") from exc
         Sequence.block_size = config.kvcache_block_size
         self.workers = WorkerProcesses()
         self.ps = self.workers.processes
@@ -33,14 +52,14 @@ class LLMEngine:
         def start_workers():
             for i in range(1, config.tensor_parallel_size):
                 event = ctx.Event()
-                self.workers.start(ctx.Process(target=ModelRunner, args=(config, i, event)))
+                self.workers.start(ctx.Process(target=ModelRunner, args=(config, i, event), kwargs=worker_options))
                 self.events.append(event)
 
         def stop_workers():
             self.workers.stop(timeout=5 if self._host_started else 1, graceful=self._host_started)
 
         def bind_runner(_):
-            runner = ModelRunner(config, 0, self.events)
+            runner = ModelRunner(config, 0, self.events, **worker_options)
             return Bound(runner, lambda: runner.call("exit"))
 
         def bind_tokenizer(_):

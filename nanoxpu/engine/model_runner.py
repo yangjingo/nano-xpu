@@ -5,7 +5,6 @@ from nanoxpu.platform import CUDAPlatform, CUDADeviceOps
 from nanoxpu.atoms import Bound
 from nanoxpu.atom_registry import bind_registered
 from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, WARMUP, STEP, TP_CHANNEL, cuda_execution_plan
-from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.layers.dense_ops import TorchDense, TorchCollective
 import torch.nn.functional as F
@@ -92,12 +91,16 @@ class ModelRunner:
             channel = TPChannel(config, rank, event, deps["collective.tp@1"].barrier)
             return Bound(channel, channel.close, channel.start)
 
+        def bind_attention(_):
+            from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
+            return Bound(CUDAAttentionOps())
+
         default_dtype = torch.get_default_dtype()
         factories = {
             CUDA_PLATFORM.id: bind_platform,
             CUDA_DEVICE.id: bind_device,
             BATCH.id: bind_batch,
-            CUDA_GQA.id: lambda _: Bound(CUDAAttentionOps()),
+            CUDA_GQA.id: bind_attention,
             LOCAL_FFN.id: lambda _: Bound(LocalFFNExecutor()),
             DENSE_OPS.id: lambda _: Bound(TorchDense(F)),
             COLLECTIVE.id: lambda _: Bound(TorchCollective(dist)),
