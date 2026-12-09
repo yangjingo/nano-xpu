@@ -6,10 +6,11 @@ from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, cuda_execution_plan
 from nanoxpu.layers.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.engine.weights import ModelWeights
+from nanoxpu.engine.step import execute_step
 
 from nanoxpu.config import Config
 from nanoxpu.engine.sequence import Sequence
@@ -49,12 +50,13 @@ class ModelRunner:
             CUDA_GQA.id: lambda _: Bound(CUDAAttentionOps()),
             LOCAL_FFN.id: lambda _: Bound(LocalFFNExecutor()),
             MODEL_WEIGHTS.id: bind_weights,
+            SAMPLER.id: lambda _: Bound(Sampler()),
         })
         try:
             self.platform_atoms.start()
             self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
             self.model = self.platform_atoms.get("model.weights@1").model
-            self.sampler = Sampler()
+            self.sampler = self.platform_atoms.get("sample.tokens@1")
             self.warmup_model()
             self.allocate_kv_cache()
             if not self.enforce_eager:
@@ -237,12 +239,8 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
-        reset_context()
-        return token_ids
+        return execute_step(seqs, is_prefill, self.rank, self.prepare_prefill, self.prepare_decode,
+                            self.prepare_sample, self.run_model, self.sampler, reset_context)
 
     @torch.inference_mode()
     def capture_cudagraph(self):

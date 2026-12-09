@@ -52,5 +52,10 @@ MODEL_WEIGHTS = Atom("model_weights", "state", "nanoxpu.engine.weights.ModelWeig
                      tests=("tests/test_weight_atom.py", "tests/test_model_atom_wiring.py"))
 
 
+SAMPLER = Atom("sampler", "logic", "nanoxpu.layers.sampler.Sampler",
+               ("sample.tokens@1",), ("platform.cuda.lifecycle@1",),
+               capabilities=("cuda",), tests=("tests/test_step_atom.py",))
+
+
 def cuda_execution_plan():
-    return resolve((CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS), ("cuda",))
+    return resolve((CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER), ("cuda",))
