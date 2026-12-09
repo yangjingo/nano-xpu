@@ -116,11 +116,13 @@ def change_plan(old: Plan, new: Plan, *, environment_changed=False):
 class Bound:
     value: object
     close: Callable[[], None] | None = None
+    start: Callable[[], None] | None = None
 
 
 class Bindings:
     """Owner-thread lifecycle. Factories own any partial initialization on error.
-    A failed close keeps the dependency chain alive until a retry can prove safety.
+    Bound.start runs only after ownership is recorded. Its close must be safe
+    after partial initialization. A failed close keeps the dependency chain alive.
     """
     def __init__(self, plan: Plan, factories):
         if resolve(plan.atoms, plan.capabilities) != plan:
@@ -150,6 +152,9 @@ class Bindings:
                 if not isinstance(resource, Bound):
                     raise TypeError(f"{a.id}: factory must return Bound")
                 self._owned.append((a, resource))
+                # Register ownership before starting resources that may fail partially.
+                if resource.start is not None:
+                    resource.start()
                 self._values.update({c: resource.value for c in a.provides})
         except BaseException:
             self.close()
@@ -172,7 +177,7 @@ class Bindings:
                 raise RuntimeError("close must return None after safe release")
             self._owned.pop()
             for c in a.provides:
-                del self._values[c]
+                self._values.pop(c, None)
         self.closed = True
 
 

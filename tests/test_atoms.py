@@ -129,3 +129,31 @@ def test_cuda_lifecycle_atom_with_fake_device():
     bindings.close()
     assert calls == [("init", ("nccl", "tcp://localhost:12345"), {"world_size": 2, "rank": 1}),
                      ("device", 1), "sync", "destroy"]
+
+
+def test_partial_start_failure_is_owned_and_failed_close_retains_provider():
+    events = []
+    fail_close = [True]
+
+    def start():
+        events.append("start")
+        raise RuntimeError("partial startup")
+
+    def close():
+        events.append("close")
+        if fail_close[0]:
+            raise RuntimeError("cannot fence startup")
+
+    b = Bindings(scheduler_plan(), {
+        "blocks": lambda _: Bound("pool", lambda: events.append("blocks")),
+        "prefill": lambda _: Bound("policy", lambda: events.append("prefill")),
+        "scheduler": lambda _: Bound(None, close=close, start=start),
+    })
+    with pytest.raises(RuntimeError, match="cannot fence startup"):
+        b.start()
+    assert events == ["start", "close"]
+    assert not b.ready and not b.closed
+    fail_close[0] = False
+    b.close()
+    assert events == ["start", "close", "close", "prefill", "blocks"]
+    assert b.closed
