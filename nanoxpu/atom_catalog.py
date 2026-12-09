@@ -99,8 +99,13 @@ SAMPLER = Atom("sampler", "logic", "nanoxpu.layers.sampler.Sampler",
                capabilities=("cuda",), tests=("tests/test_step_atom.py",), sources=("nanoxpu/layers/sampler.py",))
 
 
+WARMUP = Atom("warmup", "logic", "nanoxpu.engine.warmup.WorkerWarmup",
+              ("exec.warmup@1",), ("platform.device@1", "exec.batch@1", "model.exec@1", "sample.tokens@1"),
+              tests=("tests/test_worker_composition.py",), sources=("nanoxpu/engine/warmup.py",))
+
+
 PHYSICAL_KV = Atom("physical_kv", "state", "nanoxpu.kv.storage.PagedKVPool",
-                   ("kv.physical@1",), ("platform.cuda.lifecycle@1", "model.weights@1", "model.exec@1", "sample.tokens@1", "platform.device@1", "exec.batch@1"),
+                   ("kv.physical@1",), ("platform.device@1", "model.weights@1", "exec.warmup@1"),
                    owner="model-runner", capabilities=("cuda",), tests=("tests/test_physical_kv_atom.py",), sources=("nanoxpu/kv/storage.py",))
 
 
@@ -115,13 +120,13 @@ STEP = Atom("step", "logic", "nanoxpu.engine.step.StepExecutor",
 
 
 TP_CHANNEL = Atom("tp_channel", "state", "nanoxpu.engine.tp_channel.TPChannel",
-                  ("worker.tp_channel@1",), ("platform.cuda.lifecycle@1", "exec.step@1"),
+                  ("worker.tp_channel@1",), ("collective.tp@1", "exec.step@1"),
                   owner="model-runner", capabilities=("cuda", "tp"),
                   tests=("tests/test_tp_channel_atom.py",), sources=("nanoxpu/engine/tp_channel.py", "nanoxpu/engine/identity.py"))
 
 
 def cuda_execution_plan(enforce_eager=True, world_size=1):
-    atoms = (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, BATCH, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV)
+    atoms = (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, BATCH, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, WARMUP, PHYSICAL_KV)
     if enforce_eager:
         atoms += (STEP,)
     else:

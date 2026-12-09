@@ -23,3 +23,19 @@ class StepExecutor:
     def __call__(self, seqs, is_prefill):
         return execute_step(seqs, is_prefill, self.rank, self.prepare_prefill, self.prepare_decode,
                             self.prepare_sample, self.run_model, self.sampler, self.reset_context)
+
+
+def bind_step_executor(rank, batch, model, sampler, inference_mode, graph=None):
+    """Every execution dependency is bound from the resolved plan."""
+    from nanoxpu.utils.context import get_context, reset_context
+
+    def run_model(ids, positions, is_prefill):
+        with inference_mode():
+            if is_prefill or graph is None or not graph.supports(ids.size(0)):
+                hidden = model.forward(ids, positions)
+            else:
+                hidden = graph.replay(ids, positions, get_context())
+            return model.logits(hidden)
+
+    return StepExecutor(rank, batch.prepare_prefill, batch.prepare_decode,
+                        batch.prepare_sample, run_model, sampler, reset_context)

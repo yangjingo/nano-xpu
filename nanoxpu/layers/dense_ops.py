@@ -8,6 +8,7 @@ class DenseOps(Protocol):
 
 
 class Collective(Protocol):
+    def barrier(self) -> None: ...
     def rank(self) -> int: ...
     def size(self) -> int: ...
     def all_reduce(self, tensor) -> None: ...
@@ -28,6 +29,9 @@ class TorchDense:
 class TorchCollective:
     def __init__(self, dist):
         self.dist = dist
+
+    def barrier(self):
+        self.dist.barrier()
 
     def rank(self):
         return self.dist.get_rank()
