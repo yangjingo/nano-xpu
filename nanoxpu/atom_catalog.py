@@ -42,5 +42,9 @@ CUDA_GQA = Atom("cuda_gqa", "logic", "nanoxpu.layers.attention.CUDAAttentionOps"
                 capabilities=("cuda",), tests=("tests/test_attention_atoms.py",))
 
 
+LOCAL_FFN = Atom("local_ffn", "logic", "nanoxpu.layers.ffn_executor.LocalFFNExecutor",
+                 ("ffn.dense@1",), tests=("tests/test_ffn_atom.py",))
+
+
 def cuda_execution_plan():
-    return resolve((CUDA_PLATFORM, CUDA_GQA), ("cuda",))
+    return resolve((CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN), ("cuda",))

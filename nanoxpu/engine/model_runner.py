@@ -6,8 +6,9 @@ from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, cuda_execution_plan
 from nanoxpu.layers.attention import CUDAAttentionOps
+from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 
 from nanoxpu.config import Config
 from nanoxpu.engine.sequence import Sequence
@@ -36,12 +37,14 @@ class ModelRunner:
         self.platform_atoms = Bindings(cuda_execution_plan(), {
             CUDA_PLATFORM.id: bind_platform,
             CUDA_GQA.id: lambda _: Bound(CUDAAttentionOps()),
+            LOCAL_FFN.id: lambda _: Bound(LocalFFNExecutor()),
         }).start()
         self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config, self.platform_atoms.get("attention.gqa@1"))
+        self.model = Qwen3ForCausalLM(hf_config, self.platform_atoms.get("attention.gqa@1"),
+                                    self.platform_atoms.get("ffn.dense@1"))
         load_model(self.model, config.model)
         self.sampler = Sampler()
         self.warmup_model()

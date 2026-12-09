@@ -1,7 +1,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
-from nanoxpu.atom_catalog import CUDA_GQA, CUDA_PLATFORM, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_GQA, CUDA_PLATFORM, LOCAL_FFN, cuda_execution_plan
 from nanoxpu.atoms import change_plan, resolve
 from nanoxpu.layers.attention_ops import execute_gqa
 
@@ -50,7 +50,7 @@ def test_gqa_prefill_warmup_and_prefix_and_decode_paths():
 
 def test_gqa_provider_change_does_not_change_platform_identity():
     p = cuda_execution_plan()
-    candidate = resolve((CUDA_PLATFORM, replace(CUDA_GQA, impl="test.other")), ("cuda",))
+    candidate = resolve((CUDA_PLATFORM, replace(CUDA_GQA, impl="test.other"), LOCAL_FFN), ("cuda",))
     result = change_plan(p, candidate)
     assert result["affected_atoms"] == ["cuda_gqa"]
     assert result["unchanged_state_candidates"] == ["cuda_platform"]

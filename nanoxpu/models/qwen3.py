@@ -6,6 +6,7 @@ from transformers import Qwen3Config
 from nanoxpu.layers.activation import SiluAndMul
 from nanoxpu.layers.attention import Attention
 from nanoxpu.layers.attention_ops import GQAOps
+from nanoxpu.layers.ffn_executor import FFNExecutor, LocalFFNExecutor
 from nanoxpu.layers.layernorm import RMSNorm
 from nanoxpu.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from nanoxpu.layers.rotary_embedding import get_rope
@@ -126,8 +127,12 @@ class Qwen3DecoderLayer(nn.Module):
         self,
         config: Qwen3Config,
         attention_ops: GQAOps | None = None,
+        ffn_executor: FFNExecutor | None = None,
+        layer_id: int = 0,
     ) -> None:
         super().__init__()
+        self.layer_id = layer_id
+        self.ffn_executor = LocalFFNExecutor() if ffn_executor is None else ffn_executor
         self.self_attn = Qwen3Attention(
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -159,7 +164,7 @@ class Qwen3DecoderLayer(nn.Module):
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
         hidden_states = self.self_attn(positions, hidden_states)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.ffn_executor.execute(self.layer_id, self.mlp, hidden_states)
         return hidden_states, residual
 
 
@@ -171,7 +176,7 @@ class Qwen3Model(nn.Module):
     ) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, attention_ops) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([Qwen3DecoderLayer(config, attention_ops, ffn_executor, i) for i in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
@@ -200,9 +205,10 @@ class Qwen3ForCausalLM(nn.Module):
         self,
         config: Qwen3Config,
         attention_ops: GQAOps | None = None,
+        ffn_executor: FFNExecutor | None = None,
     ) -> None:
         super().__init__()
-        self.model = Qwen3Model(config, attention_ops)
+        self.model = Qwen3Model(config, attention_ops, ffn_executor)
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         if config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.embed_tokens.weight.data
