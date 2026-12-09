@@ -18,6 +18,7 @@ from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.kv.descriptor import KVDescriptor
 from nanoxpu.kv.connector import KVConnector
 from nanoxpu.kv.leases import LeaseTable
+from nanoxpu.kv.quarantine import StageQuarantine
 from nanoxpu.sampling_params import SamplingParams
 from nanoxpu.server.engine import Completion, InvalidRequest
 from nanoxpu.server.metadata import Capabilities, Fingerprints
@@ -59,12 +60,19 @@ class StageEngine:
         self.max_leases, self.max_pinned_bytes = max_leases, max_pinned_bytes
         self.scheduler = None
         self.leases = None
-        self.quarantine = {}
-        self.healthy = True
+        self.quarantine_state = None
         self.started = False
         self.owner = None
         self.closed = False
         self.atoms = None
+
+    @property
+    def quarantine(self):
+        return self.quarantine_state.entries if self.quarantine_state is not None else {}
+
+    @property
+    def healthy(self):
+        return self.quarantine_state is None or self.quarantine_state.healthy
 
     def _owner(self):
         if threading.get_ident() != self.owner:
@@ -86,9 +94,14 @@ class StageEngine:
                 scheduler_policy=self.config.scheduler_policy))
             return Bound(self.scheduler)
 
+        def bind_quarantine(deps):
+            self.quarantine_state = StageQuarantine(self._release, deps["stage.model@1"].cancel_and_fence,
+                                                    self.transfer_timeout)
+            return Bound(self.quarantine_state, close=self.quarantine_state.close)
+
         def bind_lease(_):
             self.leases = LeaseTable(self.max_leases, self.max_pinned_bytes)
-            return Bound(self.leases, close=self._close_leases)
+            return Bound(self.leases, close=self.leases.close)
 
         plan = stage_plan(implementation(self.model),
                           f"{implementation(self.connector)}:{self.connector.kind}:{self.connector.version}")
@@ -97,6 +110,7 @@ class StageEngine:
             "stage_scheduler": bind_scheduler,
             "stage_transport": lambda _: Bound(self.connector, self.connector.close,
                                                 lambda: self.connector.start(self.config)),
+            "stage_quarantine": bind_quarantine,
             "stage_lease": bind_lease,
         })
         self.atoms.start()
@@ -211,8 +225,7 @@ class StageEngine:
             if not compute_safe:
                 compute_safe = self._fence_model()
                 if not compute_safe:
-                    self.healthy = False
-                    self.quarantine[lease_id] = (seq, None, True)
+                    self.quarantine_state.retain(lease_id, seq, None, True)
             if exported:
                 self.leases.handle("cancel", lease_id, self.config.engine_generation)
             raise
@@ -281,8 +294,7 @@ class StageEngine:
             except Exception:
                 pass  # Source TTL still owns its pin; failure does not prove destination safety.
             if not safe or not compute_safe:
-                self.healthy = False
-                self.quarantine[descriptor.lease_id] = (seq, None if safe else transfer, not compute_safe)
+                self.quarantine_state.retain(descriptor.lease_id, seq, None if safe else transfer, not compute_safe)
             raise
         finally:
             if safe and compute_safe:
@@ -291,20 +303,9 @@ class StageEngine:
     def tick(self):
         self._owner()
         self.leases.tick()
-        for lease_id, (seq, transfer, compute_pending) in list(self.quarantine.items()):
-            if (transfer is None or transfer.cancel_and_fence(0)) and (not compute_pending or self.model.cancel_and_fence(0)):
-                self._release(seq)
-                del self.quarantine[lease_id]
+        self.quarantine_state.reap()
         return self.healthy and self.leases.healthy
 
-    def _close_leases(self):
-        self.leases.close()
-        for lease_id, (seq, transfer, compute_pending) in list(self.quarantine.items()):
-            if (transfer is None or transfer.cancel_and_fence(self.transfer_timeout)) and (not compute_pending or self._fence_model()):
-                self._release(seq)
-                del self.quarantine[lease_id]
-        if self.quarantine:
-            raise RuntimeError("destination transfers are not fenced; allocations remain quarantined")
     def close(self):
         if self.owner is None:
             return

@@ -48,11 +48,16 @@ def stage_plan(model_impl: str, connector_impl: str):
                  ("stage.scheduler@1",), ("stage.model@1",), tests=("tests/engine",))
     transport = Atom("stage_transport", "state", connector_impl, ("kv.transfer@1",),
                      ("stage.model@1", "stage.scheduler@1"), owner="stage-engine",
-                     tests=("tests/kv", "tests/engine/test_stage_engine.py"))
+                     tests=("tests/kv", "tests/engine/test_stage_engine.py"),
+                     sources=("nanoxpu/kv/connector.py", "nanoxpu/kv/descriptor.py"))
+    quarantine = Atom("stage_quarantine", "state", "nanoxpu.kv.quarantine.StageQuarantine",
+                      ("kv.quarantine@1",), ("kv.transfer@1", "stage.model@1", "stage.scheduler@1"),
+                      owner="stage-engine", tests=("tests/engine/test_stage_engine.py",),
+                      sources=("nanoxpu/kv/quarantine.py",))
     lease = Atom("stage_lease", "state", "nanoxpu.kv.leases.LeaseTable",
-                 ("kv.lease@1",), ("kv.transfer@1", "stage.scheduler@1"),
-                 owner="stage-engine", tests=("tests/kv", "tests/engine/test_stage_engine.py"))
-    return resolve((model, sched, transport, lease))
+                 ("kv.lease@1",), ("kv.transfer@1", "stage.scheduler@1", "kv.quarantine@1"),
+                 owner="stage-engine", tests=("tests/kv", "tests/engine/test_stage_engine.py"), sources=("nanoxpu/kv/leases.py",))
+    return resolve((model, sched, transport, quarantine, lease))
 
 
 CUDA_GQA = Atom("cuda_gqa", "logic", "nanoxpu.vendor.cuda.attention.CUDAAttentionOps",

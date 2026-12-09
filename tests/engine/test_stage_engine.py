@@ -266,8 +266,9 @@ def test_stage_atom_composition_and_normal_shutdown(tmp_path):
     engine = StageEngine(config, CPUModel(), CPUConnector(CPUHub()))
     engine.start()
     assert [a.id for a in engine.atoms.plan.atoms] == [
-        "stage_model", "stage_scheduler", "stage_transport", "stage_lease"]
+        "stage_model", "stage_scheduler", "stage_transport", "stage_quarantine", "stage_lease"]
     assert engine.atoms.get("kv.lease@1") is engine.leases
+    assert engine.atoms.get("kv.quarantine@1") is engine.quarantine_state
     assert engine.atoms.get("kv.transfer@1") is engine.connector
     engine.close()
     assert engine.closed and engine.model.closed and engine.atoms.closed
