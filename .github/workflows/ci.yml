@@ -34,6 +34,7 @@ jobs:
       - run: python -m pip install -r .github/ci/requirements.txt
       - name: Check Python errors
         run: |
+          python .github/ci/code_budget.py
           python -m ruff check .
           python -m compileall -q nanoxpu tests .github/ci
           python -m unittest discover -s .github/ci -p 'test_*.py' -v
@@ -78,6 +79,7 @@ jobs:
         run: |
           python -c "import importlib.util; assert all(importlib.util.find_spec(name) is None for name in ('torch', 'transformers', 'triton', 'flash_attn'))"
           python -c "import importlib.metadata as m, importlib.util as u; import nanoxpu; from pathlib import Path; import os; assert not Path(nanoxpu.__file__).is_relative_to(Path(os.environ['GITHUB_WORKSPACE'])); assert u.find_spec('nanovllm') is None; assert m.distribution('nano-xpu').metadata['Name'] == 'nano-xpu'; assert next(e for e in m.distribution('nano-xpu').entry_points if e.name == 'nano-xpu').value == 'nanoxpu.cli:main'"
+          nano-xpu inspect atoms
           nano-xpu serve --help
           python -m nanoxpu serve --help
           nano-xpu _worker --help

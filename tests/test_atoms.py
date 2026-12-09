@@ -1,0 +1,101 @@
+import json
+from dataclasses import replace
+from threading import Thread
+import pytest
+
+from nanoxpu.atoms import Atom, Bound, Bindings, resolve, change_plan
+from nanoxpu.atom_catalog import BLOCKS, PREFILL, SCHEDULER, scheduler_plan
+from nanoxpu.cli import main
+from nanoxpu.engine.policy import FCFSPrefill, PrefillSnapshot, checked_admission
+
+
+def test_resolve_identity_and_reject_invalid_graphs():
+    p = scheduler_plan()
+    assert p.identity == resolve((SCHEDULER, PREFILL, BLOCKS)).identity
+    assert [a.id for a in p.atoms][-1] == "scheduler"
+    with pytest.raises(ValueError, match="duplicate provider"):
+        resolve((BLOCKS, replace(BLOCKS, id="other")))
+    with pytest.raises(ValueError, match="missing contracts"):
+        resolve((SCHEDULER, PREFILL))
+    with pytest.raises(ValueError, match="cyclic"):
+        resolve((replace(BLOCKS, requires=("sched.step@1",)), PREFILL, SCHEDULER))
+    with pytest.raises(ValueError, match="capability"):
+        resolve((replace(PREFILL, capabilities=("npu",)),))
+
+
+def test_change_propagates_to_artifact():
+    graph = Atom("graph", "artifact", "test.graph", ("graph@1",), ("sched.step@1",), owner="runner")
+    old = resolve((BLOCKS, PREFILL, SCHEDULER, graph))
+    new = resolve((BLOCKS, replace(PREFILL, impl="test.candidate"), SCHEDULER, graph))
+    change = change_plan(old, new)
+    assert change["affected_atoms"] == ["graph", "prefill", "scheduler"]
+    assert change["invalidate_artifacts"] == ["graph"]
+    assert change["retained_state"] == []
+    assert change["unchanged_state_candidates"] == ["blocks"]
+    assert change_plan(old, old)["action"] == "no_change"
+
+
+def test_bindings_cleanup_failure_keeps_dependencies_and_can_retry():
+    events = []
+    fail = [True]
+    def close_sched():
+        if fail[0]:
+            raise RuntimeError("not fenced")
+        events.append("scheduler")
+    b = Bindings(scheduler_plan(), {
+        "blocks": lambda _: Bound("pool", lambda: events.append("blocks")),
+        "prefill": lambda _: Bound("policy", lambda: events.append("prefill")),
+        "scheduler": lambda deps: Bound(tuple(deps.values()), close_sched),
+    }).start()
+    assert b.get("sched.step@1") == ("pool", "policy")
+    with pytest.raises(RuntimeError, match="not fenced"):
+        b.close()
+    assert events == []
+    fail[0] = False
+    b.close()
+    assert events == ["scheduler", "prefill", "blocks"]
+    b.close()
+
+
+def test_init_failure_unwinds():
+    events = []
+    def fail(_):
+        raise RuntimeError("init failure")
+    b = Bindings(scheduler_plan(), {
+        "blocks": lambda _: Bound(None, lambda: events.append("blocks")),
+        "prefill": lambda _: Bound(None, lambda: events.append("prefill")),
+        "scheduler": fail,
+    })
+    with pytest.raises(RuntimeError, match="init failure"):
+        b.start()
+    assert events == ["prefill", "blocks"]
+    assert b.closed
+
+
+def test_owner_thread_and_inspection(capsys):
+    b = Bindings(scheduler_plan(), {a.id: lambda _: Bound(None) for a in scheduler_plan().atoms}).start()
+    errors = []
+    def other():
+        try:
+            b.close()
+        except RuntimeError as exc:
+            errors.append(str(exc))
+    t = Thread(target=other)
+    t.start()
+    t.join()
+    assert errors and b.ready
+    b.close()
+    main(["inspect", "atoms"])
+    obj = json.loads(capsys.readouterr().out)
+    assert obj["scope"] == "builtin-scheduler"
+    assert obj["plan_identity"] == scheduler_plan().identity
+
+
+def test_policy_snapshot_validation():
+    assert checked_admission(FCFSPrefill(), PrefillSnapshot(4, 10, 0)) == 4
+    assert checked_admission(FCFSPrefill(), PrefillSnapshot(4, 10, 1)) == 0
+    class Invalid:
+        def admit(self, snapshot):
+            return 5
+    with pytest.raises(ValueError, match="invalid prefill"):
+        checked_admission(Invalid(), PrefillSnapshot(4, 10, 0))

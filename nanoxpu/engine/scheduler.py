@@ -3,16 +3,31 @@ from collections import deque
 from nanoxpu.config import Config
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.engine.block_manager import BlockManager
+from nanoxpu.engine.policy import FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission
+from nanoxpu.atoms import Bindings, Bound
+from nanoxpu.atom_catalog import BLOCKS, PREFILL, scheduler_plan
 
 
 class Scheduler:
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, prefill_policy: PrefillPolicy | None = None, policy_atom=PREFILL):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        if (policy_atom == PREFILL) != (prefill_policy is None):
+            raise ValueError("custom policy requires its own atom identity and implementation")
+        if policy_atom.kind != "logic" or policy_atom.provides != ("sched.prefill@1",) or policy_atom.requires:
+            raise ValueError("expected pure sched.prefill@1 logic atom")
+        self.atom_plan = scheduler_plan(policy_atom)
+        # The scheduler remains the owner; bind once, not in the hot path.
+        atoms = Bindings(self.atom_plan, {
+            BLOCKS.id: lambda _: Bound(BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)),
+            policy_atom.id: lambda _: Bound(FCFSPrefill() if prefill_policy is None else prefill_policy),
+            "scheduler": lambda _: Bound(self),
+        }).start()
+        self.block_manager = atoms.get("kv.blocks@1")
+        self.prefill_policy = atoms.get("sched.prefill@1")
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
 
@@ -39,11 +54,12 @@ class Scheduler:
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
-            if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
+            amount = checked_admission(self.prefill_policy, PrefillSnapshot(remaining, num_tokens, len(scheduled_seqs)))
+            if amount == 0:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
-            seq.num_scheduled_tokens = min(num_tokens, remaining)
+            seq.num_scheduled_tokens = amount
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 seq.status = SequenceStatus.RUNNING

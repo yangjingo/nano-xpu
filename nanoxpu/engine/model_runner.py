@@ -4,6 +4,7 @@ import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
+from nanoxpu.platform import CUDAPlatform
 
 from nanoxpu.config import Config
 from nanoxpu.engine.sequence import Sequence
@@ -24,8 +25,8 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
-        dist.init_process_group("nccl", f"tcp://localhost:{config.distributed_port}", world_size=self.world_size, rank=rank)
-        torch.cuda.set_device(rank)
+        self.platform = CUDAPlatform(torch, dist)
+        self.platform.start(config, rank)
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
@@ -56,8 +57,7 @@ class ModelRunner:
                 self.shm.unlink()
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
-        torch.cuda.synchronize()
-        dist.destroy_process_group()
+        self.platform.close()
 
     def loop(self):
         while True:
