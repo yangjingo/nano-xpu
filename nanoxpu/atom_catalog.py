@@ -229,3 +229,18 @@ def planning_plan(mode):
                    tests=("tests/deployment/test_planner.py",),
                    sources=("nanoxpu/deployment/planner.py",))
     return resolve(topology_plan(mode).atoms + (planner,))
+
+
+def node_plan():
+    root = Atom("node_root", "state", "pathlib.Path", ("node.root@1",), owner="node-rpc",
+                tests=("tests/deployment/test_helper.py",))
+    actions = tuple(Atom("node_" + name, "logic", "nanoxpu.deployment.helper." + name,
+                         ("node." + name + "@1",),
+                         ("node.status@1",) if name == "start" else (),
+                         tests=("tests/deployment/test_helper.py",),
+                         sources=("nanoxpu/deployment/helper.py",))
+                    for name in ("preflight", "status", "start", "stop", "logs"))
+    agent = Atom("node_agent", "logic", "nanoxpu.deployment.helper.NodeAgent",
+                 ("node.dispatch@1",), ("node.root@1",) + tuple(a.provides[0] for a in actions),
+                 tests=("tests/deployment/test_processes.py",), sources=("nanoxpu/deployment/helper.py",))
+    return resolve((root, *actions, agent))

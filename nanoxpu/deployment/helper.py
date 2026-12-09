@@ -17,6 +17,9 @@ from nanoxpu.deployment.state import (
     read_json, safe_name, state_root, stop_owned_tree,
 )
 from nanoxpu.deployment.supervisor import detached_options, role_directory
+from nanoxpu.atom_catalog import node_plan
+from nanoxpu.atom_registry import bind_registered
+from nanoxpu.atoms import Bound
 
 
 class ProcessSpec(StrictModel):
@@ -171,7 +174,7 @@ def status(request, root):
     return record
 
 
-def start(request, root):
+def start(request, root, *, status_check=status):
     directory = role_directory(request.name, request.role_id, root)
     record_path = directory / "state.json"
     with file_lock(Path(root) / "host.lock"):
@@ -184,7 +187,7 @@ def start(request, root):
                 raise RuntimeError("role belongs to another config/generation; stop it before starting")
             if request.owner and request.owner != existing["owner"]:
                 raise RuntimeError("role belongs to another controller attempt")
-            return status(request, root)
+            return status_check(request, root)
         if existing and owned_process(existing.get("worker")) is not None:
             raise RuntimeError("prior worker is still alive; stop its recorded owner first")
         require_resources_free(request, root)
@@ -218,7 +221,7 @@ def start(request, root):
             raise
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        result = status(request, root)
+        result = status_check(request, root)
         if result["phase"] != "STARTING":
             if result["phase"] != "RUNNING":
                 raise RuntimeError("worker failed to start; inspect its retained supervisor/worker logs")
@@ -261,22 +264,41 @@ def stop(request, root):
         return record
 
 
-def dispatch(request: HelperRequest, root=None):
-    root = Path(root or state_root())
-    if request.action == "preflight":
-        return preflight(request, root)
-    if request.action == "start":
-        return start(request, root)
-    if request.action == "status":
-        return status(request, root)
-    if request.action == "stop":
-        return stop(request, root)
+def logs(request, root):
     path = role_directory(request.name, request.role_id, root) / "worker.log"
     if not path.is_file():
         return {"text": ""}
     with path.open("rb") as log:
         log.seek(max(0, path.stat().st_size - request.log_bytes))
         return {"text": log.read(request.log_bytes).decode("utf-8", errors="replace")}
+
+
+class NodeAgent:
+    """One RPC invocation; persistent role ownership remains in the ledger."""
+    def __init__(self, root, actions):
+        self.root, self.actions = root, actions
+
+    def dispatch(self, request):
+        return self.actions[request.action](request, self.root)
+
+
+def dispatch(request: HelperRequest, root=None):
+    runtime = bind_registered(node_plan(), {
+        "node_root": lambda _: Bound(Path(root or state_root())),
+        "node_preflight": lambda _: Bound(preflight),
+        "node_status": lambda _: Bound(status),
+        "node_start": lambda deps: Bound(lambda req, path: start(req, path, status_check=deps["node.status@1"])),
+        "node_stop": lambda _: Bound(stop),
+        "node_logs": lambda _: Bound(logs),
+        "node_agent": lambda deps: Bound(NodeAgent(deps["node.root@1"], {
+            name: deps[f"node.{name}@1"] for name in ("preflight", "status", "start", "stop", "logs")
+        })),
+    }).start()
+    try:
+        return runtime.get("node.dispatch@1").dispatch(request)
+    finally:
+        # Closing an RPC scope never destroys a detached role's resources.
+        runtime.close()
 
 
 def main():
