@@ -1,8 +1,8 @@
 # RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
 
 - 方案状态：草案，待评审。
-- 实施状态：现有推理链、架构、控制、前端及节点命令已接入原子组合；共享 owner-local 变更事务与可信 Provider 选择已实现，完整 RSI/设备验收未完成。
-- 验证状态：第三阶段固定提交与 CI 证据见 §4.9；最新提交须重新验收，完整 A0 未通过。
+- 实施状态：现有组件原子组合、共享事务及 Worker/Host/Scheduler/Frontend 变更入口已实现；TP 接入 step-local 事务及 Rank 身份验证，完整设备和通用 RSI 验收待完成。
+- 验证状态：8c930ab Static/363 项 CPU 通过，第四阶段证据见 §4.10；最新提交与真实设备仍需验收，完整 A0 未通过。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-07 / 2026-12-09。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
@@ -289,6 +289,50 @@ distributed transaction and recovery, device-native dependency lock/provenance, 
 production Agent efficiency benchmark. RFC-0004/0005 new hardware/vendor integration
 remains future work. Do not mark A0 or full RSInfer parity complete based on source coverage.
 
+### 4.10 Fourth-stage actual empty apply (2026-12-09)
+
+Reference: RSInfer at `2cb4788363fc743792a8a34550f5c1d2ca670175`,
+[empty apply](https://github.com/open-agent-infra/RSInfer/blob/2cb4788363fc743792a8a34550f5c1d2ca670175/doc/specs/empty-apply.md)
+and [change transaction](https://github.com/open-agent-infra/RSInfer/blob/2cb4788363fc743792a8a34550f5c1d2ca670175/doc/specs/change.md).
+The design follows their empty-engine gate, invalidation and all-rank commit
+before resumption. The implementation is intentionally smaller; it does not
+claim the upstream snapshot/import, durable distributed decision or full
+native-device recovery mechanisms.
+
+| Scope | Actual implemented change |
+| --- | --- |
+| Worker | Registered execution providers; device synchronization; weight retention; rebuild physical KV at unchanged logical capacity; recapture affected graph; refresh Step; rollback or fail closed. |
+| Host | Empty healthy host gate, prefix invalidation and registered HostStep apply; retain worker/scheduler ownership. |
+| Scheduler | Built-in FCFS/greedy profile replacement using shared Bindings transaction and fixed admission checks. |
+| Frontend | Admission closes before drain, wait/refuse, owner-thread worker/host/scheduler apply; registered codec replacement on event-loop thread. |
+| TP | Startup-only edge keeps command channel alive across Step change; private ACK pipes, prepare/commit/abort/resume, matching identities and group snapshots. A missing post-commit ACK requires group restart rather than rollback. |
+| Control | Authenticated GET /internal/atoms and POST /internal/atoms/scheduler. Only built-in registered policy names, base identity and bounded wait; no arbitrary code upload. |
+
+Native platform, weights/structure and physical KV implementation changes
+remain restart-required. TP in-place mutation currently permits step-local
+noncollective logic only; collective-bearing warmup/KV/Graph changes require
+device qualification. The independent verifier for TP must be trusted,
+spawn-picklable and noncollective. Production PD/NIXL, EPD/AFD, new vendor
+backends, automatic source snapshots/reload, durable distributed recovery
+and real CUDA/TP/Graph correctness are not established by CPU tests.
+
+Component commits:
+`1ad259d` worker apply and KV capacity; `578ebee` host/frontend gate;
+`8e4af27` startup-only edges; `d7dd06a` rank protocol;
+`e6c69cb` actual TP command path; `9e3857f` CPU worker path and fence tests;
+`c7824c8` host/codec apply; `e73497b` authenticated policy/inspect;
+`8c930ab` group identity and lost-commit ACK; `b92571d` transient process
+identity permission-denial fix.
+
+Fixed commit `8c930ab`: [363 CPU tests passed, no failures/errors/skips](https://github.com/yangjingo/nano-xpu/actions/runs/48305565491/job/148309184668);
+[static passed, 6,196 nonblank lines](https://github.com/yangjingo/nano-xpu/actions/runs/48305565491/job/148309184162).
+Real CPU spawn tests cover rank commit/abort and lost ACK. CPU fake providers
+exercise the actual worker method, graph invalidation and retained weights,
+not CUDA graph capture. At `e73497b` a real Supervisor cleanup test had a
+transient psutil.AccessDenied; the bounded retry at `b92571d` preserves
+positive ownership checks. Latest-head full CI and native acceptance remain
+required. Full A0 is not accepted.
+
 ## 5. 备选方案与取舍
 
 | 方案 | 收益 | 代价与决定 |
@@ -338,7 +382,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审。组件改造与验收边界见 §4.7–4.9；真实 GPU/TP/PD、跨 Rank 事务与完整 A0 未通过，原设备门槛不变。
+方案待评审。组件改造与验收边界见 §4.7–4.10；真实 GPU/TP/PD、跨 Rank 事务与完整 A0 未通过，原设备门槛不变。
 
 ## 10. 参考资料
 

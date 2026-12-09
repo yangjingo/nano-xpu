@@ -13,9 +13,9 @@
 
 核心演进主线：建立代码预算与可观测入口 → 明确组件与状态边界 → 独立评测与优化记录 → 按实测收益引入局部在线变更。架构验证主线保留原有合部 → PD → EPD → AFD 以及同代 → 跨代 → 跨厂商路径；两条主线并行，不改变既有设备 Gate。第三方算子通过固定版本 Vendor 库引入，第一方适配胶水仍计入预算。
 
-### Atom Core 第三阶段（现有组件组合与变更事务）
+### Atom Core 第四阶段（现有组件组合与实际变更入口）
 
-现有 Host、Scheduler、CUDA Worker、注入式 PD Stage、架构拓扑、控制面、HTTP 前端及节点命令均已接入 Atom 组合。共享 owner-local 事务支持受影响依赖重建与失败恢复；可信 Provider 可由配置选择。`nano-xpu inspect inventory` 审计源码边界。详见 [RFC-0003 §4.9](rfcs/0003-agent-native-evolution.md)。最新 CI、真实设备与跨 Rank 事务仍是验收门槛，完整 A0 未通过。
+现有运行域已接入 Atom 组合；Worker/Host/Scheduler/Frontend 实际变更入口已接通，TP step-local 事务与 Rank 身份验证已实现。详见 [RFC-0003 §4.10](rfcs/0003-agent-native-evolution.md)。8c930ab Static/363 项 CPU 通过，真实设备及完整 A0 尚未通过。
 
 ### 原子化底座之后的两项组合验证（设计草案）
 

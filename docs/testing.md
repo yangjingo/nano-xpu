@@ -190,3 +190,7 @@ The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [s
 ## 2026-12-09 第三阶段 Atom Core
 
 固定提交 `a80a138`：342 CPU passed，0 failure/error/skip；static 通过，5,463 行。`8fc91dc`：342 passed，1 failed（进程退出竞争）；`6cbc604` 新增退出竞争保护与回归测试。完整最新提交的 CI 尚需通过；旧 integration 被后续提交取消不能算通过。源码归属审计见 `nano-xpu inspect inventory`。不代表真实 CUDA/TP/Graph/PD 或全局 RSI 事务验收。
+
+## 2026-12-09 第四阶段 RSI Apply
+
+固定提交 `8c930ab`：363 CPU passed（0 failure/error/skip），Static passed，6,196 行；[CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48305565491/job/148309184668)、[Static](https://github.com/yangjingo/nano-xpu/actions/runs/48305565491/job/148309184162)。真实 CPU spawn 验证 Rank 协议，CPU provider 验证实际 Worker 入口、Host、HTTP Codec 与 Scheduler 变更。`e73497b` 的一次 Supervisor 退出竞争导致 1 failure；`b92571d` 新增对短暂 AccessDenied 的有界重试与故障测试。最新 CI 单独验收。TP collective-bearing changes、真实 CUDA Graph、PD 及完整 A0 尚未验收。
