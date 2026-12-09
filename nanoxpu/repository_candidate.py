@@ -57,7 +57,16 @@ def verify_candidate(snapshot, receipt, *, timeout=300, baseline=None):
                        "--strict-markers", "--junitxml=" + str(Path(tmp) / "cpu.xml")]),
             ("report", [python, ".github/ci/check_junit.py", str(Path(tmp) / "cpu.xml")]),
         ]
+        if "pyproject.toml" in record["files"]:
+            # Package the candidate in the disposable checkout. The receipt
+            # records the actual wheel hash; deployment still uses the reviewed
+            # checkout and does not install a wheel over a running engine.
+            checks.append(("wheel", [python, "-m", "build", "--wheel", "--no-isolation",
+                                      "--outdir", str(Path(tmp) / "wheel")]))
         if base is not None:
+            # Run the baseline budget implementation against the candidate tree.
+            # Its script computes the root relative to __file__, so place a
+            # verified copy at the same relative path in the regression tree.
             # Run the trusted baseline suite against candidate code as a separate
             # gate, not candidate-modified tests alone. Copy into a second tree
             # to preserve the candidate's test and fixture paths.
@@ -65,7 +74,9 @@ def verify_candidate(snapshot, receipt, *, timeout=300, baseline=None):
             shutil.copytree(work, regression)
             shutil.rmtree(regression / "tests")
             shutil.copytree(Path(baseline) / "tests", regression / "tests")
+            shutil.copyfile(Path(baseline) / ".github/ci/code_budget.py", regression / ".github/ci/code_budget.py")
             checks += [
+                ("baseline_budget", [python, ".github/ci/code_budget.py"]),
                 ("baseline_cpu", [python, "-m", "pytest", "-q", "tests", "--ignore=tests/integration",
                                   "--strict-markers", "--junitxml=" + str(Path(tmp) / "base.xml")]),
                 ("baseline_report", [python, str(Path(baseline).resolve() / ".github/ci/check_junit.py"), str(Path(tmp) / "base.xml")]),
@@ -88,6 +99,12 @@ def verify_candidate(snapshot, receipt, *, timeout=300, baseline=None):
             file = work / path
             if not file.is_file() or file.is_symlink() or sha256(file.read_bytes()).hexdigest() != expected["sha256"]:
                 raise RuntimeError("candidate test modified tracked input")
+        wheel_hash = None
+        if "pyproject.toml" in record["files"]:
+            wheels = list((Path(tmp) / "wheel").glob("*.whl"))
+            if len(wheels) != 1:
+                raise RuntimeError("expected exactly one candidate wheel")
+            wheel_hash = sha256(wheels[0].read_bytes()).hexdigest()
         verify_snapshot(source)
         if base is not None:
             verify_snapshot(baseline)
@@ -95,6 +112,7 @@ def verify_candidate(snapshot, receipt, *, timeout=300, baseline=None):
                     "revision": record["revision"], "environment": environment_identity(),
                     "baseline": base["identity"] if base else None,
                     "baseline_revision": base["revision"] if base else None,
+                    "wheel_sha256": wheel_hash,
                     "checks": evidence, "status": "cpu_verified"}
     atomic_json(receipt, receipt_data)
     return receipt_data
@@ -104,8 +122,12 @@ def read_receipt(snapshot, receipt):
     record = verify_snapshot(snapshot)
     result = json.loads(Path(receipt).read_text(encoding="utf-8"))
     expected_checks = ["source", "budget", "compile", "inventory", "cpu", "report"]
+    if "pyproject.toml" in record["files"]:
+        expected_checks.append("wheel")
+        if not isinstance(result.get("wheel_sha256"), str) or len(result["wheel_sha256"]) != 64:
+            raise ValueError("candidate wheel evidence missing")
     if result.get("baseline") is not None:
-        expected_checks += ["baseline_cpu", "baseline_report"]
+        expected_checks += ["baseline_budget", "baseline_cpu", "baseline_report"]
     if (result.get("schema_version") != 1 or result.get("snapshot") != record["identity"]
             or result.get("revision") != record["revision"] or result.get("status") != "cpu_verified"
             or [c.get("check") for c in result.get("checks", [])] !=

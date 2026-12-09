@@ -81,5 +81,5 @@ def test_real_subprocess_candidate_gate_and_baseline_regression(tmp_path):
     assert not receipt.exists()
     result = verify_candidate(base, receipt, baseline=base, timeout=60)
     assert result["baseline"] == result["snapshot"]
-    assert len(result["checks"]) == 8
+    assert len(result["checks"]) == 9
     assert read_receipt(base, receipt) == result

@@ -87,6 +87,11 @@ jobs:
           nano-xpu serve plan -f "$RUNNER_TEMP/nano-examples/deployment/cluster-pd.yaml"
       - name: Run all CPU tests
         run: python -m pytest -q tests --ignore=tests/integration --strict-markers --junitxml=artifacts/cpu-tests.xml --basetemp=artifacts/pytest
+      - name: Exercise full-repository evolution gate
+        run: |
+          nano-xpu evolve stage "$GITHUB_WORKSPACE" "$(git rev-parse HEAD)" --store "$RUNNER_TEMP/nano-snapshots" > artifacts/snapshot.json
+          snapshot="$(python -c 'import json; print(json.load(open("artifacts/snapshot.json"))["snapshot_path"])')"
+          nano-xpu evolve verify "$snapshot" --baseline "$snapshot" --receipt "$GITHUB_WORKSPACE/artifacts/evolution-receipt.json" --timeout 240
       - name: Reject empty or skipped CPU results
         if: ${{ always() }}
         run: python .github/ci/check_junit.py artifacts/cpu-tests.xml
@@ -98,6 +103,8 @@ jobs:
           path: |
             artifacts/cpu-tests.xml
             artifacts/installed.txt
+            artifacts/snapshot.json
+            artifacts/evolution-receipt.json
             artifacts/pytest/**/cpu-server.log
           if-no-files-found: error
           retention-days: 7
