@@ -262,3 +262,22 @@ def test_frontend_and_owner_thread_engine_have_actual_atom_snapshots(tmp_path):
         assert app.state.service.frontend_atoms.closed
         assert engine.closed == 1
     asyncio.run(scenario())
+
+
+def test_service_change_closes_admission_and_waits_for_owner_thread(tmp_path):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            calls = []
+            def apply(target, *, base_identity, verify):
+                calls.append((target, base_identity, threading.get_ident()))
+                assert not service.ready
+                assert verify({})
+                return {"action": "empty_apply"}
+            engine.apply_worker_atoms = apply
+            engine.apply_healthy = lambda: True
+            report = await service.apply_worker_atoms("candidate", base_identity="old", verify=lambda _: True)
+            assert report["action"] == "empty_apply" and service.ready
+            assert calls[0][2] == engine.calls[0][1]
+            assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
+    asyncio.run(scenario())

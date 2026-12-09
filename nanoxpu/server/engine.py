@@ -91,6 +91,14 @@ class NanoEngine:
         text = self.llm.tokenizer.decode(generated, skip_special_tokens=True)
         return Completion(text, len(tokens), len(generated), reason)
 
+    def apply_worker_atoms(self, target, *, base_identity, verify):
+        if self.llm is None:
+            raise RuntimeError("engine not initialized")
+        return self.llm.apply_worker_atoms(target, base_identity=base_identity, verify=verify)
+
+    def apply_healthy(self):
+        return self.llm is not None and self.llm.apply_healthy()
+
     def close(self):
         if self.llm is not None:
             self.llm.exit()

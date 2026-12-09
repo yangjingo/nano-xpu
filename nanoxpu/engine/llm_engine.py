@@ -89,11 +89,16 @@ class LLMEngine:
             self.workers.stop(timeout=1)
             raise
         self._closed = False
+        self._applying = False
+        self._in_step = False
+        self._execution_failed = False
         atexit.register(self.exit)
 
     def exit(self):
         if self._closed:
             return
+        if self._applying or self._in_step:
+            raise RuntimeError("host is executing a step or change")
         self._closed = True
         atexit.unregister(self.exit)
         try:
@@ -109,14 +114,56 @@ class LLMEngine:
         return {"host": self.host_atoms.snapshot(), "scheduler": self.scheduler.runtime_snapshot(),
                 "local_worker": self.model_runner.runtime_snapshot()}
 
+    def _require_serving(self):
+        self.host_atoms._check_owner()
+        if self._closed or self._applying or self._in_step or self._execution_failed:
+            raise RuntimeError("host admission is closed")
+
+    def _empty_for_change(self):
+        manager = self.scheduler.block_manager
+        return (not self._closed and not self._in_step and not self._execution_failed
+                and not self.scheduler.policy_failed and self.scheduler.is_finished()
+                and not manager.used_block_ids and not any(b.ref_count for b in manager.blocks))
+
+    def apply_worker_atoms(self, target, *, base_identity, verify):
+        """Trusted local control entry; no HTTP code upload or arbitrary import."""
+        self._require_serving()
+        if not self._empty_for_change():
+            raise RuntimeError("worker change requires empty healthy host")
+        if not isinstance(target, Plan):
+            target = parse_manifest(target)
+        self._applying = True
+        try:
+            # The new numerical implementation may differ; never reuse old
+            # computed prefixes, including after a failed candidate.
+            self.scheduler.block_manager.invalidate_idle_prefixes()
+            return self.model_runner.apply_atoms(target, base_identity=base_identity,
+                                                 verify=verify, empty=self._empty_for_change)
+        finally:
+            self._applying = False
+            if not self.model_runner.platform_atoms.ready:
+                self._execution_failed = True
+
+    def apply_healthy(self):
+        return not self._execution_failed and not self._closed and self.model_runner.platform_atoms.ready
+
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+        self._require_serving()
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
 
     def step(self):
-        return self.host_step.run()
+        self._require_serving()
+        self._in_step = True
+        try:
+            return self.host_step.run()
+        except BaseException:
+            self._execution_failed = True
+            raise
+        finally:
+            self._in_step = False
 
     def is_finished(self):
         return self.scheduler.is_finished()

@@ -17,11 +17,17 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             assert options["providers"][0].atom == alternate
             config.num_kvcache_blocks = 16
             calls.append(("start", rank))
+            self.platform_atoms = SimpleNamespace(ready=True)
 
         def call(self, name, *args):
             calls.append(name)
             if name == "run":
                 return [42] * len(args[0])
+
+        def apply_atoms(self, target, *, base_identity, verify, empty):
+            assert empty() and verify({})
+            calls.append("apply")
+            return {"action": "empty_apply"}
 
         def runtime_snapshot(self):
             return {"rank": 0}
@@ -52,11 +58,15 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
     try:
         snap = llm.inspect_atoms()
         assert {a["status"] for a in snap["host"]["atoms"]} == {"ACTIVE"}
+        assert llm.apply_worker_atoms(selected, base_identity=selected.identity, verify=lambda _: True)["action"] == "empty_apply"
         llm.add_request("test", SamplingParams(max_tokens=1))
+        import pytest
+        with pytest.raises(RuntimeError, match="empty healthy host"):
+            llm.apply_worker_atoms(selected, base_identity=selected.identity, verify=lambda _: True)
         outputs, count = llm.step()
         assert count == 2 and outputs[0][1] == [42]
         assert llm.is_finished()
     finally:
         llm.exit()
-    assert calls == [("start", 0), "run", "exit"]
+    assert calls == [("start", 0), "apply", "run", "exit"]
     assert llm.host_atoms.closed and not llm.workers.processes

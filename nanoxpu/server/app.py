@@ -1,4 +1,6 @@
 import asyncio
+from functools import partial
+import math
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import logging
@@ -52,6 +54,8 @@ class EngineService:
         self.engine_atoms = None
         self.capabilities = None
         self.maintenance_task = None
+        self.change_lock = asyncio.Lock()
+        self.closing = False
 
     @property
     def ready(self):
@@ -140,11 +144,52 @@ class EngineService:
             self.fail()
             return error(500, "Engine generation failed; restart the server", "engine_failed")
 
+    async def apply_worker_atoms(self, target, *, base_identity, verify, wait_seconds=0):
+        """Trusted owner-process API; drain admitted work before worker changes."""
+        if not math.isfinite(wait_seconds) or wait_seconds < 0:
+            raise ValueError("wait_seconds must be finite and nonnegative")
+        async with self.change_lock:
+            if self.closing or not self.ready or self.failed or self.config.role != "colocated":
+                raise RuntimeError("service unavailable for worker apply")
+            if not callable(getattr(self.engine, "apply_worker_atoms", None)):
+                raise RuntimeError("engine does not support worker apply")
+            self.ready = False
+            try:
+                active = self.active
+                if active is not None:
+                    if wait_seconds == 0:
+                        raise RuntimeError("service is busy")
+                    await asyncio.wait_for(asyncio.shield(active), timeout=wait_seconds)
+                if self.closing or self.failed:
+                    raise RuntimeError("service stopped during drain")
+                # Shield the owner-thread operation. Cancellation must not reopen
+                # admission while native code still owns the candidate.
+                work = asyncio.create_task(self.run(partial(self.engine.apply_worker_atoms, target,
+                                                            base_identity=base_identity, verify=verify)))
+                try:
+                    return await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    try:
+                        await asyncio.shield(work)
+                    finally:
+                        raise
+            finally:
+                if not self.closing and not self.failed:
+                    if await self.run(self.engine.apply_healthy):
+                        self.ready = True
+                    else:
+                        self.fail()
+
     def submit(self, request):
         return self.gate.claim(lambda: self.complete(request))
 
     async def close(self):
+        self.closing = True
         self.ready = False
+        async with self.change_lock:
+            await self._close()
+
+    async def _close(self):
         try:
             if self.maintenance_task is not None:
                 self.maintenance_task.cancel()
