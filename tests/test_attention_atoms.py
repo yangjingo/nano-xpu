@@ -52,6 +52,6 @@ def test_gqa_provider_change_does_not_change_platform_identity():
     p = cuda_execution_plan()
     candidate = resolve(tuple(replace(a, impl="test.other") if a.id == CUDA_GQA.id else a for a in p.atoms), p.capabilities)
     result = change_plan(p, candidate)
-    assert result["affected_atoms"] == ["cuda_gqa", "model_weights"]
+    assert result["affected_atoms"] == ["cuda_gqa", "model_weights", "physical_kv"]
     assert result["unchanged_state_candidates"] == ["cuda_platform"]
     assert not result["retained_state"]

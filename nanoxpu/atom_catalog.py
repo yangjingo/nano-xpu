@@ -57,5 +57,10 @@ SAMPLER = Atom("sampler", "logic", "nanoxpu.layers.sampler.Sampler",
                capabilities=("cuda",), tests=("tests/test_step_atom.py",))
 
 
+PHYSICAL_KV = Atom("physical_kv", "state", "nanoxpu.kv.storage.PagedKVPool",
+                   ("kv.physical@1",), ("platform.cuda.lifecycle@1", "model.weights@1", "sample.tokens@1"),
+                   owner="model-runner", capabilities=("cuda",), tests=("tests/test_physical_kv_atom.py",))
+
+
 def cuda_execution_plan():
-    return resolve((CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER), ("cuda",))
+    return resolve((CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV), ("cuda",))

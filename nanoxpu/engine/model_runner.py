@@ -6,11 +6,12 @@ from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV, cuda_execution_plan
 from nanoxpu.layers.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.engine.weights import ModelWeights
 from nanoxpu.engine.step import execute_step
+from nanoxpu.kv.storage import PagedKVPool
 
 from nanoxpu.config import Config
 from nanoxpu.engine.sequence import Sequence
@@ -42,7 +43,26 @@ class ModelRunner:
                 return Qwen3ForCausalLM(hf_config, deps["attention.gqa@1"], deps["ffn.dense@1"])
 
             weights = ModelWeights(create, load_model, config.model, torch.cuda.synchronize)
-            return Bound(weights, weights.close, weights.start)
+            def close():
+                weights.close()
+                self.model = None
+            return Bound(weights, close, weights.start)
+
+        def bind_kv(deps):
+            self.model = deps["model.weights@1"].model
+            self.sampler = deps["sample.tokens@1"]
+            self.warmup_model()
+            pool = PagedKVPool(torch, config, self.model, self.world_size)
+
+            def start():
+                pool.start()
+                self.kv_cache = pool.cache
+
+            def close():
+                pool.close()
+                self.kv_cache = None
+
+            return Bound(pool, close, start)
 
         default_dtype = torch.get_default_dtype()
         self.platform_atoms = Bindings(cuda_execution_plan(), {
@@ -51,14 +71,11 @@ class ModelRunner:
             LOCAL_FFN.id: lambda _: Bound(LocalFFNExecutor()),
             MODEL_WEIGHTS.id: bind_weights,
             SAMPLER.id: lambda _: Bound(Sampler()),
+            PHYSICAL_KV.id: bind_kv,
         })
         try:
             self.platform_atoms.start()
             self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
-            self.model = self.platform_atoms.get("model.weights@1").model
-            self.sampler = self.platform_atoms.get("sample.tokens@1")
-            self.warmup_model()
-            self.allocate_kv_cache()
             if not self.enforce_eager:
                 self.capture_cudagraph()
         finally:
@@ -126,26 +143,6 @@ class ModelRunner:
             seq.num_scheduled_tokens = seq_len
         self.run(seqs, True)
         torch.cuda.empty_cache()
-
-    def allocate_kv_cache(self):
-        config = self.config
-        hf_config = config.hf_config
-        free, total = torch.cuda.mem_get_info()
-        used = total - free
-        peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
-        current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        num_kv_heads = hf_config.num_key_value_heads // self.world_size
-        head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
-        assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
-        layer_id = 0
-        for module in self.model.modules():
-            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
-                layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
