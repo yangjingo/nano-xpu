@@ -61,3 +61,30 @@ def test_first_admission_zero_rejects_and_stops_candidate():
     assert not seq.block_table
     with pytest.raises(RuntimeError, match="discard candidate"):
         scheduler.schedule()
+
+
+def test_decode_policy_and_request_state_are_bound_without_replacing_allocator():
+    from nanoxpu.atom_catalog import DECODE
+    from nanoxpu.engine.sequence import SequenceStatus
+    class Last:
+        def select(self, candidates):
+            return candidates[-1]
+        def victim(self, candidates):
+            return candidates[0]
+    cfg = SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8, eos=-1,
+                          kvcache_block_size=4, num_kvcache_blocks=16)
+    scheduler = Scheduler(cfg, decode_policy=Last(), decode_atom=replace(DECODE, impl="test.last"))
+    seqs = [Sequence([i, i], SamplingParams(max_tokens=2)) for i in (1, 2)]
+    for seq in seqs:
+        seq.block_size = 4
+        scheduler.add(seq)
+    batch, prefill = scheduler.schedule()
+    assert batch == seqs and prefill
+    scheduler.postprocess(batch, [42, 43], prefill)
+    assert scheduler.request_state.snapshot()["running"] == tuple(s.seq_id for s in seqs)
+    batch, prefill = scheduler.schedule()
+    assert batch == list(reversed(seqs)) and not prefill
+    scheduler.postprocess(batch, [44, 45], prefill)
+    assert scheduler.request_state.empty()
+    assert all(s.status == SequenceStatus.FINISHED for s in seqs)
+    assert not scheduler.block_manager.used_block_ids

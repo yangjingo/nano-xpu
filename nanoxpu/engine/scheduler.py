@@ -1,16 +1,17 @@
-from collections import deque
-
 from nanoxpu.config import Config
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.engine.block_manager import BlockManager
-from nanoxpu.engine.policy import FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission
+from nanoxpu.engine.policy import (FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission,
+                                   DecodePolicy, FCFSDecode, checked_selection)
+from nanoxpu.engine.request_state import RequestState
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import BLOCKS, PREFILL, scheduler_plan
+from nanoxpu.atom_catalog import BLOCKS, PREFILL, REQUESTS, DECODE, scheduler_plan
 
 
 class Scheduler:
 
-    def __init__(self, config: Config, *, prefill_policy: PrefillPolicy | None = None, policy_atom=PREFILL):
+    def __init__(self, config: Config, *, prefill_policy: PrefillPolicy | None = None, policy_atom=PREFILL,
+                 decode_policy: DecodePolicy | None = None, decode_atom=DECODE):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
@@ -19,21 +20,29 @@ class Scheduler:
             raise ValueError("custom policy requires its own atom identity and implementation")
         if policy_atom.kind != "logic" or policy_atom.provides != ("sched.prefill@1",) or policy_atom.requires:
             raise ValueError("expected pure sched.prefill@1 logic atom")
-        self.atom_plan = scheduler_plan(policy_atom)
+        if (decode_atom == DECODE) != (decode_policy is None):
+            raise ValueError("custom decode policy requires its own atom identity and implementation")
+        if decode_atom.kind != "logic" or decode_atom.provides != ("sched.decode@1",) or decode_atom.requires:
+            raise ValueError("expected pure sched.decode@1 logic atom")
+        self.atom_plan = scheduler_plan(policy_atom, decode_atom)
         # The scheduler remains the owner; bind once, not in the hot path.
         atoms = Bindings(self.atom_plan, {
             BLOCKS.id: lambda _: Bound(BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)),
             policy_atom.id: lambda _: Bound(FCFSPrefill() if prefill_policy is None else prefill_policy),
+            REQUESTS.id: lambda _: Bound(RequestState()),
+            decode_atom.id: lambda _: Bound(FCFSDecode() if decode_policy is None else decode_policy),
             "scheduler": lambda _: Bound(self),
         }).start()
         self.block_manager = atoms.get("kv.blocks@1")
         self.prefill_policy = atoms.get("sched.prefill@1")
         self.policy_failed = False
-        self.waiting: deque[Sequence] = deque()
-        self.running: deque[Sequence] = deque()
+        self.request_state = atoms.get("sched.requests@1")
+        self.decode_policy = atoms.get("sched.decode@1")
+        self.waiting = self.request_state.waiting
+        self.running = self.request_state.running
 
     def is_finished(self):
-        return not self.waiting and not self.running
+        return self.request_state.empty()
 
     def add(self, seq: Sequence):
         self.waiting.append(seq)
@@ -85,10 +94,13 @@ class Scheduler:
 
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self.running.popleft()
+            seq = self._select(self.running)
+            self.running.remove(seq)
             while not self.block_manager.can_append(seq):
                 if self.running:
-                    self.preempt(self.running.pop())
+                    victim = self._select(self.running, preempt=True)
+                    self.running.remove(victim)
+                    self.preempt(victim)
                 else:
                     self.preempt(seq)
                     break
@@ -100,6 +112,13 @@ class Scheduler:
         assert scheduled_seqs
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
+
+    def _select(self, candidates, *, preempt=False):
+        try:
+            return checked_selection(self.decode_policy, candidates, preempt=preempt)
+        except Exception:
+            self.policy_failed = True
+            raise
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING

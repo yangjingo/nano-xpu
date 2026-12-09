@@ -4,34 +4,34 @@ from threading import Thread
 import pytest
 
 from nanoxpu.atoms import Atom, Bound, Bindings, resolve, change_plan, candidate_identity
-from nanoxpu.atom_catalog import BLOCKS, PREFILL, SCHEDULER, scheduler_plan, CUDA_PLATFORM, cuda_platform_plan
+from nanoxpu.atom_catalog import BLOCKS, PREFILL, REQUESTS, DECODE, SCHEDULER, scheduler_plan, CUDA_PLATFORM, cuda_platform_plan
 from nanoxpu.cli import main
 from nanoxpu.engine.policy import FCFSPrefill, PrefillSnapshot, checked_admission
 
 
 def test_resolve_identity_and_reject_invalid_graphs():
     p = scheduler_plan()
-    assert p.identity == resolve((SCHEDULER, PREFILL, BLOCKS)).identity
+    assert p.identity == resolve(tuple(reversed(p.atoms))).identity
     assert [a.id for a in p.atoms][-1] == "scheduler"
     with pytest.raises(ValueError, match="duplicate provider"):
         resolve((BLOCKS, replace(BLOCKS, id="other")))
     with pytest.raises(ValueError, match="missing contracts"):
         resolve((SCHEDULER, PREFILL))
     with pytest.raises(ValueError, match="cyclic"):
-        resolve((replace(BLOCKS, requires=("sched.step@1",)), PREFILL, SCHEDULER))
+        resolve((replace(BLOCKS, requires=("sched.step@1",)), PREFILL, REQUESTS, DECODE, SCHEDULER))
     with pytest.raises(ValueError, match="capability"):
         resolve((replace(PREFILL, capabilities=("npu",)),))
 
 
 def test_change_propagates_to_artifact():
     graph = Atom("graph", "artifact", "test.graph", ("graph@1",), ("sched.step@1",), owner="runner")
-    old = resolve((BLOCKS, PREFILL, SCHEDULER, graph))
-    new = resolve((BLOCKS, replace(PREFILL, impl="test.candidate"), SCHEDULER, graph))
+    old = resolve(scheduler_plan().atoms + (graph,))
+    new = resolve(tuple(replace(a, impl="test.candidate") if a.id == PREFILL.id else a for a in old.atoms))
     change = change_plan(old, new)
     assert change["affected_atoms"] == ["graph", "prefill", "scheduler"]
     assert change["invalidate_artifacts"] == ["graph"]
     assert change["retained_state"] == []
-    assert change["unchanged_state_candidates"] == ["blocks"]
+    assert change["unchanged_state_candidates"] == ["blocks", "requests"]
     assert change_plan(old, old)["action"] == "no_change"
 
 
@@ -43,9 +43,11 @@ def test_bindings_cleanup_failure_keeps_dependencies_and_can_retry():
             raise RuntimeError("not fenced")
         events.append("scheduler")
     b = Bindings(scheduler_plan(), {
+        "requests": lambda _: Bound(None),
+        "decode": lambda _: Bound(None),
         "blocks": lambda _: Bound("pool", lambda: events.append("blocks")),
         "prefill": lambda _: Bound("policy", lambda: events.append("prefill")),
-        "scheduler": lambda deps: Bound(tuple(deps.values()), close_sched),
+        "scheduler": lambda deps: Bound((deps["kv.blocks@1"], deps["sched.prefill@1"]), close_sched),
     }).start()
     assert b.get("sched.step@1") == ("pool", "policy")
     with pytest.raises(RuntimeError, match="not fenced"):
@@ -62,6 +64,8 @@ def test_init_failure_unwinds():
     def fail(_):
         raise RuntimeError("init failure")
     b = Bindings(scheduler_plan(), {
+        "requests": lambda _: Bound(None),
+        "decode": lambda _: Bound(None),
         "blocks": lambda _: Bound(None, lambda: events.append("blocks")),
         "prefill": lambda _: Bound(None, lambda: events.append("prefill")),
         "scheduler": fail,
@@ -145,6 +149,8 @@ def test_partial_start_failure_is_owned_and_failed_close_retains_provider():
             raise RuntimeError("cannot fence startup")
 
     b = Bindings(scheduler_plan(), {
+        "requests": lambda _: Bound(None),
+        "decode": lambda _: Bound(None),
         "blocks": lambda _: Bound("pool", lambda: events.append("blocks")),
         "prefill": lambda _: Bound("policy", lambda: events.append("prefill")),
         "scheduler": lambda _: Bound(None, close=close, start=start),

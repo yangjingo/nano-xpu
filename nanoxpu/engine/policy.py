@@ -30,3 +30,26 @@ def checked_admission(policy: PrefillPolicy, snapshot: PrefillSnapshot) -> int:
     if amount == 0 and not snapshot.already_scheduled:
         raise ValueError("prefill policy cannot defer the first admissible request")
     return amount
+
+
+class DecodePolicy(Protocol):
+    def select(self, candidates: tuple[int, ...]) -> int: ...
+    def victim(self, candidates: tuple[int, ...]) -> int: ...
+
+
+class FCFSDecode:
+    def select(self, candidates):
+        return candidates[0]
+
+    def victim(self, candidates):
+        return candidates[-1]
+
+
+def checked_selection(policy, candidates, *, preempt=False):
+    ids = tuple(s.seq_id for s in candidates)
+    if not ids:
+        raise ValueError("empty decode candidates")
+    selected = policy.victim(ids) if preempt else policy.select(ids)
+    if type(selected) is not int or selected not in ids:
+        raise ValueError("invalid decode policy decision")
+    return next(s for s in candidates if s.seq_id == selected)
