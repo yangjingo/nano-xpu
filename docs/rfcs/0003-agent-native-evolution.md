@@ -1,8 +1,8 @@
 # RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
 
 - 方案状态：草案，待评审。
-- 实施状态：现有组件组合、实际局部 Apply、源码版本装载、持久化决定及受验证的执行组重启路径已实现；完整设备和通用 RSI 验收仍开放。
-- 验证状态：9788856 Static/377 项 CPU 通过、6,607 行；第五阶段证据见 §4.11，真实设备及完整 A0 尚未通过。
+- 实施状态：现有组件组合、局部 Apply、整仓 Git 快照与候选验证、持久化多节点部署切换及恢复路径已实现；完整设备/通用 RSI 验收开放。
+- 验证状态：上一轮 f301588 完整 CI 通过；第六阶段最新 CPU/整仓 CI 待核实，见 §4.12。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-07 / 2026-12-09。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
@@ -383,6 +383,52 @@ elif impact["action"] == "restart_group":
 TP 集合通信原地重建、跨机事务恢复编排、真实 CUDA/Qwen/Graph/PD/NIXL、GPU/NPU
 设备与独立 Agent 效率实测均未完全交付。整组重启是可执行的保守策略，不等同于
 TP 在线重录。完整 A0 不签署；RFC-0004/0005 新 Vendor 能力仍按其独立门槛推进。
+
+### 4.12 第六阶段：整仓版本演进与多节点恢复（2026-12-09）
+
+在单 Atom Empty Apply 之外增加 Repository Evolution：Agent 提交经评审的 Git revision，
+控制面固定整仓源码、分析共享依赖、独立构建验证并切换部署。框架、共享模块及 native
+变更保守地进入整组重启，不进行未验证的 sys.modules 全局清除。
+
+| 模块 | 实际能力 | 验收边界 |
+| --- | --- | --- |
+| repository_snapshot.py | 固定 Git SHA，提取全部受跟踪 blob；SHA-256、文件大小、可执行属性，内容校验 | 拒绝 symlink/submodule、超限；不含未跟踪工作区 |
+| repository_impact.py | 新旧 Python AST import 图反向闭包、跨作用域 Atom 影响 | 动态 import、未知来源与框架变更保守扩大范围；不承诺精确在线 reload |
+| repository_candidate.py | 临时副本、源码来源、预算、编译、inventory、CPU JUnit、wheel 摘要；基线测试与基线预算脚本 | 可信代码与独立进程，非安全沙箱；依赖环境指纹不是 native/GPU 验收 |
+| deployment/evolution.py | 持久化 base/target 部署计划、先停旧 Router/Worker、验证新 Worker、写 Commit 再启动 Router；abort 恢复 base，commit 后故障恢复 target | 每节点须预先准备相应可信 checkout/环境；不自动同步源码或构建 native 库 |
+| deployment/helper.py | source-only 预检、全 tracked tree 内容核对；不占用候选端口就能检查源码 | 预检失败不停止现有集群；切换期间有服务中断 |
+| evolution_cli.py | stage / plan / verify / rollout / recover | rollout/recover 明确触发；须指定独立可信验收脚本 |
+
+整仓与局部变更是两条路径，不能把所有 repository impact 当作可在线换绑的 Atom。
+部署提交决定在新 Router 启动前落盘；Router 启动失败不撤销已经决定的 commit。
+若节点清理不能证明成功，冻结普通启动，保留账本供 recover。取消启动的 nonce 各自持久化，
+旧 STOPPED 记录不允许误杀不同 owner。进程退出竞争仍要求身份完全匹配或正向退出证明。
+
+```bash
+nano-xpu evolve stage /repo BASE_SHA --store /snapshots
+nano-xpu evolve stage /repo TARGET_SHA --store /snapshots
+nano-xpu evolve plan /snapshots/BASE_ID /snapshots/TARGET_ID
+nano-xpu evolve verify /snapshots/TARGET_ID --baseline /snapshots/BASE_ID --receipt /evidence/receipt.json
+nano-xpu evolve rollout --name my-cluster -f candidate.yaml --snapshot /snapshots/TARGET_ID --receipt /evidence/receipt.json --verifier /trusted/check.py --baseline-verifier /trusted/check-base.py
+nano-xpu evolve recover --name my-cluster --verifier /trusted/check-recovery.py
+```
+
+CLI 验收脚本从 stdin 获取 plan/worker metadata，只有进程退出 0 且 stdout 精确返回
+`{"accepted": true}` 才接受。实际部署 profile 必须固定目标 revision、节点工作目录与
+可执行程序；所有参与节点的实际 checkout 必须与已验证快照一致。脚本是可信操作员代码，
+不从仓库候选或远程请求自动选取。真实设备独立数值/性能验证由该脚本承担，禁止以固定
+True 代替生产验收。
+
+本轮提交：9e635af、97ea13a、c8760d1、d4730d2、f48deb3、7e44f48、d36f342、
+ae70f6c、e5a2106、28bf324、00f256b。上一轮 f301588 完整 CI 通过。本轮 28bf324
+Static 通过、7,235 非空第一方行；CPU 389 passed/4 failed，失败为旧身份测试桩缺失
+create_time，00f256b 补齐桩，最新回归待核实。CI 新增真实整仓 stage/verify（同一固定
+快照的双重回归），与真实基线→候选的独立演进实验不同，不能把测试脚本存在当成通过证据。
+
+**仍待验收：** 最新整仓 CI、真实 SSH 多节点 rollout/recover 的专项集成、实际 CUDA/TP/PD、
+TP collective Graph/KV 原地在线重建、整仓共享模块的在线 reload、native 构建和跨节点
+分发自动化。整仓切换目前采用冷重启，且只支持同一集群账本及拓扑模式。
+完整 A0 不签署，RFC-0004/0005 仍有独立设备门禁。
 
 ## 5. 备选方案与取舍
 

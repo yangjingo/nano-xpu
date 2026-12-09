@@ -198,3 +198,7 @@ The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [s
 ## 2026-12-09 第五阶段 RSI Source / Recovery
 
 固定提交 `9788856`：**377 CPU passed**（0 failure/error/skip），Static passed，**6,607** 非空第一方生产/构建/配置行。[CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48314766356/job/148341279143)、[Static](https://github.com/yangjingo/nano-xpu/actions/runs/48314766356/job/148341278726)。测试包括可信源码版本、候选拒绝与旧版本恢复、持久化 Commit/Abort、真实 CPU 子进程存活拒绝、CPU 假设备 Host 重启验收。集成任务状态独立核查。旧提交因新推送被取消不算通过。TP 在线 collective Graph/KV 重建及真实 CUDA/PD 未验收；restart_group 是保守恢复策略，不替代设备验收。
+
+## 2026-12-09 第六阶段 Repository Evolution
+
+上一轮 [f301588 完整 CI](https://github.com/yangjingo/nano-xpu/actions/runs/48315450354) 通过。第六阶段 [28bf324 static](https://github.com/yangjingo/nano-xpu/actions/runs/48342006263/job/148439023192) 通过、7,235 行；CPU 389 passed/4 failed，旧 Process 桩缺少 create_time，00f256b 修正桩后重新验收。新增整仓 evolution stage/verify CI 步骤、真实子进程基线测试以及 Controller 故障注入测试。尚未核实最新完整 CI；未执行真实生产多节点 rollout 或 GPU/TP/PD。详见 RFC-0003 §4.12。

@@ -88,6 +88,16 @@ See `bench.py` for the benchmark script.
 | vLLM             | 133,966       | 98.37    | 1361.84               |
 | Nano-XPU         | 133,966       | 93.41    | 1434.13               |
 
+## Repository evolution
+
+Stage a reviewed Git commit, compare dependency impact, verify a candidate in
+disposable source trees, and activate a prepared deployment with a durable
+commit/abort decision. Run `nano-xpu evolve --help` for commands and see
+[RFC-0003 §4.12](docs/rfcs/0003-agent-native-evolution.md) for prerequisites and
+recovery. Whole-repository changes use a verified cold rollout, not arbitrary
+in-process module reload. Every node must already have the matching trusted
+checkout and runtime environment. Device gates remain independent.
+
 ## Inspect implemented atoms
 
 ```bash
