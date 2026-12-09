@@ -36,12 +36,16 @@ class TPChannel:
         self.events.clear()
         return method, args
 
-    def write(self, method, *args):
+    def encode(self, method, *args):
         if not self.ready or self.rank != 0:
             raise RuntimeError("TP channel is not a writer")
         data = pickle.dumps([method, *args])
         if len(data) > len(self.shm.buf) - 4:
             raise ValueError("TP command exceeds shared-memory capacity")
+        return data
+
+    def write(self, method, *args):
+        data = self.encode(method, *args)
         self.shm.buf[:4] = len(data).to_bytes(4, "little")
         self.shm.buf[4:len(data)+4] = data
         for event in self.events:

@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
@@ -177,7 +178,11 @@ class ModelRunner:
             def quiesce():
                 if empty() is not True:
                     return False
-                device.synchronize()
+                try:
+                    device.synchronize()
+                except BaseException:
+                    self.change_failed = True
+                    raise
                 return True
 
             def check(values):
@@ -190,32 +195,46 @@ class ModelRunner:
             torch.set_default_device("cpu")
             torch.set_default_dtype(old_dtype)
             self._change_capacity = None
-            self.step_executor = runtime.get("exec.step@1") if runtime.ready else None
+            self.step_executor = runtime.get("exec.step@1") if self.apply_healthy() else None
 
     def apply_healthy(self, identity=None):
         runtime = self.platform_atoms
         return (not self.change_failed and runtime.ready and
                 (identity is None or runtime.plan.identity == identity))
 
-    def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30):
+    def plan_change(self, target, base_identity):
         if self.rank != 0 or not self.apply_healthy():
             raise RuntimeError("only healthy rank zero may coordinate a change")
         self.platform_atoms._check_owner()
-        if empty() is not True:
-            raise RuntimeError("worker apply requires an empty engine")
         if base_identity != self.platform_atoms.plan.identity:
             raise ValueError("stale atom plan identity")
         select_factories(self.default_plan, self.default_factories,
                          selected=target, alternatives=self.providers)
-        if self.world_size == 1:
-            return self._apply_local(target, base_identity=base_identity, verify=verify, empty=empty)
         impact = change_plan(self.platform_atoms.plan, target)
+        affected = set(impact["affected_atoms"])
+        if affected & {"cuda_platform", "cuda_device", "collective", "model_weights", "tp_channel"}:
+            raise ValueError("platform, topology or weight changes require restart")
+        if "physical_kv" in impact["changed_atoms"]:
+            raise ValueError("physical KV implementation changes require restart")
+        if self.world_size > 1 and affected - {"step"}:
+            raise ValueError("TP online apply currently permits only step-local logic")
+        return impact
+
+    def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30):
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("positive finite change timeout required")
+        if not callable(verify):
+            raise TypeError("independent candidate verifier required")
+        impact = self.plan_change(target, base_identity)
+        if empty() is not True:
+            raise RuntimeError("worker apply requires an empty engine")
         if not impact["affected_atoms"]:
             return impact
-        # This first TP path permits changes to noncollective step logic only.
-        # No rank may enter an asymmetric native warmup/capture collective.
-        if set(impact["affected_atoms"]) - {"step"}:
-            raise ValueError("TP online apply currently permits only step-local logic")
+        if self.world_size == 1:
+            return self._apply_local(target, base_identity=base_identity, verify=verify, empty=empty)
+        # Validate serialization and bounded command size before any rank is
+        # notified. An invalid verifier must not strand a healthy group.
+        self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout)
         try:
             return coordinate(self.change_peers, base=base_identity, target=target.identity,
                               dispatch=lambda tx, deadline: self.write_shm(

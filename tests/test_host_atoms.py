@@ -24,6 +24,9 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             if name == "run":
                 return [42] * len(args[0])
 
+        def plan_change(self, target, base_identity):
+            return {"affected_atoms": ["step"]}
+
         def apply_atoms(self, target, *, base_identity, verify, empty):
             assert empty() and verify({})
             calls.append("apply")

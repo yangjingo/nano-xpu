@@ -150,6 +150,9 @@ class LLMEngine:
             raise RuntimeError("worker change requires empty healthy host")
         if not isinstance(target, Plan):
             target = parse_manifest(target)
+        impact = self.model_runner.plan_change(target, base_identity)
+        if not impact["affected_atoms"]:
+            return impact
         self._applying = True
         try:
             # The new numerical implementation may differ; never reuse old

@@ -5,6 +5,7 @@ A lost decision/ack is fail-stop, not a claim that distributed rollback succeede
 Transport is private multiprocessing IPC; no untrusted code loading.
 """
 from time import monotonic
+import math
 from uuid import uuid4
 
 
@@ -66,7 +67,7 @@ def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30):
     Only use with noncollective apply/verification. A commit decision is
     irreversible; any uncertainty requires fencing the whole execution group.
     """
-    if timeout <= 0:
+    if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("positive rank transaction timeout required")
     txid = uuid4().hex
     deadline = monotonic() + timeout

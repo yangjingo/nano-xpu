@@ -154,6 +154,7 @@ class EngineService:
             if not callable(getattr(self.engine, "apply_worker_atoms", None)):
                 raise RuntimeError("engine does not support worker apply")
             self.ready = False
+            attempted = False
             try:
                 active = self.active
                 if active is not None:
@@ -164,6 +165,7 @@ class EngineService:
                     raise RuntimeError("service stopped during drain")
                 # Shield the owner-thread operation. Cancellation must not reopen
                 # admission while native code still owns the candidate.
+                attempted = True
                 work = asyncio.create_task(self.run(partial(self.engine.apply_worker_atoms, target,
                                                             base_identity=base_identity, verify=verify)))
                 try:
@@ -175,7 +177,7 @@ class EngineService:
                         raise
             finally:
                 if not self.closing and not self.failed:
-                    if await self.run(self.engine.apply_healthy):
+                    if not attempted or await self.run(self.engine.apply_healthy):
                         self.ready = True
                     else:
                         self.fail()
