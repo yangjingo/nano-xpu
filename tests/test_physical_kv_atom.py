@@ -46,3 +46,24 @@ def test_kv_rejects_model_layout_mismatch_before_allocation():
     with pytest.raises(ValueError, match="layout"):
         pool.start()
     assert cfg.num_kvcache_blocks == -1 and pool.cache is None
+
+
+def test_rebuild_preserves_logical_capacity_and_original_empty_views():
+    cfg = config()
+    old_k, old_v = object(), object()
+    layers = [SimpleNamespace(k_cache=old_k, v_cache=old_v) for _ in range(2)]
+    class Storage:
+        def __getitem__(self, idx): return idx
+    device = SimpleNamespace(memory_info=lambda: (8000, 10000),
+                             memory_stats=lambda: {"allocated_bytes.all.peak": 500, "allocated_bytes.all.current": 100},
+                             empty=lambda *shape: Storage(), synchronize=lambda: None)
+    model = SimpleNamespace(modules=lambda: layers)
+    pool = PagedKVPool(None, cfg, model, 1, device, fixed_blocks=10)
+    pool.start()
+    assert cfg.num_kvcache_blocks == 10
+    pool.close()
+    assert all(layer.k_cache is old_k and layer.v_cache is old_v for layer in layers)
+    oversized = PagedKVPool(None, cfg, model, 1, device, fixed_blocks=100)
+    with pytest.raises(ValueError, match="preserve logical KV capacity"):
+        oversized.start()
+    assert cfg.num_kvcache_blocks == 10

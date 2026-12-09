@@ -2,8 +2,8 @@ import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from nanoxpu.platform import CUDAPlatform, CUDADeviceOps
-from nanoxpu.atoms import Bound
-from nanoxpu.atom_registry import bind_registered
+from nanoxpu.atoms import Bound, change_plan
+from nanoxpu.atom_registry import bind_registered, select_factories
 from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, WARMUP, STEP, TP_CHANNEL, cuda_execution_plan
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.layers.dense_ops import TorchDense, TorchCollective
@@ -37,6 +37,7 @@ class ModelRunner:
         self.event = event
         self.step_executor = None
         self.channel = None
+        self._change_capacity = None
 
         def bind_platform(_):
             platform = CUDAPlatform(torch, dist)
@@ -70,7 +71,7 @@ class ModelRunner:
 
         def bind_kv(deps):
             pool = PagedKVPool(torch, config, deps["model.weights@1"].model,
-                               self.world_size, deps["platform.device@1"])
+                               self.world_size, deps["platform.device@1"], fixed_blocks=self._change_capacity)
 
             def start():
                 deps["exec.warmup@1"].run()
@@ -116,7 +117,10 @@ class ModelRunner:
             factories[CUDA_GRAPH.id] = bind_graph
         if self.world_size > 1:
             factories[TP_CHANNEL.id] = bind_channel
-        self.platform_atoms = bind_registered(cuda_execution_plan(self.enforce_eager, self.world_size), factories,
+        self.default_plan = cuda_execution_plan(self.enforce_eager, self.world_size)
+        self.default_factories = factories
+        self.providers = tuple(providers)
+        self.platform_atoms = bind_registered(self.default_plan, factories,
                                              selected=selected_plan, alternatives=providers)
         try:
             self.platform_atoms.start()
@@ -130,6 +134,55 @@ class ModelRunner:
 
         if self.world_size > 1 and rank > 0:
             self.loop()
+
+    def apply_atoms(self, target, *, base_identity, verify, empty):
+        """Single-rank empty apply of registered execution providers.
+
+        Host owns admission and allocator emptiness. Device sync is performed
+        here, and the physical KV pool, if rebuilt, must keep its old capacity.
+        Native platform, weight structure and TP IPC changes require restart.
+        """
+        runtime = self.platform_atoms
+        runtime._check_owner()
+        if self.world_size != 1:
+            raise RuntimeError("multi-rank apply requires coordinated transaction")
+        if empty() is not True:
+            raise RuntimeError("worker apply requires an empty engine")
+        target, factories = select_factories(self.default_plan, self.default_factories,
+                                            selected=target, alternatives=self.providers)
+        impact = change_plan(runtime.plan, target)
+        affected = set(impact["affected_atoms"])
+        if affected & {"cuda_platform", "cuda_device", "collective", "model_weights", "tp_channel"}:
+            raise ValueError("platform, topology or weight changes require restart")
+        if "physical_kv" in impact["changed_atoms"]:
+            raise ValueError("physical KV implementation changes require restart")
+        replacements = {key: factories[key] for key in impact["changed_atoms"]}
+        device = runtime.get("platform.device@1")
+        self._change_capacity = self.config.num_kvcache_blocks
+        old_dtype = torch.get_default_dtype()
+        try:
+            # Restore allocation context for KV/graph reconstruction; ordinary
+            # steady-state execution uses explicit device upload.
+            torch.set_default_device("cuda")
+            torch.set_default_dtype(self.config.hf_config.dtype)
+
+            def quiesce():
+                if empty() is not True:
+                    return False
+                device.synchronize()
+                return True
+
+            def check(values):
+                return self.config.num_kvcache_blocks == self._change_capacity and verify(values) is True
+
+            return runtime.apply(target, base_identity=base_identity, replacements=replacements,
+                                 quiesce=quiesce, verify=check,
+                                 rebuild_empty_state=("physical_kv",))
+        finally:
+            torch.set_default_device("cpu")
+            torch.set_default_dtype(old_dtype)
+            self._change_capacity = None
+            self.step_executor = runtime.get("exec.step@1") if runtime.ready else None
 
     def runtime_snapshot(self):
         result = self.platform_atoms.snapshot()

@@ -55,3 +55,13 @@ def test_gqa_provider_change_does_not_change_platform_identity():
     assert result["affected_atoms"] == ["cuda_gqa", "model_exec", "physical_kv", "step", "warmup"]
     assert result["unchanged_state_candidates"] == ["cuda_platform", "model_weights"]
     assert not result["retained_state"]
+
+
+def test_rebuild_warmup_with_no_cache_and_paged_use_fail_closed():
+    import pytest
+    ctx = SimpleNamespace(is_prefill=True, block_tables=None, slot_mapping=[])
+    ops = Ops()
+    assert execute_gqa(ops, "q", "k", "v", None, None, ctx, 1) == "prefill"
+    ctx.block_tables = [[0]]
+    with pytest.raises(RuntimeError, match="bound KV pool"):
+        execute_gqa(ops, "q", "k", "v", None, None, ctx, 1)

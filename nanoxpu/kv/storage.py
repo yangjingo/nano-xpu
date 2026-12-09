@@ -14,11 +14,12 @@ def kv_capacity(config, free, total, peak, current, world_size):
 
 
 class PagedKVPool:
-    def __init__(self, torch, config, model, world_size, device=None):
+    def __init__(self, torch, config, model, world_size, device=None, *, fixed_blocks=None):
         self.torch, self.config, self.model, self.world_size = torch, config, model, world_size
         self.device = CUDADeviceOps(torch) if device is None else device
         self.cache = None
         self.attached = []
+        self.fixed_blocks = fixed_blocks
 
     def start(self):
         if self.cache is not None:
@@ -27,12 +28,17 @@ class PagedKVPool:
         stats = self.device.memory_stats()
         count, shape = kv_capacity(self.config, free, total, stats["allocated_bytes.all.peak"],
                                    stats["allocated_bytes.all.current"], self.world_size)
+        if self.fixed_blocks is not None:
+            if not 0 < self.fixed_blocks <= count:
+                raise ValueError("candidate cannot preserve logical KV capacity")
+            count = self.fixed_blocks
+            shape = (shape[0], shape[1], count, *shape[3:])
         layers = [m for m in self.model.modules() if hasattr(m, "k_cache") and hasattr(m, "v_cache")]
         if len(layers) != shape[1]:
             raise ValueError("KV layout does not match model layers")
         self.cache = self.device.empty(*shape)
         for i, layer in enumerate(layers):
-            self.attached.append(layer)
+            self.attached.append((layer, layer.k_cache, layer.v_cache))
             layer.k_cache = self.cache[0, i]
             layer.v_cache = self.cache[1, i]
         self.config.num_kvcache_blocks = count
@@ -40,7 +46,7 @@ class PagedKVPool:
     def close(self):
         if self.cache is not None:
             self.device.synchronize()
-            for layer in self.attached:
-                layer.k_cache = layer.v_cache = None
+            for layer, original_k, original_v in self.attached:
+                layer.k_cache, layer.v_cache = original_k, original_v
             self.attached.clear()
             self.cache = None
