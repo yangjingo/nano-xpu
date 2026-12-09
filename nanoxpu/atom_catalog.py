@@ -37,7 +37,7 @@ def stage_plan(model_impl: str, connector_impl: str):
     return resolve((model, sched, transport, lease))
 
 
-CUDA_GQA = Atom("cuda_gqa", "logic", "nanoxpu.layers.attention.CUDAAttentionOps",
+CUDA_GQA = Atom("cuda_gqa", "logic", "nanoxpu.vendor.cuda.attention.CUDAAttentionOps",
                 ("attention.gqa@1",), ("platform.cuda.lifecycle@1",),
                 capabilities=("cuda",), tests=("tests/test_attention_atoms.py",))
 

@@ -7,7 +7,7 @@ from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform
 from nanoxpu.atoms import Bindings, Bound
 from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, cuda_execution_plan
-from nanoxpu.layers.attention import CUDAAttentionOps
+from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.engine.weights import ModelWeights
 from nanoxpu.engine.step import execute_step
