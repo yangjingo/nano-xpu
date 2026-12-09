@@ -15,8 +15,7 @@ Our design priorities are Agent First, Keep It Nano (a hard target of at most
 10,000 lines of first-party production code), Easy by Default, and Vendor over
 Reinvention. PD, EPD, AFD and heterogeneous hardware are research scenarios
 for validating architectural evolvability. The target and proposed verification
-gates are described in [RFC-0003](docs/rfcs/0003-agent-native-evolution.md); the current code size has not yet
-been audited against the budget.
+gates are described in [RFC-0003](docs/rfcs/0003-agent-native-evolution.md); the fixed candidate `9788856` was audited at 6,607 nonblank first-party production/build/config lines.
 
 Two follow-on design proposals exercise the shared Atom Core after its
 acceptance gates: [KV Data Plane](docs/rfcs/0004-composable-kv-data-plane.md) (Mooncake / NIXL /
@@ -32,7 +31,7 @@ GPU/NPU vendor operators). Both are proposals, not shipped features.
 Available today (inherited and extended from nano-vllm):
 
 - 🚀 **Fast offline inference** — comparable inference speed to vLLM
-- 📖 **Readable codebase** — clean implementation in ~1,200 lines of Python
+- 📖 **Readable codebase** — explicit atom ownership with a 10K first-party code budget
 - ⚡ **Optimization suite** — prefix caching, tensor parallelism, chunked
   prefill, torch compilation, and CUDA graph
 - 🧱 **Plug-in model backends** — Qwen3 supported out of the box
@@ -100,8 +99,10 @@ and TP execution composition plans, identity and source provenance. Use
 `nano-xpu inspect manifest PLAN.json --base BASE.json --changed-file PATH`
 for offline source-aware change analysis. The local `LLM.inspect_atoms()`
 method reports actual host/scheduler/local-worker binding states. See
-[RFC-0003 §4.8](docs/rfcs/0003-agent-native-evolution.md) for component commits
-and restricted empty-scheduler policy rebinding. It is not a device
+[RFC-0003 §4.11](docs/rfcs/0003-agent-native-evolution.md) for local source
+staging, empty-runtime apply and verified restart. `nano-xpu inspect change INSTANCE`
+reports the durable decision and restart identity. TP collective-bearing changes
+require a verified full group restart, not online graph recapture. It is not a device
 readiness check or a claim that all runtime components are replaceable.
 
 ## Roadmap

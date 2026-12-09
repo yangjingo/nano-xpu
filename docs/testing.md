@@ -194,3 +194,7 @@ The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [s
 ## 2026-12-09 第四阶段 RSI Apply
 
 固定提交 `8c930ab`：363 CPU passed（0 failure/error/skip），Static passed，6,196 行；[CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48305565491/job/148309184668)、[Static](https://github.com/yangjingo/nano-xpu/actions/runs/48305565491/job/148309184162)。真实 CPU spawn 验证 Rank 协议，CPU provider 验证实际 Worker 入口、Host、HTTP Codec 与 Scheduler 变更。`e73497b` 的一次 Supervisor 退出竞争导致 1 failure；`b92571d` 新增对短暂 AccessDenied 的有界重试与故障测试。最新 CI 单独验收。TP collective-bearing changes、真实 CUDA Graph、PD 及完整 A0 尚未验收。
+
+## 2026-12-09 第五阶段 RSI Source / Recovery
+
+固定提交 `9788856`：**377 CPU passed**（0 failure/error/skip），Static passed，**6,607** 非空第一方生产/构建/配置行。[CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48314766356/job/148341279143)、[Static](https://github.com/yangjingo/nano-xpu/actions/runs/48314766356/job/148341278726)。测试包括可信源码版本、候选拒绝与旧版本恢复、持久化 Commit/Abort、真实 CPU 子进程存活拒绝、CPU 假设备 Host 重启验收。集成任务状态独立核查。旧提交因新推送被取消不算通过。TP 在线 collective Graph/KV 重建及真实 CUDA/PD 未验收；restart_group 是保守恢复策略，不替代设备验收。

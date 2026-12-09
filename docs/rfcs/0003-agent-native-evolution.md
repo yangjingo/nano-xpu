@@ -1,8 +1,8 @@
 # RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
 
 - 方案状态：草案，待评审。
-- 实施状态：现有组件原子组合、共享事务及 Worker/Host/Scheduler/Frontend 变更入口已实现；TP 接入 step-local 事务及 Rank 身份验证，完整设备和通用 RSI 验收待完成。
-- 验证状态：8c930ab Static/363 项 CPU 通过，第四阶段证据见 §4.10；最新提交与真实设备仍需验收，完整 A0 未通过。
+- 实施状态：现有组件组合、实际局部 Apply、源码版本装载、持久化决定及受验证的执行组重启路径已实现；完整设备和通用 RSI 验收仍开放。
+- 验证状态：9788856 Static/377 项 CPU 通过、6,607 行；第五阶段证据见 §4.11，真实设备及完整 A0 尚未通过。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-07 / 2026-12-09。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
@@ -333,6 +333,57 @@ transient psutil.AccessDenied; the bounded retry at `b92571d` preserves
 positive ownership checks. Latest-head full CI and native acceptance remain
 required. Full A0 is not accepted.
 
+### 4.11 第五阶段：源码版本、持久化决定与执行组重启（2026-12-09）
+
+本轮补齐局部变更从可信源码输入到持久化恢复的路径，继续参考 RSInfer 固定版本的
+[Empty Apply](https://github.com/open-agent-infra/RSInfer/blob/2cb4788363fc743792a8a34550f5c1d2ca670175/doc/specs/empty-apply.md)
+与 [Change Transaction](https://github.com/open-agent-infra/RSInfer/blob/2cb4788363fc743792a8a34550f5c1d2ca670175/doc/specs/change.md)。
+RSInfer 对提交后确认失败采用整组重启恢复，而不是撤销已决定的 Commit。Nano-XPU
+仍采用更小的本机 owner-local 实现，不将其宣称为 RSInfer 的完整源码快照或多机控制面。
+
+| 组件 | 实际接口与语义 | 边界 |
+| --- | --- | --- |
+| SourceSnapshot | stage_provider / SnapshotFactory / restore_snapshots；SHA-256 固定 Python 源码，语法检查后再装载 | 可信本地单文件 Logic Provider；不是沙箱，不接受网络上传任意代码；依赖模块/native 扩展仍来自已安装环境 |
+| Worker change plan | plan_change 区分 no_change、empty_apply、restart_group | TP 原地变更仍仅支持不涉及 collective 的 Step；其它 TP Graph/KV/Operator 采用整组重启 |
+| ChangeJournal | begin、decide、resumed；保存 base/target manifest、generation、进程身份；决定先持久化后发送 | 每实例最新事务记录，不是跨机共识日志；POSIX 同步目录 rename |
+| Recovery | prepare_restart、accept_restart；核对旧 PID/创建时间、新 generation、各 Rank plan identity 与独立 verifier | 必须由可信调用方提供外部停止证明、独立验收；本轮未自动接入 detached supervisor 的跨机重启 |
+| Restart group | LLM.prepare_worker_restart；停旧 Host，持久化未提交候选；新 LLM 以 restart_candidate=True 启动 | 候选验收前保留 base，失败则重新启动 base；不保证保留权重或 KV，不是在线 Graph 重录 |
+| Inspection | nano-xpu inspect change INSTANCE | 只读记录，不允许 CLI 直接伪造恢复成功 |
+
+实际 Python API 入口（需要可用的 CUDA 模型与可信独立验收器，非 CPU 生产推理示例）：
+
+```python
+target = llm.stage_worker_source("step", "/trusted/step_provider.py")
+base = llm.inspect_atoms()["local_worker"]["plan_identity"]
+impact = llm.model_runner.plan_change(target, base)
+# 独立 verifier 由调用方提供，不能用固定 True 作为设备正确性验收。
+if impact["action"] == "empty_apply":
+    llm.apply_worker_atoms(target, base_identity=base, verify=verify_candidate)
+elif impact["action"] == "restart_group":
+    llm.prepare_worker_restart(target, base_identity=base)
+    # 旧执行组停止并退出后，在新的进程/generation 中：
+    # LLM(model, instance_id=..., engine_generation=...,
+    #     restart_candidate=True, recovery_stopped=prove_old_group_stopped,
+    #     recovery_verify=verify_fresh_group)
+```
+
+原子源码文件必须提供对应契约的 build(deps) → Bound，不能在初始化失败时遗留
+未登记资源。SnapshotFactory 在装载时重新核对内容摘要，候选拒绝后从旧版本重建。
+恢复提交前新组不得接收业务；不能证明旧组退出或候选正确性时继续阻断。
+
+本轮组件提交：a1d468b、e028f3f、dfe6c8e、583ff3f、eed72ac、806d988、9788856。
+固定代码提交 [9788856](https://github.com/yangjingo/nano-xpu/commit/978885697d8707eca0837401b8f3e93cf6fad136)：
+[CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48314766356/job/148341279143)
+377 passed（无失败、错误或跳过），[Static](https://github.com/yangjingo/nano-xpu/actions/runs/48314766356/job/148341278726)
+通过，6,607 非空第一方生产/构建/配置行。验证包括真实 CPU 子进程存活检测、
+源码版本回退、持久化决定，以及 CPU 假设备驱动的实际 Host 重启入口。
+真实 Router/SSH 集成状态以本次 Actions 记录为准；不外推到新提交。
+
+**剩余验收边界：** 自动捕获整个仓库的变更与共享模块依赖、原生构建快照、生产
+TP 集合通信原地重建、跨机事务恢复编排、真实 CUDA/Qwen/Graph/PD/NIXL、GPU/NPU
+设备与独立 Agent 效率实测均未完全交付。整组重启是可执行的保守策略，不等同于
+TP 在线重录。完整 A0 不签署；RFC-0004/0005 新 Vendor 能力仍按其独立门槛推进。
+
 ## 5. 备选方案与取舍
 
 | 方案 | 收益 | 代价与决定 |
@@ -382,7 +433,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审。组件改造与验收边界见 §4.7–4.10；真实 GPU/TP/PD、跨 Rank 事务与完整 A0 未通过，原设备门槛不变。
+方案待评审。组件改造与验收边界见 §4.7–4.11；真实 GPU/TP/PD、跨 Rank 事务与完整 A0 未通过，原设备门槛不变。
 
 ## 10. 参考资料
 
