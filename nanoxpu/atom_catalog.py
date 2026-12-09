@@ -127,7 +127,7 @@ STEP = Atom("step", "logic", "nanoxpu.engine.step.StepExecutor",
 TP_CHANNEL = Atom("tp_channel", "state", "nanoxpu.engine.tp_channel.TPChannel",
                   ("worker.tp_channel@1",), ("collective.tp@1", "exec.step@1"),
                   owner="model-runner", capabilities=("cuda", "tp"),
-                  tests=("tests/test_tp_channel_atom.py",), sources=("nanoxpu/engine/tp_channel.py", "nanoxpu/engine/identity.py"), startup_only=("exec.step@1",))
+                  tests=("tests/test_tp_channel_atom.py",), sources=("nanoxpu/engine/tp_channel.py", "nanoxpu/engine/identity.py", "nanoxpu/engine/rank_change.py"), startup_only=("exec.step@1",))
 
 
 def cuda_execution_plan(enforce_eager=True, world_size=1):
