@@ -119,3 +119,38 @@ def compare_snapshots(base, candidate):
     changed = sorted(k for k in old["files"].keys() | new["files"].keys()
                      if old["files"].get(k) != new["files"].get(k))
     return {"base": old["identity"], "target": new["identity"], "changed_files": changed}
+
+
+def verify_checkout(repository, revision, expected_snapshot):
+    """Verify all committed file bytes in an already prepared local checkout."""
+    root = Path(repository).resolve()
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or git(root, "rev-parse", "HEAD").decode().strip() != revision:
+        raise ValueError("checkout revision differs from candidate")
+    if Path(git(root, "rev-parse", "--show-toplevel").decode().strip()).resolve() != root:
+        raise ValueError("candidate workdir must be the repository root")
+    files = {}
+    total = 0
+    for entry in filter(None, git(root, "ls-tree", "-r", "-z", revision).split(b"\0")):
+        meta, raw = entry.split(b"\t", 1)
+        mode, kind, _ = meta.decode().split()
+        name = raw.decode("utf-8")
+        rel = PurePosixPath(name)
+        if (kind != "blob" or mode not in ("100644", "100755") or rel.is_absolute()
+                or ".." in rel.parts or "\\" in name or ":" in name):
+            raise ValueError("unsupported checkout entry")
+        path = root.joinpath(*rel.parts)
+        if any(p.is_symlink() for p in (path, *path.parents) if p != root and p.is_relative_to(root)):
+            raise ValueError("candidate checkout contains a symlink")
+        if not path.is_file():
+            raise ValueError("candidate checkout is missing a tracked file")
+        size = path.stat().st_size
+        total += size
+        if total > MAX_BYTES or len(files) >= MAX_FILES:
+            raise ValueError("checkout exceeds limits")
+        files[name] = {"sha256": digest(path.read_bytes()), "size": size,
+                       "executable": bool(path.stat().st_mode & 0o111) if os.name != "nt" else False}
+    if identity(revision, files) != expected_snapshot:
+        raise ValueError("checkout contents differ from verified repository snapshot")
+    if git(root, "status", "--porcelain", "--untracked-files=all", "--", "nanoxpu", "pyproject.toml"):
+        raise ValueError("candidate runtime checkout is dirty")
+    return expected_snapshot

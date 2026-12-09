@@ -39,3 +39,19 @@ def test_snapshot_uses_committed_bytes_and_detects_changes(tmp_path):
         verify_snapshot(candidate)
     with pytest.raises(ValueError, match="exact Git commit"):
         stage_repository(repo, "HEAD", store)
+
+
+def test_full_checkout_attestation_rejects_nonruntime_file_changes(tmp_path):
+    from nanoxpu.repository_snapshot import verify_checkout
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "config", "user.name", "test")
+    (repo / "README.md").write_text("original")
+    revision = commit(repo)
+    snapshot = stage_repository(repo, revision, tmp_path / "store")
+    assert verify_checkout(repo, revision, snapshot.name) == snapshot.name
+    (repo / "README.md").write_text("changed")
+    with pytest.raises(ValueError, match="contents differ"):
+        verify_checkout(repo, revision, snapshot.name)

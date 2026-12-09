@@ -14,6 +14,13 @@ def setup(tmp_path, monkeypatch):
     profile = base.plan.profile.model_copy(update={"runtime": runtime})
     candidate = Controller(replace(base.plan, config_hash="c" * 64, profile=profile),
                            root=tmp_path, executor=fixture, http=base.http)
+    original = fixture.request
+    def rpc(ip, payload, timeout):
+        result = original(ip, payload, timeout)
+        if payload.get("expected_snapshot"):
+            result["snapshot"] = payload["expected_snapshot"]
+        return result
+    fixture.request = rpc
     monkeypatch.setattr("nanoxpu.deployment.evolution.read_receipt",
                         lambda *_: {"revision": "b" * 40, "snapshot": "d" * 64, "baseline_revision": "a" * 40})
     return base, candidate, fixture
@@ -96,5 +103,22 @@ def test_commit_decision_survives_router_failure_and_recovery(tmp_path, monkeypa
         assert candidate.ledger.read()["plan"]["config_hash"] == "c" * 64
         candidate.down()
     finally:
+        candidate.close()
+        base.close()
+
+
+def test_source_attestation_failure_does_not_stop_serving_baseline(tmp_path, monkeypatch):
+    base, candidate, fixture = setup(tmp_path, monkeypatch)
+    evolution = RepositoryEvolution(base)
+    fixture.fail_preflight = base.plan.workers[0].id
+    try:
+        with pytest.raises(RuntimeError, match="preflight"):
+            evolution.rollout(candidate, None, None, verify=lambda *_: True, verify_base=lambda *_: True)
+        assert evolution.read() is None
+        assert base.status()["ready"]
+        assert not any(call["action"] == "stop" for call in fixture.calls)
+    finally:
+        fixture.fail_preflight = None
+        base.down()
         candidate.close()
         base.close()

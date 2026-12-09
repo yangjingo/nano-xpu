@@ -77,6 +77,8 @@ class HelperRequest(StrictModel):
     expected_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}$")
     model_path: str | None = None
     router_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}$")
+    expected_snapshot: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    source_only: bool = False
 
     _names = field_validator("name", "role_id")(safe_name)
 
@@ -84,6 +86,10 @@ class HelperRequest(StrictModel):
     def required_fields(self):
         if self.action in ("start", "preflight") and (self.spec is None or self.spec.id != self.role_id):
             raise ValueError("start/preflight require a matching process spec")
+        if (self.expected_snapshot or self.source_only) and self.action != "preflight":
+            raise ValueError("source checks require preflight")
+        if self.expected_snapshot and not self.expected_revision:
+            raise ValueError("snapshot verification requires revision")
         if self.action == "start":
             if not self.config_hash or not self.generation:
                 raise ValueError("start requires config hash and generation")
@@ -123,9 +129,10 @@ def preflight(request, root):
         raise ValueError("configured executable is missing or not executable")
     if not Path(spec.workdir).is_dir():
         raise ValueError("configured workdir does not exist")
-    require_ports_free(spec)
-    require_resources_free(request, root)
-    evidence = {"ports": "available", "executable": str(executable), "pid": os.getpid()}
+    if not request.source_only:
+        require_ports_free(spec)
+        require_resources_free(request, root)
+    evidence = {"ports": "unchecked" if request.source_only else "available", "executable": str(executable), "pid": os.getpid()}
     if request.expected_revision:
         from nanoxpu.runtime_identity import runtime_identity
         # Query the actual entry point as well as this helper, not an unrelated workdir HEAD.
@@ -141,6 +148,9 @@ def preflight(request, root):
                 raise ValueError("actual worker/helper package must come from the clean profile checkout")
         evidence["runtime"] = identities
         evidence["revision"] = request.expected_revision
+        if request.expected_snapshot:
+            from nanoxpu.repository_snapshot import verify_checkout
+            evidence["snapshot"] = verify_checkout(spec.workdir, request.expected_revision, request.expected_snapshot)
     if request.model_path:
         from nanoxpu.server.metadata import model_fingerprints
         evidence["model"] = model_fingerprints(request.model_path)

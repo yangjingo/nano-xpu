@@ -124,7 +124,31 @@ class Controller:
             self._check_evolution()
             return self._up_locked()
 
-    def _up_locked(self, before_router=None):
+    def preflight(self, *, source_only=False, expected_snapshot=None):
+        if self.plan.unresolved:
+            raise DeploymentError("; ".join(self.plan.unresolved))
+        fingerprints = {}
+        for spec in [*self.plan.workers, self.plan.router]:
+            request = {"spec": asdict(spec)}
+            if source_only:
+                request["source_only"] = True
+            if spec.role == "router":
+                request["router_revision"] = self.plan.profile.router.source_revision
+            else:
+                request.update(expected_revision=self.plan.profile.runtime.expected_nano_xpu_revision,
+                               model_path=spec.argv[spec.argv.index("_worker") + 1])
+                if expected_snapshot:
+                    request["expected_snapshot"] = expected_snapshot
+            evidence = self.rpc(spec, "preflight", **request)
+            if spec.role != "router":
+                if expected_snapshot and evidence.get("snapshot") != expected_snapshot:
+                    raise DeploymentError("remote node did not attest expected repository snapshot")
+                fingerprints[spec.id] = Fingerprints.model_validate(evidence["model"]).model_dump()
+        if any(value != next(iter(fingerprints.values())) for value in fingerprints.values()):
+            raise DeploymentError("workers have different model/tokenizer/template/RoPE contents")
+        return fingerprints
+
+    def _up_locked(self, before_router=None, expected_snapshot=None):
         old = self.ledger.read()
         if old and old["phase"] != "STOPPED":
             if old["plan"]["config_hash"] != self.plan.config_hash:
@@ -133,22 +157,7 @@ class Controller:
             if old["phase"] == "RUNNING" and result["ready"]:
                 return result
             raise DeploymentError("recorded deployment is incomplete/degraded; run down before retrying")
-        if self.plan.unresolved:
-            raise DeploymentError("; ".join(self.plan.unresolved))
-        fingerprints = {}
-        # Complete ALL preflight checks before the first worker is started.
-        for spec in [*self.plan.workers, self.plan.router]:
-            request = {"spec": asdict(spec)}
-            if spec.role == "router":
-                request["router_revision"] = self.plan.profile.router.source_revision
-            else:
-                request.update(expected_revision=self.plan.profile.runtime.expected_nano_xpu_revision,
-                               model_path=spec.argv[spec.argv.index("_worker") + 1])
-            evidence = self.rpc(spec, "preflight", **request)
-            if spec.role != "router":
-                fingerprints[spec.id] = Fingerprints.model_validate(evidence["model"]).model_dump()
-        if any(value != next(iter(fingerprints.values())) for value in fingerprints.values()):
-            raise DeploymentError("workers have different model/tokenizer/template/RoPE contents")
+        fingerprints = self.preflight(expected_snapshot=expected_snapshot)
         generations = {spec.id: uuid.uuid4().hex for spec in [*self.plan.workers, self.plan.router]}
         peers = [f"{spec.instance_id}={generations[spec.id]}" for spec in self.plan.workers if spec.role == "prefill"]
         specs = []

@@ -4,6 +4,7 @@ All nodes must already have the exact reviewed checkout and dependencies.
 The stable helper verifies those before launch; no live checkout is overwritten.
 The public router is started only after candidate worker verification and decision.
 """
+import os
 from uuid import uuid4
 
 from nanoxpu.deployment.controller import Controller, DeploymentError
@@ -25,6 +26,12 @@ class RepositoryEvolution:
 
     def write(self, record):
         atomic_json(self.path, record)
+        if os.name != "nt":
+            fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     def _stop(self, controller):
         current = controller.ledger.read()
@@ -35,7 +42,8 @@ class RepositoryEvolution:
         def gate(infos):
             if verify(controller, infos) is not True:
                 raise DeploymentError("independent recovery verification rejected")
-        result = controller._up_locked(before_router=gate)
+        result = controller._up_locked(before_router=gate,
+            expected_snapshot=record["snapshot"] if record["decision"] == "commit" else None)
         record["phase"] = "resumed"
         self.write(record)
         return result
@@ -57,6 +65,9 @@ class RepositoryEvolution:
             current = self.base.ledger.read()
             if not current or current["plan"]["config_hash"] != self.base.plan.config_hash or not self.base.status()["ready"]:
                 raise DeploymentError("evolution requires a healthy recorded base")
+            # Validate target sources on every node without requiring idle ports.
+            # Failure here leaves the serving baseline untouched.
+            candidate.preflight(source_only=True, expected_snapshot=evidence["snapshot"])
             record = {"transaction_id": uuid4().hex, "phase": "pending", "decision": None,
                       "base": plan_record(self.base), "target": plan_record(candidate),
                       "snapshot": evidence["snapshot"], "revision": evidence["revision"]}
@@ -69,7 +80,7 @@ class RepositoryEvolution:
                 record.update(decision="commit", phase="decided")
                 self.write(record)
             try:
-                result = candidate._up_locked(before_router=gate)
+                result = candidate._up_locked(before_router=gate, expected_snapshot=evidence["snapshot"])
                 record["phase"] = "resumed"
                 self.write(record)
                 return {**result, "transaction_id": record["transaction_id"], "decision": "commit"}
