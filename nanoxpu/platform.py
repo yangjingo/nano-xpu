@@ -1,4 +1,12 @@
 """Existing CUDA startup/close boundary; other device operations are not abstracted yet."""
+from typing import Protocol
+
+
+class PlatformLifecycle(Protocol):
+    def start(self, config, rank: int) -> None: ...
+    def close(self) -> None: ...
+
+
 class CUDAPlatform:
     def __init__(self, torch, dist):
         self.torch, self.dist = torch, dist

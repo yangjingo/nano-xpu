@@ -11,3 +11,12 @@ SCHEDULER = Atom("scheduler", "logic", "nanoxpu.engine.scheduler.Scheduler",
 
 def scheduler_plan(policy=PREFILL):
     return resolve((BLOCKS, policy, SCHEDULER))
+
+
+CUDA_PLATFORM = Atom("cuda_platform", "state", "nanoxpu.platform.CUDAPlatform",
+                     ("platform.cuda.lifecycle@1",), owner="model-runner",
+                     capabilities=("cuda",), tests=("tests/test_atoms.py",))
+
+
+def cuda_platform_plan():
+    return resolve((CUDA_PLATFORM,), ("cuda",))

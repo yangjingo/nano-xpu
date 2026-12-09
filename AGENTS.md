@@ -1,0 +1,23 @@
+# Nano-XPU Agent engineering entry
+
+Read [RFC-0003 §4.5](docs/rfcs/0003-agent-native-evolution.md) before changing
+the Atom Core. Keep first-party production code within 10,000 nonblank
+physical lines (including build glue and comments). Keep existing device
+and PD acceptance gates.
+
+- Control: deployment planner creates topology; Router routes requests;
+  Scheduler owns per-step request and allocator decisions.
+- Architecture: PD/EPD describe stages; AFD describes layer-level execution
+  and can coexist with PD/EPD.
+- Composition: declare versioned contracts and capabilities; resolve startup
+  dependencies once. Logic, State and derived Artifact have separate ownership.
+  Do not claim live-state reuse or hot updates from an offline plan.
+- Vendor: use pinned external libraries, thin first-party wrappers and typed
+  contracts. First-party adapters count toward the code budget.
+- Run `nano-xpu inspect atoms` (CPU safe), `python .github/ci/code_budget.py`,
+  `python -m compileall -q nanoxpu tests`, and
+  `python -m pytest -q tests --ignore=tests/integration --strict-markers`.
+  Use real device evidence separately; CPU tests are not CUDA/NPU readiness.
+- For failure paths preserve resource owners and positive fence requirements.
+  An invalid prefill admission stops that candidate; no generic resource
+  release on timeout. Do not weaken tests to promote a candidate.

@@ -161,3 +161,16 @@ P/D controller 正向用例在测试内部注入 `cpu-test` 期望能力，与 w
 原身份读取先检查存活，再读环境与命令，进程可能在这两个步骤之间退出，Linux 的 `/proc` 字段随之变得不可读。本地独立修复 `43c70d4` 在遇到 AccessDenied 后重新读取进程状态：只有确认 zombie/dead 或进程已消失才按退出处理；仍存活时保留权限错误，不发送信号、不放宽 owner/PID 校验。四项确定性回归模拟状态检查与环境读取之间的退出，修复前 3 失败、1 通过；修复后相关 **34 项通过（24.59s）**，完整 Windows / CPython 3.12.13 基础套件 **276 项通过（91.51s）**。Ruff、compileall、actionlint 及 6 项 JUnit 校验器测试通过。
 
 新修复尚未推送，Linux 退出竞态修正结果仍待 CI。为保持 PR 范围清楚，进程修复单独准备 PR，再由 CI 与文档分支继承；不以第二轮某一分支的绿色结果覆盖另一分支已经暴露的失败。工作区证据位于 `output/pr-split-20261116/exit-race-before.xml`、`exit-race-targeted.xml`、`exit-race-cpu.xml`、`fix-pr5-cpu.log` 和 `fix-pr6-integration.log`。
+
+
+## Atom Core 第一阶段 CI（2026-12-09）
+
+实现提交：`5bfffdaddf03022ed63e3f89415d3e350ae3ed7d`。GitHub PR CI 使用合并测试提交，具体 SHA 见 Actions 日志。以下结果仅适用于该提交，不外推到后续修改。
+
+| 检查 | 结果 | 证据 |
+| --- | --- | --- |
+| static / 10K Gate | 通过，4,196 非空生产/构建配置行 | [Job](https://github.com/yangjingo/nano-xpu/actions/runs/48214732213/job/147999546981) |
+| CPU + 安装后 inspect atoms | 283 passed，无失败/错误/跳过 | [Job](https://github.com/yangjingo/nano-xpu/actions/runs/48214732213/job/147999546664) |
+| CUDA/Qwen、真实 PD/NIXL、完整 A0 | 未执行 / 未通过完整 Gate | [RFC-0003](rfcs/0003-agent-native-evolution.md) |
+
+后续源码修订须重新运行 CI；CPU fake lifecycle 不证明真实设备释放或 CUDA Graph 安全性。

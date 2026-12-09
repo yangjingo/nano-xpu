@@ -89,6 +89,16 @@ See `bench.py` for the benchmark script.
 | vLLM             | 133,966       | 98.37    | 1361.84               |
 | Nano-XPU         | 133,966       | 93.41    | 1434.13               |
 
+## Inspect implemented atoms
+
+```bash
+nano-xpu inspect atoms
+```
+
+This CPU-safe command reports the built-in scheduler and CUDA lifecycle
+composition plans, identity and source provenance. It is not a device
+readiness check or a claim that all runtime components are replaceable.
+
 ## Roadmap
 
 Nano-XPU prioritizes agent-friendly, verifiable evolution. The proposed

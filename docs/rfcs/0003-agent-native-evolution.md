@@ -1,10 +1,10 @@
 # RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
 
 - 方案状态：草案，待评审。
-- 实施状态：未实现本 RFC 新机制；现有 CLI、CPU 验证和 PD 契约保持原状态。
-- 验证状态：本 RFC 的代码预算、设备及 Agent 对照实验均未执行。
+- 实施状态：第一阶段部分实现（Atom/Plan/Bindings、Scheduler Prefill Policy、CUDA 初始化/关闭 Atom、inspect atoms、10K Gate）。完整执行/数据面原子组合未完成；原 PD 合同不变。
+- 验证状态：首版 CPU/static 已通过，当前修订待 CI；真实 CUDA/PD、完整 A0 与 Agent 对照实验未验收。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
-- 创建 / 更新日期：2026-12-07 / 2026-12-08。
+- 创建 / 更新日期：2026-12-07 / 2026-12-09。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
 - 关联：[Roadmap](../roadmap.md)、[RFC-0001](0001-serve-qwen-colocated.md)、[RFC-0002](0002-router-oneclick-pd.md)、[RFC-0004](0004-composable-kv-data-plane.md)、[RFC-0005](0005-composable-execution-plane.md)、[Synapse 图文调研 PR #26](https://github.com/yangjingo/Synapse/pull/26)。
 - 反馈对象：项目维护者；重点确认代码预算统计范围、插件边界、变更控制与设备验收顺序。
@@ -34,7 +34,7 @@ Nano-XPU 的首要目标是使 Agent 能低成本理解、修改、验证和持�
 
 非目标：本轮不复制 RSInfer 微内核，不实现全量动态热加载，不承诺完整 EPD/AFD 或跨厂商数据面，不修改既有 RFC 的设备 Gate，不保证性能领先。
 
-LoC 统计拟用固定版本 cloc，对所有第一方生产源码（Python/C++/CUDA 等）、CLI、控制面、构建/插件胶水与第一方专项实现计入，测试、文档、生成文件和真正独立维护的第三方库不计入。禁止靠目录移动、压缩格式或拆仓规避。先建立实际基线与可审计文件清单；若超预算，先减复杂度，不能默认为已有余量。具体统计脚本与范围需维护者确认。
+LoC 第一阶段采用固定仓内 stdlib 脚本 .github/ci/code_budget.py，按非空物理行（含注释与构建配置）保守统计，对所有第一方生产源码（Python/C++/CUDA 等）、CLI、控制面、构建/插件胶水与第一方专项实现计入，测试、文档、生成文件和真正独立维护的第三方库不计入。禁止靠目录移动、压缩格式或拆仓规避。先建立实际基线与可审计文件清单；若超预算，先减复杂度，不能默认为已有余量。统计脚本已加入 static CI；未来若排除独立第三方库，须明确审计路径。
 
 ## 4. 设计方案
 
@@ -130,6 +130,25 @@ atoms:
 
 **Figure 5: Shared atom contracts.** 两个 RFC 复用同一个组合计划、状态生命周期和独立评测机制。图示为目标职责，不代表新增运行时层或已经实现的 API。
 
+### 4.6 第一阶段落地与职责分界（2026-12-09）
+
+![Overall Nano-XPU architecture with control, composition, execution and data planes](images/agent-native-overall-v2.svg)
+
+**Figure 6: Overall target architecture.** Client 请求经 Router 路由，而部署期 Atom Planner 预先解析组合；两者不串联在每个请求的热路径中。PD/EPD 是阶段拓扑，AFD 是可叠加的层内执行拓扑。Shared Atom Core 管理声明、绑定与失效分析；Execution Plane 与 Data Plane 使用共同的状态契约。外部库映射为候选来源，不代表已支持。
+
+| 代码 | 已实现行为 | 边界 |
+| --- | --- | --- |
+| nanoxpu/atoms.py | Atom、resolve、Plan、Bindings、change_plan、candidate_identity | 版本化契约、唯一 provider、能力检查、确定性 DAG、owner-thread 初始化与逆序关闭；离线影响分析，冷启动不保留 live state。candidate_identity 绑定调用方已验证的 fingerprints，不伪造 attestation。 |
+| engine/policy.py + scheduler.py | 不可变 PrefillSnapshot → token admission；BlockManager、Policy 与 Scheduler 构成实际绑定计划 | 仅 prefill admission 原子化，decode/preemption 等仍属 Scheduler。每次决定先校验后修改该请求；若非法决定发生在已部分组装的 batch 中，标记 candidate 失败并禁止继续 schedule，不承诺全 batch 原子回滚。 |
+| platform.py + model_runner.py | CUDA/NCCL 初始化与关闭通过独立 PlatformLifecycle Atom 绑定 | 未抽象 device memory、stream、event、graph 与 operator，也未接入 NPU。工厂负责自身未完成初始化的清理；真实设备故障验收仍待完成。 |
+| atom_catalog.py + cli.py | 实际 scheduler 与 CUDA lifecycle 的静态 plan / identity；nano-xpu inspect atoms 无设备导入 | 不是全引擎 inventory 或 device doctor。 |
+| .github/ci/code_budget.py | 10K 非空物理行预算门禁 | 包含第一方 Python/native/build/config 与 vendor glue；当前无第三方源码排除。测试和文档排除。 |
+| tests/test_atoms.py + tests/engine/test_atom_scheduler.py | 依赖异常、变更传播、owner-thread、逆序关闭失败、候选身份、Policy 替换/非法进度、CUDA lifecycle fake | CPU 证据；不代替实际设备、传输和 Graph 测试。 |
+
+首版实现提交 [5bff fda](https://github.com/yangjingo/nano-xpu/commit/5bfffdaddf03022ed63e3f89415d3e350ae3ed7d) 的 [static](https://github.com/yangjingo/nano-xpu/actions/runs/48214732213/job/147999546981) 与 [CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48214732213/job/147999546664) 通过：4,196 非空生产/构建配置行、283 项 CPU 测试通过（无失败/错误/跳过）。这只是首版提交的证据，后续修订需重新执行 CI。
+
+**A0 状态：部分通过，不解除 RFC-0004/0005 的组合验收前置。** T3-01 的预算门禁已实现；T3-02 的 inspect/AGENTS、T3-03 的 prefill policy、T3-04 的 CUDA lifecycle、T3-08 的候选身份为最小切片。未完成全引擎契约、独立设备/故障测试、Vendor 实际版本锁、实验记录与真实 Qwen/CUDA 路径回归。原 RFC-0001/0002 真实设备门槛保留。热更新仍不属于本轮。
+
 ## 5. 备选方案与取舍
 
 | 方案 | 收益 | 代价与决定 |
@@ -179,7 +198,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审；无本 RFC 生产代码修改；未执行 LoC、CI、GPU/NPU 或 Agent benchmark。新增五张可编辑 SVG 示意图，与 Synapse 图稿共用设计语义；已检查相对引用及 SVG 结构，实际浏览器渲染与窄屏视觉验收待完成。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
+方案待评审；第一阶段生产代码及测试已提交，首版 CPU/static 证据见 §4.6，当前修订 CI 待验收；GPU/NPU 与 Agent benchmark 未执行，完整 A0 未通过。新增六张可编辑 SVG 示意图，与 Synapse 图稿共用设计语义；已检查相对引用及 SVG 结构，实际浏览器渲染与窄屏视觉验收待完成。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
 
 ## 10. 参考资料
 

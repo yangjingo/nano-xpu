@@ -3,8 +3,8 @@ from dataclasses import replace
 from threading import Thread
 import pytest
 
-from nanoxpu.atoms import Atom, Bound, Bindings, resolve, change_plan
-from nanoxpu.atom_catalog import BLOCKS, PREFILL, SCHEDULER, scheduler_plan
+from nanoxpu.atoms import Atom, Bound, Bindings, resolve, change_plan, candidate_identity
+from nanoxpu.atom_catalog import BLOCKS, PREFILL, SCHEDULER, scheduler_plan, CUDA_PLATFORM, cuda_platform_plan
 from nanoxpu.cli import main
 from nanoxpu.engine.policy import FCFSPrefill, PrefillSnapshot, checked_admission
 
@@ -99,3 +99,33 @@ def test_policy_snapshot_validation():
             return 5
     with pytest.raises(ValueError, match="invalid prefill"):
         checked_admission(Invalid(), PrefillSnapshot(4, 10, 0))
+
+
+def test_candidate_identity_binds_all_provenance():
+    fields = dict(source="source", config="config", model="model", vendor="vendor", topology="topology")
+    p = scheduler_plan()
+    baseline = candidate_identity(p, **fields)
+    for k in fields:
+        assert candidate_identity(p, **{**fields, k: "changed"}) != baseline
+    with pytest.raises(ValueError):
+        candidate_identity(p, **{**fields, "model": ""})
+
+
+def test_cuda_lifecycle_atom_with_fake_device():
+    from types import SimpleNamespace
+    from nanoxpu.platform import CUDAPlatform
+    calls = []
+    dist = SimpleNamespace(init_process_group=lambda *a, **kw: calls.append(("init", a, kw)),
+                           destroy_process_group=lambda: calls.append("destroy"))
+    torch = SimpleNamespace(cuda=SimpleNamespace(set_device=lambda rank: calls.append(("device", rank)),
+                                                 synchronize=lambda: calls.append("sync")))
+    config = SimpleNamespace(distributed_port=12345, tensor_parallel_size=2)
+    def bind(_):
+        p = CUDAPlatform(torch, dist)
+        p.start(config, 1)
+        return Bound(p, p.close)
+    bindings = Bindings(cuda_platform_plan(), {CUDA_PLATFORM.id: bind}).start()
+    assert bindings.get("platform.cuda.lifecycle@1").torch is torch
+    bindings.close()
+    assert calls == [("init", ("nccl", "tcp://localhost:12345"), {"world_size": 2, "rank": 1}),
+                     ("device", 1), "sync", "destroy"]

@@ -28,6 +28,7 @@ class Scheduler:
         }).start()
         self.block_manager = atoms.get("kv.blocks@1")
         self.prefill_policy = atoms.get("sched.prefill@1")
+        self.policy_failed = False
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
 
@@ -38,6 +39,8 @@ class Scheduler:
         self.waiting.append(seq)
 
     def schedule(self) -> tuple[list[Sequence], bool]:
+        if self.policy_failed:
+            raise RuntimeError("scheduler policy failed; discard candidate and restart")
         scheduled_seqs = []
         num_batched_tokens = 0
 
@@ -54,7 +57,13 @@ class Scheduler:
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
-            amount = checked_admission(self.prefill_policy, PrefillSnapshot(remaining, num_tokens, len(scheduled_seqs)))
+            try:
+                amount = checked_admission(self.prefill_policy, PrefillSnapshot(remaining, num_tokens, len(scheduled_seqs)))
+            except Exception:
+                # No mutation for this admission. Earlier valid admissions in this
+                # batch may exist; never continue a failed candidate.
+                self.policy_failed = True
+                raise
             if amount == 0:
                 break
             if not seq.block_table:
@@ -66,6 +75,10 @@ class Scheduler:
                 self.waiting.popleft()
                 self.running.append(seq)
             scheduled_seqs.append(seq)
+            if seq.num_cached_tokens + amount < seq.num_tokens:
+                # Custom policies may cap a chunk below the remaining budget.
+                # A partially processed head must not be scheduled again in this step.
+                break
 
         if scheduled_seqs:
             return scheduled_seqs, True

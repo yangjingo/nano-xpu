@@ -13,6 +13,10 @@
 
 核心演进主线：建立代码预算与可观测入口 → 明确组件与状态边界 → 独立评测与优化记录 → 按实测收益引入局部在线变更。架构验证主线保留原有合部 → PD → EPD → AFD 以及同代 → 跨代 → 跨厂商路径；两条主线并行，不改变既有设备 Gate。第三方算子通过固定版本 Vendor 库引入，第一方适配胶水仍计入预算。
 
+### Atom Core 第一阶段（部分实现）
+
+先统一 Control / Architecture / Shared Atom Core / Execution / Data / Platform 的职责，再完成 [RFC-0003 §4.6](rfcs/0003-agent-native-evolution.md) 的可执行切片。Scheduler 的 Prefill Policy、BlockManager 与 CUDA 生命周期开始采用 Atom 契约；`nano-xpu inspect atoms` 可读取组合，static CI 已加入 10K 代码预算门禁。首版 static/CPU 通过，后续修订需重新验证；完整 A0 尚未通过，原设备 Gate 不变。
+
 ### 原子化底座之后的两项组合验证（设计草案）
 
 共同前置条件为 [RFC-0003 §4.5](rfcs/0003-agent-native-evolution.md#45-最小-atom-contract数据面和执行面共用的前置抽象) 的 Atom Gate A0：共享契约、显式状态所有权、组合计划、身份、独立验收和 10K 预算均需可执行证据。

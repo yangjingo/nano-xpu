@@ -23,13 +23,15 @@ class Atom:
     tests: tuple[str, ...] = ()
 
     def __post_init__(self):
-        if not self.id or not self.impl or self.kind not in ("logic", "state", "artifact"):
+        if not all(isinstance(v, str) and v for v in (self.id, self.impl)) or self.kind not in ("logic", "state", "artifact"):
             raise ValueError("invalid atom identity or kind")
-        if self.kind != "logic" and not self.owner:
+        if not isinstance(self.owner, str) or (self.kind != "logic" and not self.owner):
             raise ValueError("state/artifact requires an explicit owner")
         if not self.provides or any(not isinstance(v, tuple) for v in
                 (self.provides, self.requires, self.capabilities, self.tests)):
             raise ValueError("atom contracts must be immutable tuples")
+        if any(not isinstance(v, str) or not v for group in (self.provides, self.requires, self.capabilities, self.tests) for v in group):
+            raise ValueError("atom declarations require nonempty string entries")
         for contracts in (self.provides, self.requires):
             if len(set(contracts)) != len(contracts) or any(not _CONTRACT.fullmatch(c) for c in contracts):
                 raise ValueError("invalid or duplicate versioned contract")
@@ -52,6 +54,8 @@ class Plan:
 def resolve(atoms, capabilities=()) -> Plan:
     atoms = tuple(atoms)
     caps = frozenset(capabilities)
+    if any(not isinstance(c, str) or not c for c in caps):
+        raise ValueError("capabilities must be nonempty strings")
     providers, by_id = {}, {}
     for atom in atoms:
         if atom.id in by_id:
@@ -119,6 +123,8 @@ class Bindings:
     A failed close keeps the dependency chain alive until a retry can prove safety.
     """
     def __init__(self, plan: Plan, factories):
+        if resolve(plan.atoms, plan.capabilities) != plan:
+            raise ValueError("bindings require a resolved plan")
         self.plan = plan
         self.owner = get_ident()
         self._owned = []
@@ -162,9 +168,18 @@ class Bindings:
         self.ready = False
         while self._owned:
             a, resource = self._owned[-1]
-            if resource.close is not None:
-                resource.close()
+            if resource.close is not None and resource.close() is not None:
+                raise RuntimeError("close must return None after safe release")
             self._owned.pop()
             for c in a.provides:
                 del self._values[c]
         self.closed = True
+
+
+def candidate_identity(plan: Plan, *, source: str, config: str, model: str, vendor: str, topology: str) -> str:
+    """Bind externally verified fingerprints to a candidate; does not attest their truth."""
+    fields = {"source": source, "config": config, "model": model, "vendor": vendor, "topology": topology}
+    if any(not isinstance(v, str) or not v for v in fields.values()):
+        raise ValueError("all candidate provenance fingerprints are required")
+    payload = {"schema_version": 1, "plan": plan.identity, **fields}
+    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

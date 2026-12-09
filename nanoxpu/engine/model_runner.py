@@ -5,6 +5,8 @@ from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform
+from nanoxpu.atoms import Bindings, Bound
+from nanoxpu.atom_catalog import CUDA_PLATFORM, cuda_platform_plan
 
 from nanoxpu.config import Config
 from nanoxpu.engine.sequence import Sequence
@@ -25,8 +27,13 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
-        self.platform = CUDAPlatform(torch, dist)
-        self.platform.start(config, rank)
+        def bind_platform(_):
+            platform = CUDAPlatform(torch, dist)
+            platform.start(config, rank)
+            return Bound(platform, platform.close)
+
+        self.platform_atoms = Bindings(cuda_platform_plan(), {CUDA_PLATFORM.id: bind_platform}).start()
+        self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
@@ -57,7 +64,7 @@ class ModelRunner:
                 self.shm.unlink()
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
-        self.platform.close()
+        self.platform_atoms.close()
 
     def loop(self):
         while True:
