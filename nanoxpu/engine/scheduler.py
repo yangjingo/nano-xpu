@@ -4,7 +4,7 @@ from nanoxpu.engine.block_manager import BlockManager
 from nanoxpu.engine.policy import (FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission,
                                    DecodePolicy, FCFSDecode, checked_selection)
 from nanoxpu.engine.request_state import RequestState
-from nanoxpu.atoms import Bindings, Bound
+from nanoxpu.atoms import Bindings, Bound, change_plan
 from nanoxpu.atom_catalog import BLOCKS, PREFILL, REQUESTS, DECODE, scheduler_plan
 
 
@@ -37,6 +37,7 @@ class Scheduler:
         self.block_manager = atoms.get("kv.blocks@1")
         self.prefill_policy = atoms.get("sched.prefill@1")
         self.policy_failed = False
+        self._changing_policy = False
         self.request_state = atoms.get("sched.requests@1")
         self.decode_policy = atoms.get("sched.decode@1")
         self.waiting = self.request_state.waiting
@@ -49,13 +50,68 @@ class Scheduler:
         result["policy_failed"] = self.policy_failed
         return result
 
+    def apply_policies(self, *, base_identity, prefill, prefill_atom, decode, decode_atom,
+                       quiesce, verify):
+        """Restricted, owner-local empty-engine change. No imports or device hot reload.
+
+        Caller owns the external admission gate and quiescence proof. Only pure
+        policy providers may change. The independent verifier must accept the
+        candidate before publication. A failure leaves old bindings in service.
+        """
+        self.atoms._check_owner()
+        if self._changing_policy or self.policy_failed or not self.is_finished() or self.block_manager.used_block_ids:
+            raise RuntimeError("policy change requires an empty healthy scheduler")
+        if base_identity != self.atom_plan.identity:
+            raise ValueError("stale policy plan identity")
+        for atom, contract in ((prefill_atom, "sched.prefill@1"), (decode_atom, "sched.decode@1")):
+            if atom.kind != "logic" or atom.provides != (contract,) or atom.requires or atom.owner:
+                raise ValueError("only pure policy providers may change")
+        for contract, atom, value, current in (
+            ("sched.prefill@1", prefill_atom, prefill, self.prefill_policy),
+            ("sched.decode@1", decode_atom, decode, self.decode_policy),
+        ):
+            previous = next(a for a in self.atom_plan.atoms if contract in a.provides)
+            if atom == previous and value is not current:
+                raise ValueError("changed policy requires a new declared identity")
+        target = scheduler_plan(prefill_atom, decode_atom)
+        impact = change_plan(self.atom_plan, target)
+        if not impact["changed_atoms"]:
+            return impact
+        self._changing_policy = True
+        try:
+            if quiesce() is not True:
+                raise RuntimeError("policy change requires a positive quiescence proof")
+            if verify(prefill, decode) is not True:
+                raise ValueError("candidate policy verification failed")
+            candidate = Bindings(target, {
+                BLOCKS.id: lambda _: Bound(self.block_manager),
+                REQUESTS.id: lambda _: Bound(self.request_state),
+                prefill_atom.id: lambda _: Bound(prefill),
+                decode_atom.id: lambda _: Bound(decode),
+                "scheduler": lambda _: Bound(self),
+            }).start()
+            # No live requests or leases; conservatively invalidate prefix contents.
+            self.block_manager.invalidate_idle_prefixes()
+            self.atoms.close()
+            self.atoms, self.atom_plan = candidate, target
+            self.prefill_policy, self.decode_policy = prefill, decode
+            return {**impact, "action": "empty_policy_rebind", "retained_state": [BLOCKS.id, REQUESTS.id]}
+        finally:
+            self._changing_policy = False
+
     def is_finished(self):
         return self.request_state.empty()
 
     def add(self, seq: Sequence):
+        self.atoms._check_owner()
+        if self._changing_policy:
+            raise RuntimeError("scheduler admission is closed during policy change")
         self.waiting.append(seq)
 
     def schedule(self) -> tuple[list[Sequence], bool]:
+        self.atoms._check_owner()
+        if self._changing_policy:
+            raise RuntimeError("scheduler admission is closed during policy change")
         if self.policy_failed:
             raise RuntimeError("scheduler policy failed; discard candidate and restart")
         scheduled_seqs = []
@@ -135,6 +191,9 @@ class Scheduler:
         self.waiting.appendleft(seq)
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
+        self.atoms._check_owner()
+        if self._changing_policy:
+            raise RuntimeError("scheduler admission is closed during policy change")
         for seq, token_id in zip(seqs, token_ids):
             self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens

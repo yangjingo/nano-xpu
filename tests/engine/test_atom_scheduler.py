@@ -88,3 +88,48 @@ def test_decode_policy_and_request_state_are_bound_without_replacing_allocator()
     assert scheduler.request_state.empty()
     assert all(s.status == SequenceStatus.FINISHED for s in seqs)
     assert not scheduler.block_manager.used_block_ids
+
+
+def test_empty_policy_rebind_preserves_state_and_rejects_busy_or_failed_candidate():
+    cfg = SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=4, eos=-1,
+                          kvcache_block_size=4, num_kvcache_blocks=16)
+    scheduler = Scheduler(cfg)
+    class Cap:
+        def admit(self, snapshot):
+            return min(2, snapshot.remaining, snapshot.tokens)
+    from nanoxpu.atom_catalog import DECODE
+    atom, policy = replace(PREFILL, impl="test.cap2"), Cap()
+    old = scheduler.atom_plan.identity
+    blocks, requests = scheduler.block_manager, scheduler.request_state
+    args = dict(base_identity=old, prefill=policy, prefill_atom=atom,
+                decode=scheduler.decode_policy, decode_atom=DECODE, quiesce=lambda: True,
+                verify=lambda p, d: False)
+    with pytest.raises(ValueError, match="verification failed"):
+        scheduler.apply_policies(**args)
+    assert scheduler.atom_plan.identity == old and scheduler.atoms.ready
+    seq = Sequence([1, 2, 3], SamplingParams(max_tokens=1))
+    seq.block_size = 4
+    scheduler.add(seq)
+    with pytest.raises(RuntimeError, match="empty"):
+        scheduler.apply_policies(**{**args, "verify": lambda p, d: True})
+    batch, prefill = scheduler.schedule()
+    scheduler.postprocess(batch, [42], prefill)
+    assert scheduler.is_finished()
+    with pytest.raises(RuntimeError, match="quiescence"):
+        scheduler.apply_policies(**{**args, "quiesce": lambda: False})
+    result = scheduler.apply_policies(**{**args, "verify": lambda p, d: True})
+    assert result["retained_state"] == ["blocks", "requests"]
+    assert scheduler.block_manager is blocks and scheduler.request_state is requests
+    assert not blocks.hash_to_block_id
+    assert scheduler.atom_plan.identity != old
+    with pytest.raises(ValueError, match="stale"):
+        scheduler.apply_policies(**args)
+    seq = Sequence([4, 5, 6], SamplingParams(max_tokens=1))
+    seq.block_size = 4
+    scheduler.add(seq)
+    batch, prefill = scheduler.schedule()
+    assert seq.num_scheduled_tokens == 2 and batch == [seq]
+    scheduler.postprocess(batch, [42], prefill)
+    batch, prefill = scheduler.schedule()
+    scheduler.postprocess(batch, [43], prefill)
+    assert seq.completion_token_ids == [43] and scheduler.is_finished()
