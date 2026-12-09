@@ -50,6 +50,11 @@ class LLMEngine:
         finally:
             self.workers.stop(timeout=5, graceful=True)
 
+    def inspect_atoms(self):
+        """Local rank only; remote ranks are not attested by this snapshot."""
+        return {"scheduler": self.scheduler.runtime_snapshot(),
+                "local_worker": self.model_runner.runtime_snapshot()}
+
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)

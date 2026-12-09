@@ -33,6 +33,7 @@ class Scheduler:
             decode_atom.id: lambda _: Bound(FCFSDecode() if decode_policy is None else decode_policy),
             "scheduler": lambda _: Bound(self),
         }).start()
+        self.atoms = atoms
         self.block_manager = atoms.get("kv.blocks@1")
         self.prefill_policy = atoms.get("sched.prefill@1")
         self.policy_failed = False
@@ -40,6 +41,13 @@ class Scheduler:
         self.decode_policy = atoms.get("sched.decode@1")
         self.waiting = self.request_state.waiting
         self.running = self.request_state.running
+
+    def runtime_snapshot(self):
+        result = self.atoms.snapshot()
+        result["request_counts"] = {"waiting": len(self.waiting), "running": len(self.running)}
+        result["used_blocks"] = len(self.block_manager.used_block_ids)
+        result["policy_failed"] = self.policy_failed
+        return result
 
     def is_finished(self):
         return self.request_state.empty()

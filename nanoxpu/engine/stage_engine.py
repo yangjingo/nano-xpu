@@ -107,6 +107,15 @@ class StageEngine:
         )
         self.started = True
 
+    def runtime_snapshot(self):
+        self._owner()
+        result = self.atoms.snapshot()
+        result["role"] = self.config.role
+        result["generation"] = self.config.engine_generation
+        result["leases"] = len(self.leases.leases) if self.leases else 0
+        result["quarantined"] = len(self.quarantine)
+        return result
+
     def _sequence(self, tokens, request):
         if not tokens or any(type(token) is not int or token < 0 for token in tokens):
             raise InvalidRequest("tokenizer must return nonempty nonnegative token IDs")

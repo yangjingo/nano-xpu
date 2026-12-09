@@ -6,6 +6,7 @@ import re
 from threading import get_ident
 from types import MappingProxyType
 from typing import Callable, Literal
+from uuid import uuid4
 
 Kind = Literal["logic", "state", "artifact"]
 _CONTRACT = re.compile(r"[a-z][a-z0-9_.-]*@[1-9][0-9]*")
@@ -129,6 +130,9 @@ class Bindings:
             raise ValueError("bindings require a resolved plan")
         self.plan = plan
         self.owner = get_ident()
+        self.instance_id = uuid4().hex
+        self._active = set()
+        self._disposed = set()
         self._owned = []
         self._values = {}
         self.ready = False
@@ -156,6 +160,7 @@ class Bindings:
                 if resource.start is not None:
                     resource.start()
                 self._values.update({c: resource.value for c in a.provides})
+                self._active.add(a.id)
         except BaseException:
             self.close()
             raise
@@ -168,6 +173,20 @@ class Bindings:
             raise RuntimeError("bindings not ready")
         return self._values[contract]
 
+    def snapshot(self):
+        """Owner-thread introspection, without exposing resources or request data."""
+        self._check_owner()
+        owned = {a.id for a, _ in self._owned}
+        rows = []
+        for atom in self.plan.atoms:
+            status = ("ACTIVE" if self.ready and atom.id in self._active else
+                      "CLEANUP_REQUIRED" if atom.id in owned else
+                      "DISPOSED" if atom.id in self._disposed else "PENDING")
+            rows.append({"id": atom.id, "kind": atom.kind, "impl": atom.impl,
+                         "provides": atom.provides, "requires": atom.requires, "status": status})
+        return {"instance_id": self.instance_id, "plan_identity": self.plan.identity,
+                "ready": self.ready, "closed": self.closed, "atoms": rows}
+
     def close(self):
         self._check_owner()
         self.ready = False
@@ -176,6 +195,8 @@ class Bindings:
             if resource.close is not None and resource.close() is not None:
                 raise RuntimeError("close must return None after safe release")
             self._owned.pop()
+            self._active.discard(a.id)
+            self._disposed.add(a.id)
             for c in a.provides:
                 self._values.pop(c, None)
         self.closed = True

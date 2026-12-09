@@ -150,6 +150,12 @@ class ModelRunner:
                 self.shm = SharedMemory(name=shared_memory_name(config.instance_id, config.engine_generation))
                 self.loop()
 
+    def runtime_snapshot(self):
+        result = self.platform_atoms.snapshot()
+        result["rank"] = self.rank
+        result["generation"] = self.config.engine_generation
+        return result
+
     def exit(self):
         if self.world_size > 1:
             self.shm.close()

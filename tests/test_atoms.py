@@ -163,3 +163,16 @@ def test_partial_start_failure_is_owned_and_failed_close_retains_provider():
     b.close()
     assert events == ["start", "close", "close", "prefill", "blocks"]
     assert b.closed
+
+
+def test_runtime_snapshot_reports_actual_binding_and_cleanup_status():
+    plan = scheduler_plan()
+    b = Bindings(plan, {a.id: lambda _: Bound(None) for a in plan.atoms})
+    assert {a["status"] for a in b.snapshot()["atoms"]} == {"PENDING"}
+    b.start()
+    snap = b.snapshot()
+    assert snap["ready"] and snap["plan_identity"] == plan.identity
+    assert {a["status"] for a in snap["atoms"]} == {"ACTIVE"}
+    b.close()
+    assert {a["status"] for a in b.snapshot()["atoms"]} == {"DISPOSED"}
+    assert b.snapshot()["instance_id"] == snap["instance_id"]
