@@ -281,3 +281,38 @@ def test_service_change_closes_admission_and_waits_for_owner_thread(tmp_path):
             assert calls[0][2] == engine.calls[0][1]
             assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
     asyncio.run(scenario())
+
+
+def test_frontend_codec_apply_reaches_actual_http_response_and_retains_gate(tmp_path):
+    from dataclasses import replace
+    from nanoxpu.atoms import Bound, resolve
+    from nanoxpu.atom_registry import Provider
+    from nanoxpu.atom_catalog import frontend_plan
+    from nanoxpu.server.codec import RequestCodec
+    class Alternate(RequestCodec):
+        def response(self, result):
+            response = super().response(result)
+            response["object"] = "chat.completion"
+            response["provider_test"] = True
+            return response
+
+    async def scenario():
+        cfg = ServerConfig(str(tmp_path), served_model_name="qwen-test")
+        engine = TestEngine(cfg)
+        base = frontend_plan()
+        replacement = replace(next(a for a in base.atoms if a.id == "request_codec"), impl="test.alternate_codec")
+        target = resolve(tuple(replacement if a.id == replacement.id else a for a in base.atoms))
+        app = create_app(cfg, lambda _: engine,
+                         frontend_providers=(Provider(replacement, lambda _: Bound(Alternate(cfg))),))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                service = app.state.service
+                gate, executor = service.gate, service.executor
+                with pytest.raises(ValueError, match="verification failed"):
+                    await service.apply_frontend_atoms(target, base_identity=base.identity, verify=lambda _: False)
+                assert "provider_test" not in (await client.post("/v1/chat/completions", json=payload())).json()
+                report = await service.apply_frontend_atoms(target, base_identity=base.identity, verify=lambda _: True)
+                assert set(report["retained_state"]) == {"admission_gate", "engine_executor"}
+                assert service.gate is gate and service.executor is executor
+                assert (await client.post("/v1/chat/completions", json=payload())).json()["provider_test"] is True
+    asyncio.run(scenario())

@@ -18,8 +18,9 @@ from nanoxpu.kv.leases import LeaseCapacityError
 from nanoxpu.server.admission import AdmissionGate, AdmissionBusy, AdmissionClosed
 from nanoxpu.server.codec import RequestCodec
 from nanoxpu.atom_catalog import frontend_plan, service_engine_plan
-from nanoxpu.atom_registry import bind_registered
-from nanoxpu.atoms import Bound
+from nanoxpu.atom_registry import bind_registered, select_factories
+from nanoxpu.atoms import Bound, Plan, change_plan
+from nanoxpu.atom_manifest import parse_manifest
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ def error(status, message, code):
 
 
 class EngineService:
-    def __init__(self, config, factory, on_fatal):
+    def __init__(self, config, factory, on_fatal, *, frontend_manifest=None, frontend_providers=()):
         self.config = config
         self.factory = factory
         self.on_fatal = on_fatal
@@ -41,12 +42,18 @@ class EngineService:
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nano-engine")
             return Bound(executor, lambda: executor.shutdown(wait=True))
 
-        self.frontend_atoms = bind_registered(frontend_plan(), {
+        self.frontend_default_plan = frontend_plan()
+        self.frontend_providers = tuple(frontend_providers)
+        self.frontend_factories = {
             "admission_gate": lambda _: Bound(AdmissionGate()),
             "engine_executor": bind_executor,
             "request_codec": lambda _: Bound(RequestCodec(config)),
             "engine_service": lambda _: Bound(self),
-        }).start()
+        }
+        selected_frontend = frontend_manifest if isinstance(frontend_manifest, Plan) else (
+            parse_manifest(frontend_manifest) if frontend_manifest is not None else None)
+        self.frontend_atoms = bind_registered(self.frontend_default_plan, self.frontend_factories,
+                                              selected=selected_frontend, alternatives=self.frontend_providers).start()
         self.gate = self.frontend_atoms.get("frontend.gate@1")
         self.executor = self.frontend_atoms.get("frontend.executor@1")
         self.codec = self.frontend_atoms.get("frontend.codec@1")
@@ -182,6 +189,47 @@ class EngineService:
                     else:
                         self.fail()
 
+    async def apply_frontend_atoms(self, target, *, base_identity, verify, wait_seconds=0):
+        """Replace trusted request codec logic under the event-loop admission gate."""
+        if not math.isfinite(wait_seconds) or wait_seconds < 0:
+            raise ValueError("wait_seconds must be finite and nonnegative")
+        async with self.change_lock:
+            if self.closing or not self.ready or self.failed:
+                raise RuntimeError("service unavailable for frontend apply")
+            if not isinstance(target, Plan):
+                target = parse_manifest(target)
+            if base_identity != self.frontend_atoms.plan.identity:
+                raise ValueError("stale atom plan identity")
+            target, factories = select_factories(self.frontend_default_plan, self.frontend_factories,
+                                                selected=target, alternatives=self.frontend_providers)
+            impact = change_plan(self.frontend_atoms.plan, target)
+            if set(impact["affected_atoms"]) - {"request_codec", "engine_service"}:
+                raise ValueError("admission and executor ownership changes require restart")
+            if "engine_service" in impact["changed_atoms"]:
+                raise ValueError("service ownership changes require restart")
+            if not impact["affected_atoms"]:
+                return impact
+            self.ready = False
+            try:
+                active = self.active
+                if active is not None:
+                    if wait_seconds == 0:
+                        raise RuntimeError("service is busy")
+                    await asyncio.wait_for(asyncio.shield(active), timeout=wait_seconds)
+                if self.closing or self.failed:
+                    raise RuntimeError("service stopped during drain")
+                return self.frontend_atoms.apply(
+                    target, base_identity=base_identity,
+                    replacements={k: factories[k] for k in impact["changed_atoms"]},
+                    quiesce=lambda: self.active is None or self.active.done(), verify=verify)
+            finally:
+                if self.frontend_atoms.ready:
+                    self.codec = self.frontend_atoms.get("frontend.codec@1")
+                    if not self.closing and not self.failed:
+                        self.ready = True
+                else:
+                    self.fail()
+
     def submit(self, request):
         return self.gate.claim(lambda: self.complete(request))
 
@@ -208,7 +256,7 @@ class EngineService:
             self.frontend_atoms.close()
 
 
-def create_app(config, engine_factory, *, internal_token=None):
+def create_app(config, engine_factory, *, internal_token=None, frontend_manifest=None, frontend_providers=()):
     token = os.environ.get("NANO_XPU_INTERNAL_TOKEN", "") if internal_token is None else internal_token
 
     def authorized(request):
@@ -227,7 +275,8 @@ def create_app(config, engine_factory, *, internal_token=None):
 
     app = FastAPI(lifespan=lifespan)
     app.state.on_fatal = lambda: None
-    service = EngineService(config, engine_factory, lambda: app.state.on_fatal())
+    service = EngineService(config, engine_factory, lambda: app.state.on_fatal(),
+                            frontend_manifest=frontend_manifest, frontend_providers=frontend_providers)
     app.state.service = service
 
     @app.exception_handler(RequestValidationError)

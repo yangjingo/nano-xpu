@@ -49,18 +49,26 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     from dataclasses import replace
-    from nanoxpu.atom_catalog import cuda_execution_plan, CUDA_GQA
+    from nanoxpu.atom_catalog import cuda_execution_plan, CUDA_GQA, host_plan
+    from nanoxpu.engine.host_step import HostStep
     from nanoxpu.atoms import Bound, resolve
     from nanoxpu.atom_registry import Provider
     default = cuda_execution_plan(False)
     alternate = replace(CUDA_GQA, impl="test.registered_gqa")
     selected = resolve(tuple(alternate if a.id == alternate.id else a for a in default.atoms), default.capabilities)
+    host_default = host_plan()
+    alternate_step = replace(next(a for a in host_default.atoms if a.id == "host_step"), impl="test.host_step")
+    selected_host = resolve(tuple(alternate_step if a.id == "host_step" else a for a in host_default.atoms))
     llm = module.LLMEngine(str(tmp_path), tensor_parallel_size=1,
+                           host_providers=(Provider(alternate_step, lambda d: Bound(HostStep(d["host.scheduler@1"], d["host.runner@1"]))),),
                            worker_manifest=selected.public_dict(),
                            worker_providers=(Provider(alternate, lambda _: Bound(object())),))
     try:
         snap = llm.inspect_atoms()
         assert {a["status"] for a in snap["host"]["atoms"]} == {"ACTIVE"}
+        original_scheduler = llm.scheduler
+        assert llm.apply_host_atoms(selected_host, base_identity=host_default.identity, verify=lambda _: True)["action"] == "empty_apply"
+        assert llm.scheduler is original_scheduler
         assert llm.apply_worker_atoms(selected, base_identity=selected.identity, verify=lambda _: True)["action"] == "empty_apply"
         llm.add_request("test", SamplingParams(max_tokens=1))
         import pytest

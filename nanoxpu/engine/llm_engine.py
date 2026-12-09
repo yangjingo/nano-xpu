@@ -22,7 +22,8 @@ from nanoxpu.atoms import Plan
 
 class LLMEngine:
 
-    def __init__(self, model, *, worker_manifest=None, worker_providers=(), **kwargs):
+    def __init__(self, model, *, worker_manifest=None, worker_providers=(),
+                 host_manifest=None, host_providers=(), **kwargs):
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
@@ -83,13 +84,19 @@ class LLMEngine:
             config.eos = deps["host.tokenizer@1"].eos_token_id
             return Bound(Scheduler(config))
 
-        self.host_atoms = bind_registered(host_plan(), {
+        self.host_default_plan = host_plan()
+        self.host_providers = tuple(host_providers)
+        self.host_factories = {
             "host_workers": lambda _: Bound(self.workers, stop_workers, start_workers),
             "host_runner": bind_runner,
             "host_tokenizer": bind_tokenizer,
             "host_scheduler": bind_scheduler,
             "host_step": lambda deps: Bound(HostStep(deps["host.scheduler@1"], deps["host.runner@1"])),
-        })
+        }
+        selected_host = host_manifest if isinstance(host_manifest, Plan) else (
+            parse_manifest(host_manifest) if host_manifest is not None else None)
+        self.host_atoms = bind_registered(self.host_default_plan, self.host_factories,
+                                          selected=selected_host, alternatives=self.host_providers)
         try:
             self.host_atoms.start()
             self.model_runner = self.host_atoms.get("host.runner@1")
@@ -167,8 +174,39 @@ class LLMEngine:
                 if self.change_peers:
                     self.workers.stop(timeout=1)
 
+    def apply_host_atoms(self, target, *, base_identity, verify):
+        """Apply registered host orchestration logic while preserving owned resources."""
+        self._require_serving()
+        if not self._empty_for_change():
+            raise RuntimeError("host change requires empty healthy host")
+        if not isinstance(target, Plan):
+            target = parse_manifest(target)
+        if base_identity != self.host_atoms.plan.identity:
+            raise ValueError("stale atom plan identity")
+        from nanoxpu.atoms import change_plan
+        target, factories = select_factories(self.host_default_plan, self.host_factories,
+                                            selected=target, alternatives=self.host_providers)
+        impact = change_plan(self.host_atoms.plan, target)
+        if set(impact["affected_atoms"]) - {"host_step"}:
+            raise ValueError("host ownership or scheduler changes require their own lifecycle transaction")
+        if not impact["affected_atoms"]:
+            return impact
+        self._applying = True
+        try:
+            self.scheduler.block_manager.invalidate_idle_prefixes()
+            return self.host_atoms.apply(target, base_identity=base_identity,
+                                         replacements={k: factories[k] for k in impact["changed_atoms"]},
+                                         quiesce=self._empty_for_change, verify=verify)
+        finally:
+            self._applying = False
+            if self.host_atoms.ready:
+                self.host_step = self.host_atoms.get("host.step@1")
+            else:
+                self._execution_failed = True
+                self.host_step = None
+
     def apply_healthy(self):
-        return (not self._execution_failed and not self._closed and
+        return (not self._execution_failed and not self._closed and self.host_atoms.ready and
                 self.model_runner.platform_atoms.ready and not getattr(self.model_runner, "change_failed", False))
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
