@@ -6,6 +6,15 @@ import sys
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:2] == ["inspect", "change"]:
+        from nanoxpu.change_journal import ChangeJournal
+        parser = argparse.ArgumentParser(prog="nano-xpu inspect change")
+        parser.add_argument("instance")
+        args = parser.parse_args(argv[2:])
+        journal = ChangeJournal.for_instance(args.instance)
+        record = journal.read()
+        print(json.dumps({"record": record, "recovery_identity": journal.recovery_target()}, sort_keys=True))
+        return
     if argv == ["inspect", "inventory"]:
         from nanoxpu.atom_inventory import inventory
         report = inventory()
@@ -73,6 +82,7 @@ def main(argv=None):
     inspect = commands.add_parser("inspect", help="Inspect implemented atom contracts")
     sub = inspect.add_subparsers(dest="inspect_command", required=True)
     sub.add_parser("atoms")
+    sub.add_parser("change", help="Read the durable decision and restart target for an instance")
     sub.add_parser("inventory", help="Audit atom-owned and stable framework source boundaries")
     sub.add_parser("manifest", help="Validate or compare a JSON atom plan without importing providers")
     commands.add_parser("runtime-info", help="Report actual imported package provenance without loading a model")

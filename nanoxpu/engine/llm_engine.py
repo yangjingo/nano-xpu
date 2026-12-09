@@ -18,6 +18,9 @@ from nanoxpu.atom_registry import bind_registered, select_factories
 from nanoxpu.atom_catalog import host_plan, cuda_execution_plan
 from nanoxpu.atom_manifest import parse_manifest
 from nanoxpu.atoms import Plan
+from nanoxpu.change_journal import ChangeJournal
+from nanoxpu.source_snapshot import restore_snapshots, add_snapshots
+from nanoxpu.deployment.state import state_root
 
 
 class LLMEngine:
@@ -28,15 +31,23 @@ class LLMEngine:
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
         worker_options = {}
+        journal = ChangeJournal.for_instance(config.instance_id)
+        previous = journal.read()
+        if previous is not None and previous["phase"] != "resumed":
+            raise RuntimeError("prior change requires explicit verified restart recovery")
+        if worker_manifest is None and previous is not None:
+            worker_manifest = journal.selected_plan()
         if worker_manifest is not None or worker_providers:
             default = cuda_execution_plan(config.enforce_eager, config.tensor_parallel_size)
             selected = worker_manifest if isinstance(worker_manifest, Plan) else (
                 parse_manifest(worker_manifest) if worker_manifest is not None else default)
-            providers = tuple(worker_providers)
+            providers = add_snapshots(tuple(worker_providers), restore_snapshots(selected, state_root() / "provider-snapshots"))
             # Validate before starting any rank. Real factories are bound inside
             # ModelRunner; this preflight imports no manifest-selected code.
             select_factories(default, {a.id: lambda _: Bound(None) for a in default.atoms},
                              selected=selected, alternatives=providers)
+            if previous is not None and selected.identity != previous["identity"]:
+                raise ValueError("startup plan differs from durable change identity")
             worker_options = {"selected_plan": selected, "providers": providers}
             if config.tensor_parallel_size > 1:
                 try:

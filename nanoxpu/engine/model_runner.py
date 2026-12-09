@@ -276,7 +276,8 @@ class ModelRunner:
                                   target, base_identity=base_identity, verify=verify, empty=empty,
                                   before_commit=barrier),
                               healthy=self.apply_healthy, timeout=timeout, journal=self.change_journal,
-                              generation=self.config.engine_generation)
+                              generation=self.config.engine_generation,
+                              plans=(self.platform_atoms.plan.public_dict(), target.public_dict()))
         except ChangeUncertain:
             self.change_failed = True
             self.step_executor = None

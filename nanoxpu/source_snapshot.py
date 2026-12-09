@@ -100,3 +100,20 @@ def add_snapshots(existing, additions):
             raise ValueError("snapshot provider identity conflict")
         result[key] = p
     return tuple(result.values())
+
+
+def restore_snapshots(plan, store):
+    """Reconstruct only content-addressed providers explicitly selected by a plan."""
+    providers = []
+    for atom in plan.atoms:
+        if not atom.impl.startswith("snapshot:"):
+            continue
+        parts = atom.impl.split(":")
+        if (len(parts) != 3 or not re.fullmatch(r"[a-f0-9]{64}", parts[1])
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", parts[2]) or atom.kind != "logic"):
+            raise ValueError("invalid source snapshot identity")
+        _, digest, entry = parts
+        factory = SnapshotFactory(str(Path(store).resolve() / (digest + ".py")), digest, entry)
+        factory.verified_code()
+        providers.append(Provider(atom, factory))
+    return tuple(providers)

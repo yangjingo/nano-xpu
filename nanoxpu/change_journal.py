@@ -1,7 +1,9 @@
 """Durable change decisions; uncertain outcomes require a fresh execution group."""
 import json
+import os
 from pathlib import Path
 from nanoxpu.deployment.state import atomic_json, file_lock, safe_name, state_root
+from nanoxpu.atom_manifest import parse_manifest
 
 
 class ChangeJournal:
@@ -19,7 +21,17 @@ class ChangeJournal:
         except FileNotFoundError:
             return None
 
-    def begin(self, txid, base, target, *, generation=""):
+    def _write(self, record):
+        atomic_json(self.path, record)
+        # Persist the rename as well as file contents on POSIX filesystems.
+        if os.name != "nt":
+            fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def begin(self, txid, base, target, *, generation="", plans=None):
         with file_lock(self.lock):
             old = self.read()
             if old is not None:
@@ -27,9 +39,12 @@ class ChangeJournal:
                     raise RuntimeError("prior change requires recovery before new apply")
                 if old["identity"] != base:
                     raise ValueError("journal identity differs from active base")
-            atomic_json(self.path, {"txid": txid, "base": base, "target": target,
+            if plans is not None:
+                if len(plans) != 2 or tuple(parse_manifest(p).identity for p in plans) != (base, target):
+                    raise ValueError("journal manifests do not match change identities")
+            self._write({"txid": txid, "base": base, "target": target,
                         "generation": generation, "phase": "pending", "decision": None,
-                        "identity": base})
+                        "identity": base, "plans": plans})
 
     def decide(self, txid, decision):
         if decision not in ("commit", "abort"):
@@ -42,7 +57,7 @@ class ChangeJournal:
                 raise RuntimeError("durable decision is irreversible")
             record.update(phase="decided", decision=decision,
                           identity=record["target"] if decision == "commit" else record["base"])
-            atomic_json(self.path, record)
+            self._write(record)
 
     def resumed(self, txid, identity):
         with file_lock(self.lock):
@@ -51,11 +66,20 @@ class ChangeJournal:
                     or record["identity"] != identity):
                 raise RuntimeError("resume does not match durable decision")
             record["phase"] = "resumed"
-            atomic_json(self.path, record)
+            self._write(record)
 
     def recovery_target(self):
         record = self.read()
         return None if record is None else record["identity"]
+
+    def selected_plan(self):
+        record = self.read()
+        if record is None or record.get("plans") is None:
+            return None
+        plan = parse_manifest(record["plans"][1 if record["decision"] == "commit" else 0])
+        if plan.identity != record["identity"]:
+            raise ValueError("durable recovery manifest identity mismatch")
+        return plan
 
     def recover(self, *, identity, generation, stopped, verified):
         """Explicit restart acceptance, never retry an in-doubt live transaction."""
@@ -72,4 +96,4 @@ class ChangeJournal:
             if record["decision"] is None:
                 record["decision"] = "abort"
             record.update(phase="resumed", generation=generation)
-            atomic_json(self.path, record)
+            self._write(record)

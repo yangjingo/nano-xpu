@@ -30,3 +30,27 @@ def test_pending_recovery_aborts_only_after_fresh_verified_restart(tmp_path):
     journal.recover(identity="old", generation="g2", stopped=lambda: True, verified=lambda: True)
     assert journal.read()["decision"] == "abort"
     assert journal.recovery_target() == "old"
+
+
+def test_journal_reconstructs_committed_snapshot_manifest(tmp_path):
+    from nanoxpu.atoms import Atom, resolve
+    from nanoxpu.source_snapshot import stage_provider, restore_snapshots
+    source = tmp_path / "provider.py"
+    source.write_text("from nanoxpu.atoms import Bound\ndef build(deps): return Bound(17)\n")
+    atom = Atom("logic", "logic", "base", ("logic@1",))
+    provider = stage_provider(atom, source, tmp_path / "store")
+    base, target = resolve((atom,)), resolve((provider.atom,))
+    journal = ChangeJournal(tmp_path / "decision.json")
+    journal.begin("tx", base.identity, target.identity, generation="g1",
+                  plans=(base.public_dict(), target.public_dict()))
+    assert journal.selected_plan() == base
+    journal.decide("tx", "commit")
+    reopened = ChangeJournal(journal.path)
+    plan = reopened.selected_plan()
+    assert plan == target
+    restored, = restore_snapshots(plan, tmp_path / "store")
+    value = restored.factory({})
+    assert value.value == 17
+    value.close()
+    reopened.recover(identity=plan.identity, generation="g2", stopped=lambda: True, verified=lambda: True)
+    assert reopened.selected_plan() == target
