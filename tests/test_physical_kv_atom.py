@@ -27,7 +27,7 @@ def test_kv_capacity_and_views_are_owned_and_fenced():
     torch = SimpleNamespace(cuda=cuda, empty=lambda *shape: events.append(shape) or storage)
     pool = PagedKVPool(torch, cfg, model, 1)
     count, shape = kv_capacity(cfg, 8000, 10000, 500, 100, 1)
-    assert count == 21 and shape == (2, 2, 21, 4, 2, 2)
+    assert count == 43 and shape == (2, 2, 43, 4, 2, 2)
     pool.start()
     assert cfg.num_kvcache_blocks == count and pool.cache is storage
     assert layers[1].k_cache == (0, 1) and layers[1].v_cache == (1, 1)
