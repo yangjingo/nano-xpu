@@ -59,6 +59,8 @@ class ChangeJournal:
                     raise RuntimeError("prior change requires recovery before new apply")
                 if old["identity"] != base:
                     raise ValueError("journal identity differs from active base")
+                if old["generation"] != generation:
+                    require_stopped(old.get("processes", ()))
             if plans is not None:
                 if len(plans) != 2 or tuple(parse_manifest(p).identity for p in plans) != (base, target):
                     raise ValueError("journal manifests do not match change identities")

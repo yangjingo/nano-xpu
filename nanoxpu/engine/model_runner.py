@@ -17,7 +17,7 @@ from nanoxpu.engine.warmup import WorkerWarmup
 from nanoxpu.engine.batch import BatchBuilder
 from nanoxpu.engine.tp_channel import TPChannel
 from nanoxpu.engine.rank_change import coordinate, participate, receive, ChangeUncertain
-from nanoxpu.change_journal import ChangeJournal, process_stamp
+from nanoxpu.change_journal import ChangeJournal, process_stamp, require_stopped
 from nanoxpu.source_snapshot import stage_provider, add_snapshots, SnapshotFactory
 from nanoxpu.deployment.state import state_root
 from time import monotonic
@@ -140,6 +140,8 @@ class ModelRunner:
                 allowed = previous["phase"] == "resumed" or (
                     previous["phase"] == "recovering" and
                     previous.get("recovery_generation") == config.engine_generation)
+                if previous["phase"] == "resumed":
+                    require_stopped(previous.get("processes", ()))
                 expected = (previous.get("recovery_identity") if previous["phase"] == "recovering"
                             else previous["identity"])
                 if not allowed or expected != chosen.identity:

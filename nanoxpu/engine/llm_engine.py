@@ -18,7 +18,7 @@ from nanoxpu.atom_registry import bind_registered, select_factories
 from nanoxpu.atom_catalog import host_plan, cuda_execution_plan
 from nanoxpu.atom_manifest import parse_manifest
 from nanoxpu.atoms import Plan
-from nanoxpu.change_journal import ChangeJournal, process_stamp
+from nanoxpu.change_journal import ChangeJournal, process_stamp, require_stopped
 from nanoxpu.source_snapshot import restore_snapshots, add_snapshots
 from nanoxpu.deployment.state import state_root
 
@@ -35,6 +35,8 @@ class LLMEngine:
         journal = ChangeJournal.for_instance(config.instance_id)
         previous = journal.read()
         recovering = previous is not None and previous["phase"] != "resumed"
+        if previous is not None and not recovering:
+            require_stopped(previous.get("processes", ()))
         if recovering and (not callable(recovery_stopped) or not callable(recovery_verify)):
             raise RuntimeError("prior change requires explicit verified restart recovery")
         if restart_candidate and not recovering:

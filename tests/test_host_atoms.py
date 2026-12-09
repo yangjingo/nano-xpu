@@ -85,3 +85,79 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         llm.exit()
     assert calls == [("start", 0), "apply", "run", "exit"]
     assert llm.host_atoms.closed and not llm.workers.processes
+
+
+def test_host_restart_acceptance_uses_durable_plan_and_real_constructor(tmp_path, monkeypatch):
+    """Use actual Host composition and CPU fake device runner, not a model claim."""
+    import pytest
+    from nanoxpu.atoms import resolve
+    from nanoxpu.atom_catalog import cuda_execution_plan, CUDA_GQA
+    from nanoxpu.change_journal import ChangeJournal
+    from nanoxpu.source_snapshot import stage_provider
+    from nanoxpu.engine.identity import new_identity
+    state = tmp_path / "state"
+    monkeypatch.setenv("NANO_XPU_STATE_DIR", str(state))
+    # Simulated old process proof: the real process-witness behavior has its
+    # own spawn test; this case exercises the Host wiring with CPU providers.
+    import nanoxpu.change_journal as journal_module
+    monkeypatch.setattr(journal_module, "require_stopped", lambda _: None)
+    base = cuda_execution_plan(False)
+    source = tmp_path / "provider.py"
+    source.write_text("from nanoxpu.atoms import Bound\ndef build(deps): return Bound('candidate')\n")
+    provider = stage_provider(CUDA_GQA, source, state / "provider-snapshots")
+    target = resolve(tuple(provider.atom if a.id == provider.atom.id else a for a in base.atoms), base.capabilities)
+    instance = new_identity()
+    first_generation = new_identity()
+    journal = ChangeJournal.for_instance(instance)
+    journal.begin("restart", base.identity, target.identity, generation=first_generation,
+                  plans=(base.public_dict(), target.public_dict()), mode="restart")
+    calls = []
+
+    class Runner:
+        def __init__(self, config, rank, events, **options):
+            self.config, self.plan = config, options["selected_plan"]
+            self.platform_atoms = SimpleNamespace(ready=True, plan=self.plan)
+            config.num_kvcache_blocks = 16
+            calls.append(("start", self.plan.identity))
+            for provider in options["providers"]:
+                assert provider.factory.verified_code() is not None
+        def inspect_group(self):
+            return [{"rank": 0, "generation": self.config.engine_generation,
+                     "plan_identity": self.plan.identity, "ready": True}]
+        def call(self, name, *args):
+            if name == "exit":
+                calls.append(("exit", self.plan.identity))
+            elif name == "run":
+                return [42] * len(args[0])
+
+    tokenizer = SimpleNamespace(eos_token_id=-1, encode=lambda _: [1, 2], decode=str)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(multiprocessing=mp))
+    monkeypatch.setitem(sys.modules, "torch.multiprocessing", mp)
+    monkeypatch.setitem(sys.modules, "tqdm.auto", SimpleNamespace(tqdm=lambda *a, **kw: None))
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoConfig=SimpleNamespace(from_pretrained=lambda *a: SimpleNamespace(max_position_embeddings=4096)),
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer)))
+    monkeypatch.setitem(sys.modules, "nanoxpu.engine.model_runner", SimpleNamespace(ModelRunner=Runner))
+    path = Path(__file__).parents[1] / "nanoxpu/engine/llm_engine.py"
+    spec = importlib.util.spec_from_file_location("test_host_restart", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    options = dict(instance_id=instance, tensor_parallel_size=1)
+    with pytest.raises(RuntimeError, match="explicit verified restart"):
+        module.LLMEngine(str(tmp_path), **options)
+    assert calls == []
+    with pytest.raises(RuntimeError, match="verification rejected"):
+        module.LLMEngine(str(tmp_path), **options, engine_generation=new_identity(), restart_candidate=True,
+                         recovery_stopped=lambda: True, recovery_verify=lambda *_: False)
+    assert journal.recovery_target() == base.identity
+    assert calls == [("start", target.identity), ("exit", target.identity)]
+    llm = module.LLMEngine(str(tmp_path), **options, engine_generation=new_identity(),
+                           restart_candidate=True, recovery_stopped=lambda: True,
+                           recovery_verify=lambda runner, reports: runner.plan == target)
+    try:
+        assert journal.read()["phase"] == "resumed"
+        assert journal.recovery_target() == target.identity
+        llm.add_request("test", SamplingParams(max_tokens=1))
+        assert llm.step()[0][0][1] == [42]
+    finally:
+        llm.exit()
