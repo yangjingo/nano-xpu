@@ -141,7 +141,11 @@ def stop_owned_tree(identity, timeout):
     if parent is None:
         return
     children = []
-    for child in parent.children(recursive=True):
+    try:
+        descendants = parent.children(recursive=True)
+    except psutil.NoSuchProcess:
+        return
+    for child in descendants:
         try:
             # Exited descendants can remain in /proc until their parent reaps
             # them; their environment may already be unreadable.
@@ -151,29 +155,34 @@ def stop_owned_tree(identity, timeout):
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             pass
     # Give the worker time to stop computation and its own TP children first.
-    parent.terminate()
     try:
+        parent.terminate()
         parent.wait(timeout=timeout)
-    except psutil.TimeoutExpired:
+    except (psutil.TimeoutExpired, psutil.NoSuchProcess):
         pass
     survivors = []
     for entry in [*children, identity]:
         process = owned_process(entry)
         if process is not None:
-            process.terminate()
+            try:
+                process.terminate()
+            except psutil.NoSuchProcess:
+                continue
             survivors.append((entry, process))
     deadline = time.monotonic() + min(timeout, 2)
     for _, process in survivors:
         try:
             process.wait(timeout=max(0, deadline - time.monotonic()))
-        except psutil.TimeoutExpired:
+        except (psutil.TimeoutExpired, psutil.NoSuchProcess):
             pass
     for entry, _ in survivors:
         process = owned_process(entry)
         if process is not None:
-            process.kill()
             try:
+                process.kill()
                 process.wait(timeout=2)
+            except psutil.NoSuchProcess:
+                continue
             except psutil.TimeoutExpired as exc:
                 # wait() cannot reap a grandchild. A zombie has stopped executing
                 # and must not prevent us from reaching its still-live parent.
