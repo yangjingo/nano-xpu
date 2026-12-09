@@ -179,3 +179,15 @@ def test_scheduler_profile_reaches_worker_command(inputs):
     inputs[1]["engine"]["scheduler_policy"] = "greedy"
     result = make_plan(inputs)
     assert all(worker.argv[worker.argv.index("--scheduler-policy") + 1] == "greedy" for worker in result.workers)
+
+
+def test_launch_planner_is_a_bound_provider(inputs, monkeypatch):
+    from nanoxpu.deployment.planner import LaunchPlanner
+    seen = []
+    original = LaunchPlanner.build
+    def trace(self, config, profile):
+        seen.append(self.router_adapter.topology.mode)
+        return original(self, config, profile)
+    monkeypatch.setattr(LaunchPlanner, "build", trace)
+    assert make_plan(inputs).mode == "colocated"
+    assert seen == ["colocated"]

@@ -7,7 +7,7 @@ import sys
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv == ["inspect", "atoms"]:
-        from nanoxpu.atom_catalog import scheduler_plan, cuda_platform_plan, cuda_execution_plan, host_plan, control_plan, frontend_plan, scheduler_profile_plan
+        from nanoxpu.atom_catalog import scheduler_plan, cuda_platform_plan, cuda_execution_plan, host_plan, control_plan, frontend_plan, scheduler_profile_plan, planning_plan
         from nanoxpu.runtime_identity import runtime_identity
         plan = scheduler_plan()
         print(json.dumps({"scope": "builtin-scheduler", "plan": plan.public_dict(),
@@ -23,6 +23,7 @@ def main(argv=None):
                           "host_plan": host_plan().public_dict(),
                           "host_plan_identity": host_plan().identity,
                           "frontend_plan": frontend_plan().public_dict(),
+                          "planning_plans": {mode: planning_plan(mode).public_dict() for mode in ("colocated", "disaggregated")},
                           "control_plans": {mode: control_plan(mode).public_dict() for mode in ("colocated", "disaggregated")},
                           "runtime": runtime_identity()}, sort_keys=True))
         return

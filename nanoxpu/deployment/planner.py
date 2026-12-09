@@ -5,7 +5,10 @@ import re
 from dataclasses import asdict, dataclass
 
 from nanoxpu.deployment.schema import ClusterConfig, RuntimeProfile, load_config
-from nanoxpu.deployment.composition import bind_topology
+from nanoxpu.deployment.composition import topology_factories
+from nanoxpu.atom_catalog import planning_plan
+from nanoxpu.atom_registry import bind_registered
+from nanoxpu.atoms import Bound
 
 
 def digest(value) -> str:
@@ -51,7 +54,7 @@ class LaunchPlan:
                 "unresolved": self.unresolved}
 
 
-def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
+def _build_plan(config: ClusterConfig, profile: RuntimeProfile, router_adapter) -> LaunchPlan:
     config_hash = digest({"cluster": config.model_dump(), "profile": profile.model_dump()})
     cluster_id = f"{config.name}-{config_hash[:12]}"
     ports = set()
@@ -91,11 +94,7 @@ def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
                                   argv, {"CUDA_VISIBLE_DEVICES": ",".join(map(str, node.gpus))},
                                   profile.runtime.workdir, http_port, distributed_port, kv_port,
                                   node.gpus, instance_id))
-    composition = bind_topology(config.mode)
-    try:
-        argv = composition.get("router.adapter@1").argv(profile, workers)
-    finally:
-        composition.close()
+    argv = router_adapter.argv(profile, workers)
     router = LaunchSpec("router", "router", config.router.ip, config.router.advertise_ip or config.router.ip,
                         argv, {}, profile.runtime.workdir, profile.router.port, None, None, [], cluster_id + "-router")
     unresolved = []
@@ -104,6 +103,25 @@ def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
     if config.mode == "disaggregated" and profile.kv.expected_version.startswith("<"):
         unresolved.append("pin kv.expected_version after the NIXL device spike before nano-xpu serve -f")
     return LaunchPlan(config.name, config.mode, config_hash, cluster_id, workers, router, profile, unresolved)
+
+
+class LaunchPlanner:
+    def __init__(self, router_adapter):
+        self.router_adapter = router_adapter
+
+    def build(self, config, profile):
+        return _build_plan(config, profile, self.router_adapter)
+
+
+def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
+    composition = bind_registered(planning_plan(config.mode), {
+        **topology_factories(config.mode),
+        "launch_planner": lambda deps: Bound(LaunchPlanner(deps["router.adapter@1"])),
+    }).start()
+    try:
+        return composition.get("control.plan@1").build(config, profile)
+    finally:
+        composition.close()
 
 
 def plan_file(path) -> LaunchPlan:

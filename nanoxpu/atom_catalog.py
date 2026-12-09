@@ -216,3 +216,11 @@ def service_engine_plan(engine_impl):
                     tests=("tests/server/test_stage_http.py",),
                     sources=("nanoxpu/server/metadata.py",))
     return resolve((engine, metadata))
+
+
+def planning_plan(mode):
+    planner = Atom("launch_planner", "logic", "nanoxpu.deployment.planner.LaunchPlanner",
+                   ("control.plan@1",), ("router.adapter@1",),
+                   tests=("tests/deployment/test_planner.py",),
+                   sources=("nanoxpu/deployment/planner.py",))
+    return resolve(topology_plan(mode).atoms + (planner,))
