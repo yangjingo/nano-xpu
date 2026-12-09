@@ -236,3 +236,34 @@ def test_cancel_new_attempt_preserves_old_stopped_owner_and_all_tombstones(tmp_p
     for owner in ("failed-candidate-one", "failed-candidate-two"):
         response = helper(root, {**request_data, "owner": owner}, check=False)
         assert not response["ok"] and "already cancelled" in response["error"]
+
+
+def test_identity_transition_is_not_authorization_to_signal(monkeypatch):
+    from nanoxpu.deployment import state
+    identity = {"pid": 321, "created_at": 42, "user": "user", "command_hash": "original", "owner": "nonce"}
+    class Process:
+        pid = 321
+        def create_time(self): return 42
+        def is_running(self): return True
+        def status(self): return psutil.STATUS_RUNNING
+    process = Process()
+    monkeypatch.setattr(state.psutil, "Process", lambda _: process)
+    monkeypatch.setattr(state, "process_identity", lambda *args: {**identity, "command_hash": "changed"})
+    ticks = iter([0, 1])
+    monkeypatch.setattr(state.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(RuntimeError, match="identity changed"):
+        state.owned_process(identity)
+
+
+def test_positive_zombie_proof_during_identity_read_counts_as_exit(monkeypatch):
+    from nanoxpu.deployment import state
+    identity = {"pid": 321, "created_at": 42, "user": "user", "command_hash": "original", "owner": "nonce"}
+    class Process:
+        pid = 321
+        def create_time(self): return 42
+        def is_running(self): return True
+        def status(self): return statuses.pop(0)
+    statuses = [psutil.STATUS_RUNNING, psutil.STATUS_ZOMBIE]
+    monkeypatch.setattr(state.psutil, "Process", lambda _: Process())
+    monkeypatch.setattr(state, "process_identity", lambda *args: {**identity, "command_hash": "changed"})
+    assert state.owned_process(identity) is None

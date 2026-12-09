@@ -138,9 +138,31 @@ def owned_process(identity):
         process = psutil.Process(identity["pid"])
         if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
             return None
-        if process_identity(process.pid, identity["owner"]) != identity:
+        # Check creation time before reading mutable /proc fields. A mismatched
+        # live identity is never authorized, even if it has our owner marker.
+        if process.create_time() != identity["created_at"]:
             raise RuntimeError("process identity changed; refusing to signal this PID")
-        return process
+        deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                current = process_identity(process.pid, identity["owner"])
+            except (psutil.AccessDenied, RuntimeError):
+                # During exit environ may disappear before status becomes zombie.
+                if not process.is_running() or process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                    return None
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+                continue
+            if not process.is_running() or process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                return None
+            if current == identity:
+                return process
+            if current["created_at"] != identity["created_at"] or time.monotonic() >= deadline:
+                raise RuntimeError("process identity changed; refusing to signal this PID")
+            # cmdline can become empty while /proc still reports a live state.
+            # Wait only for a positive exit proof or an exact identity match.
+            time.sleep(0.025)
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
         return None
 
