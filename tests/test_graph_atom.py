@@ -1,0 +1,45 @@
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from nanoxpu.atom_catalog import CUDA_GQA, cuda_execution_plan
+from nanoxpu.atoms import change_plan, resolve
+from nanoxpu.engine.cuda_graph import CUDAGraphRunner, graph_buckets
+
+
+@pytest.mark.parametrize("size,expected", [(1, [1]), (3, [1, 2, 3]), (8, [1, 2, 4, 8]),
+                                            (17, [1, 2, 4, 8, 16, 17])])
+def test_graph_buckets_cover_exact_capacity(size, expected):
+    assert graph_buckets(size) == expected
+    assert all(any(bucket >= n for bucket in expected) for n in range(1, size + 1))
+
+
+def test_graph_is_optional_and_invalidated_by_operator_change():
+    eager, captured = cuda_execution_plan(True), cuda_execution_plan(False)
+    assert all(a.kind != "artifact" for a in eager.atoms)
+    assert captured.atoms[-1].id == "cuda_graph"
+    candidate = resolve(tuple(replace(a, impl="candidate.gqa") if a.id == CUDA_GQA.id else a
+                              for a in captured.atoms), captured.capabilities)
+    impact = change_plan(captured, candidate)
+    assert impact["invalidate_artifacts"] == ["cuda_graph"]
+    assert impact["retained_state"] == []
+
+
+def test_graph_close_fences_before_releasing_artifact():
+    events = []
+    def fail():
+        events.append("fence")
+        raise RuntimeError("not safe")
+    torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=fail))
+    graph = CUDAGraphRunner(torch, object(), SimpleNamespace(max_num_seqs=3))
+    graph.vars = {"buffer": object()}
+    graph.graphs = {1: object()}
+    graph.pool = object()
+    with pytest.raises(RuntimeError, match="not safe"):
+        graph.close()
+    assert graph.vars is not None and graph.graphs and graph.pool is not None
+    torch.cuda.synchronize = lambda: events.append("safe")
+    graph.close()
+    assert events == ["fence", "safe"]
+    assert graph.vars is None and not graph.graphs and graph.pool is None

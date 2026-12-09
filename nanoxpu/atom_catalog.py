@@ -62,5 +62,11 @@ PHYSICAL_KV = Atom("physical_kv", "state", "nanoxpu.kv.storage.PagedKVPool",
                    owner="model-runner", capabilities=("cuda",), tests=("tests/test_physical_kv_atom.py",))
 
 
-def cuda_execution_plan():
-    return resolve((CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV), ("cuda",))
+CUDA_GRAPH = Atom("cuda_graph", "artifact", "nanoxpu.engine.cuda_graph.CUDAGraphRunner",
+                  ("exec.graph@1",), ("platform.cuda.lifecycle@1", "model.weights@1", "kv.physical@1"),
+                  owner="model-runner", capabilities=("cuda",), tests=("tests/test_graph_atom.py",))
+
+
+def cuda_execution_plan(enforce_eager=True):
+    atoms = (CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, SAMPLER, PHYSICAL_KV)
+    return resolve(atoms if enforce_eager else atoms + (CUDA_GRAPH,), ("cuda",))
