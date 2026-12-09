@@ -31,5 +31,5 @@ def test_partial_weight_load_failure_remains_owned_until_fenced():
 def test_model_weights_and_execution_have_separate_dependencies():
     atoms = {a.id: a for a in cuda_execution_plan().atoms}
     assert atoms["model_weights"].kind == "state"
-    assert atoms["model_weights"].requires == ("platform.cuda.lifecycle@1",)
+    assert set(atoms["model_weights"].requires) == {"platform.cuda.lifecycle@1", "platform.device@1"}
     assert {"model.weights@1", "attention.gqa@1", "ffn.dense@1"} <= set(atoms["model_exec"].requires)

@@ -4,9 +4,9 @@ import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
-from nanoxpu.platform import CUDAPlatform
+from nanoxpu.platform import CUDAPlatform, CUDADeviceOps
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, STEP, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, STEP, cuda_execution_plan
 from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.layers.dense_ops import TorchDense, TorchCollective
@@ -44,6 +44,10 @@ class ModelRunner:
             platform = CUDAPlatform(torch, dist)
             return Bound(platform, platform.close, lambda: platform.start(config, rank))
 
+        def bind_device(_):
+            self.device = CUDADeviceOps(torch)
+            return Bound(self.device)
+
         def bind_weights(deps):
             def create():
                 torch.set_default_dtype(hf_config.dtype)
@@ -51,7 +55,7 @@ class ModelRunner:
                 unbound = UnboundOperator()
                 return Qwen3ForCausalLM(hf_config, unbound, unbound)
 
-            weights = ModelWeights(create, load_model, config.model, torch.cuda.synchronize)
+            weights = ModelWeights(create, load_model, config.model, deps['platform.device@1'].synchronize)
             def close():
                 weights.close()
                 self.model = None
@@ -61,7 +65,7 @@ class ModelRunner:
             executor = ModelExecution(deps["model.weights@1"].model, deps["attention.gqa@1"],
                                       deps["ffn.dense@1"], deps["linear.dense@1"],
                                       deps["collective.tp@1"], deps["operator.pointwise@1"],
-                                      torch.cuda.synchronize)
+                                      deps['platform.device@1'].synchronize)
             self.model_executor = executor
 
             def close():
@@ -74,7 +78,7 @@ class ModelRunner:
             self.model = deps["model.weights@1"].model
             self.sampler = deps["sample.tokens@1"]
             self.warmup_model()
-            pool = PagedKVPool(torch, config, self.model, self.world_size)
+            pool = PagedKVPool(torch, config, self.model, self.world_size, deps['platform.device@1'])
 
             def start():
                 pool.start()
@@ -87,7 +91,7 @@ class ModelRunner:
             return Bound(pool, close, start)
 
         def bind_graph(deps):
-            graph = CUDAGraphRunner(torch, deps["model.exec@1"].model, config)
+            graph = CUDAGraphRunner(torch, deps["model.exec@1"].model, config, deps["platform.device@1"])
             self.graph_runner = graph
 
             def close():
@@ -109,6 +113,7 @@ class ModelRunner:
         default_dtype = torch.get_default_dtype()
         factories = {
             CUDA_PLATFORM.id: bind_platform,
+            CUDA_DEVICE.id: bind_device,
             CUDA_GQA.id: lambda _: Bound(CUDAAttentionOps()),
             LOCAL_FFN.id: lambda _: Bound(LocalFFNExecutor()),
             DENSE_OPS.id: lambda _: Bound(TorchDense(F)),
@@ -179,8 +184,8 @@ class ModelRunner:
         return method(*args)
 
     def warmup_model(self):
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
+        self.device.empty_cache()
+        self.device.reset_peak()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
         seq_len = min(max_num_batched_tokens, max_model_len)
         num_seqs = min(max_num_batched_tokens // seq_len, self.config.max_num_seqs)
@@ -188,12 +193,12 @@ class ModelRunner:
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
         self.run(seqs, True)
-        torch.cuda.empty_cache()
+        self.device.empty_cache()
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
-        block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        block_tables = self.device.upload(block_tables, torch.int32)
         return block_tables
 
     def prepare_prefill(self, seqs: list[Sequence]):
@@ -231,11 +236,11 @@ class ModelRunner:
                 slot_mapping.extend(range(slot_start, slot_end))
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
             block_tables = self.prepare_block_tables(seqs)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        input_ids = self.device.upload(input_ids, torch.int64)
+        positions = self.device.upload(positions, torch.int64)
+        cu_seqlens_q = self.device.upload(cu_seqlens_q, torch.int32)
+        cu_seqlens_k = self.device.upload(cu_seqlens_k, torch.int32)
+        slot_mapping = self.device.upload(slot_mapping, torch.int32)
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
         return input_ids, positions
 
@@ -249,17 +254,17 @@ class ModelRunner:
             positions.append(len(seq) - 1)
             context_lens.append(len(seq))
             slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        input_ids = self.device.upload(input_ids, torch.int64)
+        positions = self.device.upload(positions, torch.int64)
+        slot_mapping = self.device.upload(slot_mapping, torch.int32)
+        context_lens = self.device.upload(context_lens, torch.int32)
         block_tables = self.prepare_block_tables(seqs)
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
-        temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
+        temperatures = self.device.upload(temperatures, torch.float32)
         return temperatures
 
     @torch.inference_mode()

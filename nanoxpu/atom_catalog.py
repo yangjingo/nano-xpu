@@ -22,6 +22,11 @@ CUDA_PLATFORM = Atom("cuda_platform", "state", "nanoxpu.platform.CUDAPlatform",
                      capabilities=("cuda",), tests=("tests/test_atoms.py",))
 
 
+CUDA_DEVICE = Atom("cuda_device", "logic", "nanoxpu.platform.CUDADeviceOps",
+                   ("platform.device@1",), ("platform.cuda.lifecycle@1",),
+                   capabilities=("cuda",), tests=("tests/test_device_atom.py",))
+
+
 def cuda_platform_plan():
     return resolve((CUDA_PLATFORM,), ("cuda",))
 
@@ -64,14 +69,14 @@ POINTWISE = Atom("pointwise", "logic", "nanoxpu.vendor.torch_ops.TorchPointwise"
 
 
 MODEL_WEIGHTS = Atom("model_weights", "state", "nanoxpu.engine.weights.ModelWeights",
-                     ("model.weights@1",), ("platform.cuda.lifecycle@1",),
+                     ("model.weights@1",), ("platform.cuda.lifecycle@1", "platform.device@1"),
                      owner="model-runner", capabilities=("cuda",),
                      tests=("tests/test_weight_atom.py", "tests/test_model_atom_wiring.py"))
 
 
 MODEL_EXEC = Atom("model_exec", "logic", "nanoxpu.engine.model_execution.ModelExecution",
                   ("model.exec@1",), ("model.weights@1", "attention.gqa@1", "ffn.dense@1",
-                                     "linear.dense@1", "collective.tp@1", "operator.pointwise@1"),
+                                     "linear.dense@1", "collective.tp@1", "operator.pointwise@1", "platform.device@1"),
                   tests=("tests/test_model_execution_atom.py",))
 
 
@@ -81,22 +86,22 @@ SAMPLER = Atom("sampler", "logic", "nanoxpu.layers.sampler.Sampler",
 
 
 PHYSICAL_KV = Atom("physical_kv", "state", "nanoxpu.kv.storage.PagedKVPool",
-                   ("kv.physical@1",), ("platform.cuda.lifecycle@1", "model.weights@1", "model.exec@1", "sample.tokens@1"),
+                   ("kv.physical@1",), ("platform.cuda.lifecycle@1", "model.weights@1", "model.exec@1", "sample.tokens@1", "platform.device@1"),
                    owner="model-runner", capabilities=("cuda",), tests=("tests/test_physical_kv_atom.py",))
 
 
 CUDA_GRAPH = Atom("cuda_graph", "artifact", "nanoxpu.engine.cuda_graph.CUDAGraphRunner",
-                  ("exec.graph@1",), ("platform.cuda.lifecycle@1", "model.exec@1", "kv.physical@1"),
+                  ("exec.graph@1",), ("platform.cuda.lifecycle@1", "model.exec@1", "kv.physical@1", "platform.device@1"),
                   owner="model-runner", capabilities=("cuda",), tests=("tests/test_graph_atom.py",))
 
 
 STEP = Atom("step", "logic", "nanoxpu.engine.step.StepExecutor",
-            ("exec.step@1",), ("model.exec@1", "sample.tokens@1", "kv.physical@1"),
+            ("exec.step@1",), ("model.exec@1", "sample.tokens@1", "kv.physical@1", "platform.device@1"),
             tests=("tests/test_step_atom.py",))
 
 
 def cuda_execution_plan(enforce_eager=True):
-    atoms = (CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV)
+    atoms = (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV)
     if enforce_eager:
         return resolve(atoms + (STEP,), ("cuda",))
     graph_step = Atom(STEP.id, STEP.kind, STEP.impl, STEP.provides,

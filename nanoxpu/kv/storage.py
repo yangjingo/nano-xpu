@@ -1,4 +1,5 @@
 """Rank-local physical KV storage. Logical block ownership stays in Scheduler."""
+from nanoxpu.platform import CUDADeviceOps
 
 
 def kv_capacity(config, free, total, peak, current, world_size):
@@ -13,23 +14,23 @@ def kv_capacity(config, free, total, peak, current, world_size):
 
 
 class PagedKVPool:
-    def __init__(self, torch, config, model, world_size):
+    def __init__(self, torch, config, model, world_size, device=None):
         self.torch, self.config, self.model, self.world_size = torch, config, model, world_size
+        self.device = CUDADeviceOps(torch) if device is None else device
         self.cache = None
         self.attached = []
 
     def start(self):
         if self.cache is not None:
             raise RuntimeError("KV already allocated")
-        cuda = self.torch.cuda
-        free, total = cuda.mem_get_info()
-        stats = cuda.memory_stats()
+        free, total = self.device.memory_info()
+        stats = self.device.memory_stats()
         count, shape = kv_capacity(self.config, free, total, stats["allocated_bytes.all.peak"],
                                    stats["allocated_bytes.all.current"], self.world_size)
         layers = [m for m in self.model.modules() if hasattr(m, "k_cache") and hasattr(m, "v_cache")]
         if len(layers) != shape[1]:
             raise ValueError("KV layout does not match model layers")
-        self.cache = self.torch.empty(*shape)
+        self.cache = self.device.empty(*shape)
         for i, layer in enumerate(layers):
             self.attached.append(layer)
             layer.k_cache = self.cache[0, i]
@@ -38,7 +39,7 @@ class PagedKVPool:
 
     def close(self):
         if self.cache is not None:
-            self.torch.cuda.synchronize()
+            self.device.synchronize()
             for layer in self.attached:
                 layer.k_cache = layer.v_cache = None
             self.attached.clear()
