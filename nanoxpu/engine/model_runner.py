@@ -6,9 +6,10 @@ from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS, cuda_execution_plan
 from nanoxpu.layers.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
+from nanoxpu.engine.weights import ModelWeights
 
 from nanoxpu.config import Config
 from nanoxpu.engine.sequence import Sequence
@@ -31,28 +32,36 @@ class ModelRunner:
 
         def bind_platform(_):
             platform = CUDAPlatform(torch, dist)
-            platform.start(config, rank)
-            return Bound(platform, platform.close)
+            return Bound(platform, platform.close, lambda: platform.start(config, rank))
 
+        def bind_weights(deps):
+            def create():
+                torch.set_default_dtype(hf_config.dtype)
+                torch.set_default_device("cuda")
+                return Qwen3ForCausalLM(hf_config, deps["attention.gqa@1"], deps["ffn.dense@1"])
+
+            weights = ModelWeights(create, load_model, config.model, torch.cuda.synchronize)
+            return Bound(weights, weights.close, weights.start)
+
+        default_dtype = torch.get_default_dtype()
         self.platform_atoms = Bindings(cuda_execution_plan(), {
             CUDA_PLATFORM.id: bind_platform,
             CUDA_GQA.id: lambda _: Bound(CUDAAttentionOps()),
             LOCAL_FFN.id: lambda _: Bound(LocalFFNExecutor()),
-        }).start()
-        self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
-        default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.dtype)
-        torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config, self.platform_atoms.get("attention.gqa@1"),
-                                    self.platform_atoms.get("ffn.dense@1"))
-        load_model(self.model, config.model)
-        self.sampler = Sampler()
-        self.warmup_model()
-        self.allocate_kv_cache()
-        if not self.enforce_eager:
-            self.capture_cudagraph()
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
+            MODEL_WEIGHTS.id: bind_weights,
+        })
+        try:
+            self.platform_atoms.start()
+            self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
+            self.model = self.platform_atoms.get("model.weights@1").model
+            self.sampler = Sampler()
+            self.warmup_model()
+            self.allocate_kv_cache()
+            if not self.enforce_eager:
+                self.capture_cudagraph()
+        finally:
+            torch.set_default_device("cpu")
+            torch.set_default_dtype(default_dtype)
 
         if self.world_size > 1:
             if rank == 0:
@@ -72,6 +81,7 @@ class ModelRunner:
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
         self.platform_atoms.close()
+        self.model = None
 
     def loop(self):
         while True:

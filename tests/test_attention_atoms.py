@@ -50,8 +50,8 @@ def test_gqa_prefill_warmup_and_prefix_and_decode_paths():
 
 def test_gqa_provider_change_does_not_change_platform_identity():
     p = cuda_execution_plan()
-    candidate = resolve((CUDA_PLATFORM, replace(CUDA_GQA, impl="test.other"), LOCAL_FFN), ("cuda",))
+    candidate = resolve(tuple(replace(a, impl="test.other") if a.id == CUDA_GQA.id else a for a in p.atoms), p.capabilities)
     result = change_plan(p, candidate)
-    assert result["affected_atoms"] == ["cuda_gqa"]
+    assert result["affected_atoms"] == ["cuda_gqa", "model_weights"]
     assert result["unchanged_state_candidates"] == ["cuda_platform"]
     assert not result["retained_state"]

@@ -46,5 +46,11 @@ LOCAL_FFN = Atom("local_ffn", "logic", "nanoxpu.layers.ffn_executor.LocalFFNExec
                  ("ffn.dense@1",), tests=("tests/test_ffn_atom.py",))
 
 
+MODEL_WEIGHTS = Atom("model_weights", "state", "nanoxpu.engine.weights.ModelWeights",
+                     ("model.weights@1",), ("platform.cuda.lifecycle@1", "attention.gqa@1", "ffn.dense@1"),
+                     owner="model-runner", capabilities=("cuda",),
+                     tests=("tests/test_weight_atom.py", "tests/test_model_atom_wiring.py"))
+
+
 def cuda_execution_plan():
-    return resolve((CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN), ("cuda",))
+    return resolve((CUDA_PLATFORM, CUDA_GQA, LOCAL_FFN, MODEL_WEIGHTS), ("cuda",))
