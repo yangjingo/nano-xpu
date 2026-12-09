@@ -134,3 +134,16 @@ def test_actual_worker_stages_and_commits_local_source_with_journal(tmp_path, mo
     assert runner.change_journal.selected_plan() == target
     assert runner.platform_atoms.get("model.weights@1") is weight
     runner.platform_atoms.close()
+
+
+def test_tp_collective_bearing_change_plans_restart_instead_of_unsafe_apply(monkeypatch):
+    runner, target, _, _ = fixture(monkeypatch)
+    runner.world_size = 2
+    base = runner.platform_atoms.plan.identity
+    report = runner.plan_change(target, base)
+    assert report["action"] == "restart_group"
+    assert "physical_kv" in report["affected_atoms"] and "cuda_graph" in report["affected_atoms"]
+    with pytest.raises(ValueError, match="group restart"):
+        runner.apply_atoms(target, base_identity=base, verify=lambda _: True, empty=lambda: True)
+    assert runner.apply_healthy(base) and runner.run([], False) == ["old"]
+    runner.platform_atoms.close()

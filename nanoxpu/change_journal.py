@@ -31,7 +31,9 @@ class ChangeJournal:
             finally:
                 os.close(fd)
 
-    def begin(self, txid, base, target, *, generation="", plans=None):
+    def begin(self, txid, base, target, *, generation="", plans=None, mode="apply"):
+        if mode not in ("apply", "restart"):
+            raise ValueError("unknown change mode")
         with file_lock(self.lock):
             old = self.read()
             if old is not None:
@@ -44,7 +46,7 @@ class ChangeJournal:
                     raise ValueError("journal manifests do not match change identities")
             self._write({"txid": txid, "base": base, "target": target,
                         "generation": generation, "phase": "pending", "decision": None,
-                        "identity": base, "plans": plans})
+                        "identity": base, "plans": plans, "mode": mode})
 
     def decide(self, txid, decision):
         if decision not in ("commit", "abort"):
@@ -72,16 +74,20 @@ class ChangeJournal:
         record = self.read()
         return None if record is None else record["identity"]
 
-    def selected_plan(self):
+    def selected_plan(self, *, candidate=False):
         record = self.read()
         if record is None or record.get("plans") is None:
             return None
-        plan = parse_manifest(record["plans"][1 if record["decision"] == "commit" else 0])
-        if plan.identity != record["identity"]:
+        if candidate and (record.get("mode") != "restart" or record["decision"] is not None
+                          or record["phase"] not in ("pending", "recovering")):
+            raise ValueError("no uncommitted restart candidate")
+        plan = parse_manifest(record["plans"][1 if candidate or record["decision"] == "commit" else 0])
+        expected = record["target"] if candidate else record["identity"]
+        if plan.identity != expected:
             raise ValueError("durable recovery manifest identity mismatch")
         return plan
 
-    def prepare_restart(self, *, identity, generation, stopped):
+    def prepare_restart(self, *, identity, generation, stopped, candidate=False):
         """Authorize a fresh group while retaining the unresolved durable decision."""
         with file_lock(self.lock):
             record = self.read()
@@ -89,25 +95,31 @@ class ChangeJournal:
                 raise RuntimeError("no durable transaction to recover")
             if not generation or generation in (record["generation"], record.get("recovery_generation")):
                 raise ValueError("recovery requires a new process generation")
-            if identity != record["identity"]:
+            if candidate and (record.get("mode") != "restart" or record["decision"] is not None
+                              or record["phase"] not in ("pending", "recovering")):
+                raise ValueError("no uncommitted restart candidate")
+            expected = record["target"] if candidate else record["identity"]
+            if identity != expected:
                 raise ValueError("recovery must use durable identity")
             if stopped() is not True:
                 raise RuntimeError("restart requires positive stop proof")
-            record.update(phase="recovering", recovery_generation=generation)
+            record.update(phase="recovering", recovery_generation=generation,
+                          recovery_identity=identity, recovery_candidate=candidate)
             self._write(record)
 
     def accept_restart(self, *, identity, generation, verified):
         with file_lock(self.lock):
             record = self.read()
             if (record is None or record["phase"] != "recovering"
-                    or record["identity"] != identity or record.get("recovery_generation") != generation):
+                    or record.get("recovery_identity") != identity or record.get("recovery_generation") != generation):
                 raise RuntimeError("restart acceptance does not match recovery attempt")
             if verified() is not True:
                 raise RuntimeError("restart verification rejected")
             if record["decision"] is None:
-                record["decision"] = "abort"
-            record.update(phase="resumed", generation=generation)
-            record.pop("recovery_generation", None)
+                record["decision"] = "commit" if record.get("recovery_candidate") else "abort"
+            record.update(phase="resumed", generation=generation, identity=identity)
+            for key in ("recovery_generation", "recovery_identity", "recovery_candidate"):
+                record.pop(key, None)
             self._write(record)
 
     def recover(self, *, identity, generation, stopped, verified):

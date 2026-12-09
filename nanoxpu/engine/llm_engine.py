@@ -27,7 +27,7 @@ class LLMEngine:
 
     def __init__(self, model, *, worker_manifest=None, worker_providers=(),
                  host_manifest=None, host_providers=(), recovery_stopped=None,
-                 recovery_verify=None, **kwargs):
+                 recovery_verify=None, restart_candidate=False, **kwargs):
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
@@ -37,8 +37,10 @@ class LLMEngine:
         recovering = previous is not None and previous["phase"] != "resumed"
         if recovering and (not callable(recovery_stopped) or not callable(recovery_verify)):
             raise RuntimeError("prior change requires explicit verified restart recovery")
+        if restart_candidate and not recovering:
+            raise ValueError("restart candidate requires a pending journal")
         if worker_manifest is None and previous is not None:
-            worker_manifest = journal.selected_plan()
+            worker_manifest = journal.selected_plan(candidate=restart_candidate)
         if worker_manifest is not None or worker_providers:
             default = cuda_execution_plan(config.enforce_eager, config.tensor_parallel_size)
             selected = worker_manifest if isinstance(worker_manifest, Plan) else (
@@ -48,8 +50,10 @@ class LLMEngine:
             # ModelRunner; this preflight imports no manifest-selected code.
             select_factories(default, {a.id: lambda _: Bound(None) for a in default.atoms},
                              selected=selected, alternatives=providers)
-            if previous is not None and selected.identity != previous["identity"]:
-                raise ValueError("startup plan differs from durable change identity")
+            if previous is not None:
+                expected = previous["target"] if restart_candidate else previous["identity"]
+                if selected.identity != expected:
+                    raise ValueError("startup plan differs from durable change identity")
             worker_options = {"selected_plan": selected, "providers": providers}
             if config.tensor_parallel_size > 1:
                 try:
@@ -61,7 +65,7 @@ class LLMEngine:
             if selected is None:
                 raise RuntimeError("recovery requires a reconstructible selected manifest")
             journal.prepare_restart(identity=selected.identity, generation=config.engine_generation,
-                                    stopped=recovery_stopped)
+                                    stopped=recovery_stopped, candidate=restart_candidate)
         Sequence.block_size = config.kvcache_block_size
         self.workers = WorkerProcesses()
         self.ps = self.workers.processes
@@ -210,6 +214,8 @@ class LLMEngine:
         if not isinstance(target, Plan):
             target = parse_manifest(target)
         impact = self.model_runner.plan_change(target, base_identity)
+        if impact.get("action") == "restart_group":
+            raise ValueError("use prepare_worker_restart for this change")
         if not impact["affected_atoms"]:
             return impact
         self._applying = True
@@ -225,6 +231,31 @@ class LLMEngine:
                 self._execution_failed = True
                 if self.change_peers:
                     self.workers.stop(timeout=1)
+
+    def prepare_worker_restart(self, target, *, base_identity):
+        """Persist an empty-group restart candidate, then stop the old engine.
+
+        A fresh process starts the candidate with restart_candidate=True and
+        externally verified stop/acceptance callbacks. Failure keeps base as
+        the durable restart target; no old/new group may serve concurrently.
+        """
+        self._require_serving()
+        if not self._empty_for_change():
+            raise RuntimeError("restart requires empty healthy host")
+        if not isinstance(target, Plan):
+            target = parse_manifest(target)
+        impact = self.model_runner.plan_change(target, base_identity)
+        if impact.get("action") != "restart_group":
+            raise ValueError("candidate does not require a group restart")
+        from uuid import uuid4
+        txid = uuid4().hex
+        runner = self.model_runner
+        runner.change_journal.begin(txid, base_identity, target.identity,
+            generation=runner.config.engine_generation,
+            plans=(runner.platform_atoms.plan.public_dict(), target.public_dict()), mode="restart")
+        self.exit()
+        return {**impact, "transaction_id": txid, "base_identity": base_identity,
+                "target_identity": target.identity, "phase": "pending", "old_group_closed": True}
 
     def apply_host_atoms(self, target, *, base_identity, verify):
         """Apply registered host orchestration logic while preserving owned resources."""

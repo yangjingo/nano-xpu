@@ -140,7 +140,9 @@ class ModelRunner:
                 allowed = previous["phase"] == "resumed" or (
                     previous["phase"] == "recovering" and
                     previous.get("recovery_generation") == config.engine_generation)
-                if not allowed or previous["identity"] != chosen.identity:
+                expected = (previous.get("recovery_identity") if previous["phase"] == "recovering"
+                            else previous["identity"])
+                if not allowed or expected != chosen.identity:
                     raise RuntimeError("durable change requires explicit recovery or matching selected plan")
         self.platform_atoms = bind_registered(self.default_plan, factories,
                                              selected=selected_plan, alternatives=providers)
@@ -248,13 +250,10 @@ class ModelRunner:
                          selected=target, alternatives=self.providers)
         impact = change_plan(self.platform_atoms.plan, target)
         affected = set(impact["affected_atoms"])
-        if affected & {"cuda_platform", "cuda_device", "collective", "model_weights", "tp_channel"}:
-            raise ValueError("platform, topology or weight changes require restart")
-        if "physical_kv" in impact["changed_atoms"]:
-            raise ValueError("physical KV implementation changes require restart")
-        if self.world_size > 1 and affected - {"step"}:
-            raise ValueError("TP online apply currently permits only step-local logic")
-        return impact
+        restart = bool(affected & {"cuda_platform", "cuda_device", "collective", "model_weights", "tp_channel"}
+                       or "physical_kv" in impact["changed_atoms"]
+                       or (self.world_size > 1 and affected - {"step"}))
+        return {**impact, "action": "restart_group" if restart else ("empty_apply" if affected else "no_change")}
 
     def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30):
         if not math.isfinite(timeout) or timeout <= 0:
@@ -262,6 +261,8 @@ class ModelRunner:
         if not callable(verify):
             raise TypeError("independent candidate verifier required")
         impact = self.plan_change(target, base_identity)
+        if impact["action"] == "restart_group":
+            raise ValueError("change requires verified execution-group restart")
         if empty() is not True:
             raise RuntimeError("worker apply requires an empty engine")
         if not impact["affected_atoms"]:

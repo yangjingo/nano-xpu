@@ -72,3 +72,30 @@ def test_restart_authorization_does_not_release_gate_until_acceptance(tmp_path):
     journal.prepare_restart(identity="new", generation="g3", stopped=lambda: True)
     journal.accept_restart(identity="new", generation="g3", verified=lambda: True)
     assert journal.read()["phase"] == "resumed"
+
+
+def test_collective_restart_candidate_only_commits_after_new_group_verification(tmp_path):
+    from nanoxpu.atoms import Atom, resolve
+    from dataclasses import replace
+    op = Atom("op", "logic", "old", ("op@1",))
+    base, target = resolve((op,)), resolve((replace(op, impl="new"),))
+    journal = ChangeJournal(tmp_path / "change.json")
+    journal.begin("tx", base.identity, target.identity, generation="old",
+                  plans=(base.public_dict(), target.public_dict()), mode="restart")
+    assert journal.selected_plan() == base
+    assert journal.selected_plan(candidate=True) == target
+    journal.prepare_restart(identity=target.identity, generation="candidate",
+                            stopped=lambda: True, candidate=True)
+    with pytest.raises(RuntimeError, match="verification rejected"):
+        journal.accept_restart(identity=target.identity, generation="candidate", verified=lambda: False)
+    assert journal.recovery_target() == base.identity
+    journal.prepare_restart(identity=base.identity, generation="restored", stopped=lambda: True)
+    journal.accept_restart(identity=base.identity, generation="restored", verified=lambda: True)
+    assert journal.read()["decision"] == "abort"
+    journal.begin("retry", base.identity, target.identity, generation="restored",
+                  plans=(base.public_dict(), target.public_dict()), mode="restart")
+    journal.prepare_restart(identity=target.identity, generation="candidate2",
+                            stopped=lambda: True, candidate=True)
+    journal.accept_restart(identity=target.identity, generation="candidate2", verified=lambda: True)
+    assert journal.read()["decision"] == "commit"
+    assert journal.selected_plan() == target
