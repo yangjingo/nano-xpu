@@ -26,14 +26,16 @@ from nanoxpu.deployment.state import state_root
 class LLMEngine:
 
     def __init__(self, model, *, worker_manifest=None, worker_providers=(),
-                 host_manifest=None, host_providers=(), **kwargs):
+                 host_manifest=None, host_providers=(), recovery_stopped=None,
+                 recovery_verify=None, **kwargs):
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
         worker_options = {}
         journal = ChangeJournal.for_instance(config.instance_id)
         previous = journal.read()
-        if previous is not None and previous["phase"] != "resumed":
+        recovering = previous is not None and previous["phase"] != "resumed"
+        if recovering and (not callable(recovery_stopped) or not callable(recovery_verify)):
             raise RuntimeError("prior change requires explicit verified restart recovery")
         if worker_manifest is None and previous is not None:
             worker_manifest = journal.selected_plan()
@@ -54,6 +56,12 @@ class LLMEngine:
                     pickle.dumps(worker_options)
                 except Exception as exc:
                     raise ValueError("TP provider factories must be spawn-picklable") from exc
+        if recovering:
+            selected = worker_options.get("selected_plan")
+            if selected is None:
+                raise RuntimeError("recovery requires a reconstructible selected manifest")
+            journal.prepare_restart(identity=selected.identity, generation=config.engine_generation,
+                                    stopped=recovery_stopped)
         Sequence.block_size = config.kvcache_block_size
         self.workers = WorkerProcesses()
         self.ps = self.workers.processes
@@ -115,12 +123,29 @@ class LLMEngine:
             self.scheduler = self.host_atoms.get("host.scheduler@1")
             self.host_step = self.host_atoms.get("host.step@1")
             self._host_started = True
+            if recovering:
+                identity = worker_options["selected_plan"].identity
+                reports = self.model_runner.inspect_group()
+                def verified():
+                    if len(reports) != config.tensor_parallel_size or any(
+                        report["rank"] != rank or not report["ready"] or
+                        report["generation"] != config.engine_generation or
+                        report["plan_identity"] != identity for rank, report in enumerate(reports)
+                    ):
+                        return False
+                    return recovery_verify(self.model_runner, reports) is True
+                journal.accept_restart(identity=identity, generation=config.engine_generation,
+                                       verified=verified)
         except BaseException:
             # Retain original bounded child-process cleanup if runner startup
             # or a dependent close fails. Do not claim device state is fenced.
-            self.workers.stop(timeout=1)
-            for conn in self.change_peers:
-                conn.close()
+            try:
+                if self._host_started:
+                    self.host_atoms.close()
+            finally:
+                self.workers.stop(timeout=1)
+                for conn in self.change_peers:
+                    conn.close()
             raise
         self._closed = False
         self._applying = False

@@ -111,3 +111,26 @@ def test_worker_fence_failure_never_reopens_execution(monkeypatch):
     assert not runner.apply_healthy()
     with pytest.raises(RuntimeError, match="unavailable"):
         runner.run([], False)
+
+
+def test_actual_worker_stages_and_commits_local_source_with_journal(tmp_path, monkeypatch):
+    from nanoxpu.change_journal import ChangeJournal
+    from nanoxpu.engine.rank_change import ChangeRejected
+    monkeypatch.setenv("NANO_XPU_STATE_DIR", str(tmp_path / "state"))
+    runner, _, weight, _ = fixture(monkeypatch)
+    runner.config.engine_generation = "g1"
+    runner.change_journal = ChangeJournal(tmp_path / "decision.json")
+    source = tmp_path / "op.py"
+    source.write_text("from nanoxpu.atoms import Bound\ndef build(deps): return Bound('snapshot')\n")
+    base = runner.platform_atoms.plan.identity
+    target = runner.stage_source("cuda_gqa", source)
+    assert runner.run([], False) == ["old"]
+    with pytest.raises(ChangeRejected):
+        runner.apply_atoms(target, base_identity=base, verify=lambda _: False, empty=lambda: True)
+    assert runner.run([], False) == ["old"]
+    assert runner.change_journal.read()["decision"] == "abort"
+    runner.apply_atoms(target, base_identity=base, verify=lambda _: True, empty=lambda: True)
+    assert runner.run([], False) == ["snapshot"]
+    assert runner.change_journal.selected_plan() == target
+    assert runner.platform_atoms.get("model.weights@1") is weight
+    runner.platform_atoms.close()

@@ -136,8 +136,12 @@ class ModelRunner:
         if self.change_journal is not None:
             previous = self.change_journal.read()
             chosen = self.default_plan if selected_plan is None else selected_plan
-            if previous is not None and (previous["phase"] != "resumed" or previous["identity"] != chosen.identity):
-                raise RuntimeError("durable change requires explicit recovery or matching selected plan")
+            if previous is not None:
+                allowed = previous["phase"] == "resumed" or (
+                    previous["phase"] == "recovering" and
+                    previous.get("recovery_generation") == config.engine_generation)
+                if not allowed or previous["identity"] != chosen.identity:
+                    raise RuntimeError("durable change requires explicit recovery or matching selected plan")
         self.platform_atoms = bind_registered(self.default_plan, factories,
                                              selected=selected_plan, alternatives=providers)
         try:
@@ -262,16 +266,18 @@ class ModelRunner:
             raise RuntimeError("worker apply requires an empty engine")
         if not impact["affected_atoms"]:
             return impact
-        if self.world_size == 1:
+        if self.world_size == 1 and getattr(self, "change_journal", None) is None:
             return self._apply_local(target, base_identity=base_identity, verify=verify, empty=empty)
         # Validate serialization and bounded command size before any rank is
         # notified. An invalid verifier must not strand a healthy group.
         snapshots = tuple(p for p in self.providers if isinstance(p.factory, SnapshotFactory))
-        self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout, snapshots)
+        if self.world_size > 1:
+            self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout, snapshots)
         try:
-            return coordinate(self.change_peers, base=base_identity, target=target.identity,
+            return coordinate(getattr(self, "change_peers", ()), base=base_identity, target=target.identity,
                               dispatch=lambda tx, deadline: self.write_shm(
-                                  "_rank_change", target, base_identity, verify, tx, deadline, snapshots),
+                                  "_rank_change", target, base_identity, verify, tx, deadline, snapshots)
+                                  if self.world_size > 1 else None,
                               apply=lambda barrier: self._apply_local(
                                   target, base_identity=base_identity, verify=verify, empty=empty,
                                   before_commit=barrier),

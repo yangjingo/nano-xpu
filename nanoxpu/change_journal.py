@@ -81,6 +81,35 @@ class ChangeJournal:
             raise ValueError("durable recovery manifest identity mismatch")
         return plan
 
+    def prepare_restart(self, *, identity, generation, stopped):
+        """Authorize a fresh group while retaining the unresolved durable decision."""
+        with file_lock(self.lock):
+            record = self.read()
+            if record is None:
+                raise RuntimeError("no durable transaction to recover")
+            if not generation or generation in (record["generation"], record.get("recovery_generation")):
+                raise ValueError("recovery requires a new process generation")
+            if identity != record["identity"]:
+                raise ValueError("recovery must use durable identity")
+            if stopped() is not True:
+                raise RuntimeError("restart requires positive stop proof")
+            record.update(phase="recovering", recovery_generation=generation)
+            self._write(record)
+
+    def accept_restart(self, *, identity, generation, verified):
+        with file_lock(self.lock):
+            record = self.read()
+            if (record is None or record["phase"] != "recovering"
+                    or record["identity"] != identity or record.get("recovery_generation") != generation):
+                raise RuntimeError("restart acceptance does not match recovery attempt")
+            if verified() is not True:
+                raise RuntimeError("restart verification rejected")
+            if record["decision"] is None:
+                record["decision"] = "abort"
+            record.update(phase="resumed", generation=generation)
+            record.pop("recovery_generation", None)
+            self._write(record)
+
     def recover(self, *, identity, generation, stopped, verified):
         """Explicit restart acceptance, never retry an in-doubt live transaction."""
         with file_lock(self.lock):

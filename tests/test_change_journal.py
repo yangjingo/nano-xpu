@@ -54,3 +54,21 @@ def test_journal_reconstructs_committed_snapshot_manifest(tmp_path):
     value.close()
     reopened.recover(identity=plan.identity, generation="g2", stopped=lambda: True, verified=lambda: True)
     assert reopened.selected_plan() == target
+
+
+def test_restart_authorization_does_not_release_gate_until_acceptance(tmp_path):
+    journal = ChangeJournal(tmp_path / "change.json")
+    journal.begin("tx", "old", "new", generation="g1")
+    journal.decide("tx", "commit")
+    journal.prepare_restart(identity="new", generation="g2", stopped=lambda: True)
+    assert journal.read()["phase"] == "recovering"
+    with pytest.raises(RuntimeError, match="requires recovery"):
+        journal.begin("next", "new", "other")
+    with pytest.raises(RuntimeError, match="verification rejected"):
+        journal.accept_restart(identity="new", generation="g2", verified=lambda: False)
+    assert journal.read()["phase"] == "recovering"
+    with pytest.raises(ValueError, match="new process generation"):
+        journal.prepare_restart(identity="new", generation="g2", stopped=lambda: True)
+    journal.prepare_restart(identity="new", generation="g3", stopped=lambda: True)
+    journal.accept_restart(identity="new", generation="g3", verified=lambda: True)
+    assert journal.read()["phase"] == "resumed"
