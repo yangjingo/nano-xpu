@@ -35,3 +35,12 @@ def stage_plan(model_impl: str, connector_impl: str):
                  ("kv.lease@1",), ("kv.transfer@1", "stage.scheduler@1"),
                  owner="stage-engine", tests=("tests/kv", "tests/engine/test_stage_engine.py"))
     return resolve((model, sched, transport, lease))
+
+
+CUDA_GQA = Atom("cuda_gqa", "logic", "nanoxpu.layers.attention.CUDAAttentionOps",
+                ("attention.gqa@1",), ("platform.cuda.lifecycle@1",),
+                capabilities=("cuda",), tests=("tests/test_attention_atoms.py",))
+
+
+def cuda_execution_plan():
+    return resolve((CUDA_PLATFORM, CUDA_GQA), ("cuda",))
