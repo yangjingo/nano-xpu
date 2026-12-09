@@ -1,8 +1,8 @@
 # RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
 
 - 方案状态：草案，待评审。
-- 实施状态：第一阶段部分实现（Atom/Plan/Bindings、Scheduler Prefill Policy、CUDA 初始化/关闭 Atom、inspect atoms、10K Gate）。完整执行/数据面原子组合未完成；原 PD 合同不变。
-- 验证状态：首版 CPU/static 已通过，当前修订待 CI；真实 CUDA/PD、完整 A0 与 Agent 对照实验未验收。
+- 实施状态：部分实现。最小 Atom Core、Prefill Policy、CUDA GQA/FFN、模型权重、物理 KV、Sampler、Graph、Step 和注入式 StageEngine Transfer/Lease 已接入；完整硬件/模型和在线演进未完成；原 PD 合同不变。
+- 验证状态：此前 401147b 的 static/287 项 CPU 通过；本轮组件改造需重新运行 CI，真实 CUDA/PD、完整 A0 与 Agent 对照实验未验收。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-07 / 2026-12-09。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
@@ -149,6 +149,50 @@ atoms:
 
 **A0 状态：部分通过，不解除 RFC-0004/0005 的组合验收前置。** T3-01 的预算门禁已实现；T3-02 的 inspect/AGENTS、T3-03 的 prefill policy、T3-04 的 CUDA lifecycle、T3-08 的候选身份为最小切片。未完成全引擎契约、独立设备/故障测试、Vendor 实际版本锁、实验记录与真实 Qwen/CUDA 路径回归。原 RFC-0001/0002 真实设备门槛保留。热更新仍不属于本轮。
 
+### 4.7 按组件实施的 Atom 组合（2026-12-09）
+
+本轮参考 RSInfer 固定提交 `2cb4788363fc743792a8a34550f5c1d2ca670175` 的 [Unit Runtime](https://github.com/open-agent-infra/RSInfer/blob/2cb4788363fc743792a8a34550f5c1d2ca670175/doc/specs/unit-runtime.md)、[State Weights](https://github.com/open-agent-infra/RSInfer/blob/2cb4788363fc743792a8a34550f5c1d2ca670175/engine/core/state/weights/unit.toml)、[Allocator](https://github.com/open-agent-infra/RSInfer/blob/2cb4788363fc743792a8a34550f5c1d2ca670175/engine/core/state/alloc/unit.toml) 与 [State Changes](https://github.com/open-agent-infra/RSInfer/blob/2cb4788363fc743792a8a34550f5c1d2ca670175/doc/specs/state-changes.md)。借鉴版本化服务、声明依赖、先提供后消费、逆序卸载与派生产物失效；不复制在线 import/reload、proxy、分布式 apply 或状态迁移。RSInfer 原状态迁移规格已注明被 empty-apply 替代，不应将旧方案当成其当前实现。
+
+![Implemented worker atom dependency graph](images/agent-native-worker-atoms.svg)
+
+**Figure 7: Implemented CUDA worker composition.** 节点是现有代码中的真实绑定；边为初始化依赖，而非请求数据流。Eager 不包含 Graph，Graph 模式下 Step 额外依赖 Graph。Scheduler 与 CPU 注入式 PD Stage 是不同作用域；跨进程传输尚未交付。
+
+| Atom | 真实实现 / 依赖 | 范围与限制 |
+| --- | --- | --- |
+| cuda_platform | CUDAPlatform；NCCL init、set_device、sync/close | 尚未抽象所有 stream、memory、collective。 |
+| cuda_gqa | GQAOps + vendor.cuda.attention；依赖 platform | 保留原 CUDA GQA；MLA/NPU 不可直接替换。 |
+| local_ffn | LocalFFNExecutor；Qwen3 层透传 | 保留权重与 residual；未实现远端 FFN。 |
+| model_weights | ModelWeights；依赖平台、GQA、FFN | 持有加载后的模型对象和参数，不是可迁移裸权重。 |
+| sampler | Sampler；依赖平台 | 原采样不变；无新随机数语义。 |
+| physical_kv | PagedKVPool；依赖平台、model、sampler（warmup） | rank-local 布局与层 view；逻辑块账本仍由 Scheduler 所有。 |
+| cuda_graph | CUDAGraphRunner；依赖平台、model、physical KV | 可选 artifact；失效分析为离线冷启动；真实 capture/replay 待验证。 |
+| step | StepExecutor；依赖 model、sampler、physical KV、可选 Graph | 初始化 warmup 走独立路径；稳态使用预绑定 callable。 |
+| stage_model / stage_scheduler / stage_transport / stage_lease | StageEngine 注入式计划 | 只绑定现有 CPU 测试 adapter 或调用者提供的实现，不启用生产 NIXL。 |
+
+`Bindings` 先记录 Bound 的所有权，再调用可选 start。关闭失败停止逆序清理，防止释放下游仍访问的 provider。StageModel/KVConnector 的 close 必须可处理部分初始化并在不能 fence 时抛错。对于 CUDA/native 集合通信的异常路径，CPU 测试仅证明调用顺序；真实设备安全与 fail-stop 尚需验证。
+
+### 组件提交记录
+
+| Commit | 组件 | 交付 |
+| --- | --- | --- |
+| [8137b0d](https://github.com/yangjingo/nano-xpu/commit/8137b0d) | Atom runtime | 记录 partially started Bound，再 start；失败 close 阻断依赖释放。 |
+| [56cb84b](https://github.com/yangjingo/nano-xpu/commit/56cb84b) | Stage / Transfer / Lease | 绑定注入式 StageModel、Scheduler、KVConnector、LeaseTable；维持源租约及目标隔离。 |
+| [53bd901](https://github.com/yangjingo/nano-xpu/commit/53bd901) | GQA | GQAOps 与原有 FlashAttention/Triton 语义。 |
+| [666ddc7](https://github.com/yangjingo/nano-xpu/commit/666ddc7) | FFN | LocalFFNExecutor 接入模型层。 |
+| [0efb902](https://github.com/yangjingo/nano-xpu/commit/0efb902) | Model | 修复 Qwen3 注入透传，覆盖真实构造路径的 CPU 桩测试。 |
+| [361c797](https://github.com/yangjingo/nano-xpu/commit/361c797) | Weights | ModelWeights State 持有模型与参数；保守冷启动。 |
+| [fbf9038](https://github.com/yangjingo/nano-xpu/commit/fbf9038) | Sampler / Step | 独立采样及 step finally reset_context。 |
+| [8d30c88](https://github.com/yangjingo/nano-xpu/commit/8d30c88) | Physical KV | PagedKVPool 持有显存和层视图；逻辑 BlockManager 不变。 |
+| [4de8cf1](https://github.com/yangjingo/nano-xpu/commit/4de8cf1) | KV test | 修正 BF16 GQA 测试容量计算。 |
+| [04b5f02](https://github.com/yangjingo/nano-xpu/commit/04b5f02) | Graph | 独立 Artifact、捕获/重放、释放前同步及 bucket 边界。 |
+| [89ee14b](https://github.com/yangjingo/nano-xpu/commit/89ee14b) | Context | 元数据和 Graph 契约不依赖 torch runtime import。 |
+| [3c7b4d0](https://github.com/yangjingo/nano-xpu/commit/3c7b4d0) | Vendor | CUDA GQA 具体实现移入 vendor/cuda；注入路径不导入 FlashAttention/Triton。 |
+| [a23c046](https://github.com/yangjingo/nano-xpu/commit/a23c046) | StepExecutor | 实际绑定 step，依赖 model/physical KV/sampler/可选 graph。 |
+
+`nano-xpu inspect atoms` 输出实际内置 scheduler、CUDA eager execution 与 CUDA Graph execution 组合。CLI 中的计划是静态能力声明，不是运行中的设备自省；StageEngine 的动态 adapter 计划由其实际注入对象决定。计划变更影响沿新旧依赖图传播，当前策略始终冷启动；`retained_state` 为空。GQA 实现变化会影响已绑定 model、physical KV、Graph 和 Step，而不代表可直接保留权重或旧 KV。
+
+**本轮不宣称全部 A0 通过。** GPU/TP 设备回归、真实 PD/NIXL、其他算子/设备操作（Linear、Norm、RoPE、collective、memory/stream/event）、通用 Vendor 版本锁和完整 Agent benchmark 仍待完成。未实施热更新、跨厂商、Mooncake/MFlashKV 或 DeepInfer 新算子接入；后续必须沿 RFC-0004/0005 的设备门槛推进。
+
 ## 5. 备选方案与取舍
 
 | 方案 | 收益 | 代价与决定 |
@@ -198,7 +242,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审；第一阶段生产代码及测试已提交，首版 CPU/static 证据见 §4.6，当前修订 CI 待验收；GPU/NPU 与 Agent benchmark 未执行，完整 A0 未通过。新增六张可编辑 SVG 示意图，与 Synapse 图稿共用设计语义；已检查相对引用及 SVG 结构，实际浏览器渲染与窄屏视觉验收待完成。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
+方案待评审；组件实现和测试见 §4.7，旧提交的 CPU/static 证据见 §4.6，最新修订需重新验收；GPU/NPU 与 Agent benchmark 未执行，完整 A0 未通过。新增七张可编辑 SVG 示意图，与 Synapse 图稿共用设计语义；已检查相对引用及 SVG 结构，实际浏览器渲染与窄屏视觉验收待完成。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
 
 ## 10. 参考资料
 

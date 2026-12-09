@@ -95,8 +95,9 @@ See `bench.py` for the benchmark script.
 nano-xpu inspect atoms
 ```
 
-This CPU-safe command reports the built-in scheduler and CUDA lifecycle
-composition plans, identity and source provenance. It is not a device
+This CPU-safe command reports the built-in scheduler, CUDA lifecycle, eager
+and graph execution composition plans, identity and source provenance. See
+[RFC-0003 §4.7](docs/rfcs/0003-agent-native-evolution.md) for component commits. It is not a device
 readiness check or a claim that all runtime components are replaceable.
 
 ## Roadmap

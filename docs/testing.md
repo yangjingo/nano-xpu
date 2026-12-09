@@ -174,3 +174,8 @@ P/D controller 正向用例在测试内部注入 `cpu-test` 期望能力，与 w
 | CUDA/Qwen、真实 PD/NIXL、完整 A0 | 未执行 / 未通过完整 Gate | [RFC-0003](rfcs/0003-agent-native-evolution.md) |
 
 后续源码修订须重新运行 CI；CPU fake lifecycle 不证明真实设备释放或 CUDA Graph 安全性。
+
+
+## Atom Core component refactor (2026-12-09)
+
+The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [static](https://github.com/yangjingo/nano-xpu/actions/runs/48215462572/job/148002194037) (4,244 nonblank lines) and [CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48215462572/job/148002194717) (287 passed). Subsequent component changes invalidate that evidence for the new head. Follow [PR #8 checks](https://github.com/yangjingo/nano-xpu/pull/8/checks) for fresh results. Component tests cover injected startup/close, operator wiring, physical KV views, graph invalidation and step control. No real GPU/NPU or production PD acceptance has been performed. Full A0 remains open.

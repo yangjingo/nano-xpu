@@ -21,3 +21,5 @@ and PD acceptance gates.
 - For failure paths preserve resource owners and positive fence requirements.
   An invalid prefill admission stops that candidate; no generic resource
   release on timeout. Do not weaken tests to promote a candidate.
+
+For component changes, keep one focused commit per atom or coupled contract boundary, including tests. See RFC-0003 §4.7 for the current implemented composition. A failed startup must not release a provider while a dependent cannot fence. Do not conflate CPU fake tests with actual device validation.

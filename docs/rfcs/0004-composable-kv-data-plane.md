@@ -1,7 +1,7 @@
 # RFC-0004：基于 Atom Core 组装可演进的 KV Data Plane
 
 - 方案状态：草案，待评审。
-- 实施状态：未实现；RFC-0003 的 Atom Core 是本 RFC 的前置条件，并非当前已交付机制。
+- 实施状态：新增后端未实现。RFC-0003 已部分落地注入式 StageModel/Transfer/Lease 绑定和物理 KV Pool；A0 仍未通过，NIXL/Mooncake/MFlashKV 尚未接入真实设备。
 - 验证状态：源码证据已阅读；未执行实现、CI、真实设备与 Agent 对照实验。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-08。
