@@ -316,3 +316,32 @@ def test_frontend_codec_apply_reaches_actual_http_response_and_retains_gate(tmp_
                 assert service.gate is gate and service.executor is executor
                 assert (await client.post("/v1/chat/completions", json=payload())).json()["provider_test"] is True
     asyncio.run(scenario())
+
+
+def test_authenticated_scheduler_change_and_runtime_inspection(tmp_path):
+    async def scenario():
+        cfg = ServerConfig(str(tmp_path), served_model_name="qwen-test")
+        engine = TestEngine(cfg)
+        base = "a" * 64
+        calls = []
+        def change(profile, *, base_identity):
+            assert not app.state.service.ready
+            calls.append((profile, base_identity, threading.get_ident()))
+            return {"action": "empty_policy_rebind"}
+        engine.apply_scheduler_profile = change
+        engine.apply_healthy = lambda: True
+        engine.inspect_atoms = lambda: {"scheduler": {"identity": base}}
+        app = create_app(cfg, lambda _: engine, internal_token="test-secret")
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                auth = {"Authorization": "Bearer test-secret"}
+                payload_change = {"profile": "greedy", "base_identity": base}
+                assert (await client.get("/internal/atoms")).status_code == 401
+                assert (await client.post("/internal/atoms/scheduler", json=payload_change)).status_code == 401
+                assert (await client.get("/internal/atoms", headers=auth)).json()["runtime"]["scheduler"]["identity"] == base
+                response = await client.post("/internal/atoms/scheduler", json=payload_change, headers=auth)
+                assert response.status_code == 200 and response.json()["action"] == "empty_policy_rebind"
+                assert calls == [("greedy", base, engine.calls[0][1])]
+                assert (await client.post("/internal/atoms/scheduler", json={**payload_change, "code": "x"}, headers=auth)).status_code == 409
+                assert len(calls) == 1
+    asyncio.run(scenario())

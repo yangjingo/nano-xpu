@@ -67,6 +67,10 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         snap = llm.inspect_atoms()
         assert {a["status"] for a in snap["host"]["atoms"]} == {"ACTIVE"}
         original_scheduler = llm.scheduler
+        original_blocks = llm.scheduler.block_manager
+        sched_base = llm.scheduler.atom_plan.identity
+        assert llm.apply_scheduler_profile("greedy", base_identity=sched_base)["action"] == "empty_policy_rebind"
+        assert llm.scheduler.block_manager is original_blocks
         assert llm.apply_host_atoms(selected_host, base_identity=host_default.identity, verify=lambda _: True)["action"] == "empty_apply"
         assert llm.scheduler is original_scheduler
         assert llm.apply_worker_atoms(selected, base_identity=selected.identity, verify=lambda _: True)["action"] == "empty_apply"

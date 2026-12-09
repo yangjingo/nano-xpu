@@ -205,6 +205,37 @@ class LLMEngine:
                 self._execution_failed = True
                 self.host_step = None
 
+    def apply_scheduler_profile(self, profile, *, base_identity):
+        """Select an installed pure policy and verify against fixed admission cases."""
+        self._require_serving()
+        if not self._empty_for_change():
+            raise RuntimeError("scheduler change requires empty healthy host")
+        from nanoxpu.atom_catalog import scheduler_profile_plan
+        from nanoxpu.engine.policy import FCFSPrefill, GreedyPrefill, PrefillSnapshot, checked_admission
+        target = scheduler_profile_plan(profile)
+        atom = next(a for a in target.atoms if "sched.prefill@1" in a.provides)
+        current = next(a for a in self.scheduler.atom_plan.atoms if "sched.prefill@1" in a.provides)
+        decode_atom = next(a for a in self.scheduler.atom_plan.atoms if "sched.decode@1" in a.provides)
+        policy = self.scheduler.prefill_policy if current == atom else (
+            FCFSPrefill() if profile == "fcfs" else GreedyPrefill())
+        expected = (0 if profile == "fcfs" else 2)
+
+        def verify(prefill, _decode):
+            return (checked_admission(prefill, PrefillSnapshot(2, 5, 0)) == 2 and
+                    checked_admission(prefill, PrefillSnapshot(2, 5, 1)) == expected and
+                    checked_admission(prefill, PrefillSnapshot(5, 2, 1)) == 2)
+
+        self._applying = True
+        try:
+            return self.scheduler.apply_policies(
+                base_identity=base_identity, prefill=policy, prefill_atom=atom,
+                decode=self.scheduler.decode_policy, decode_atom=decode_atom,
+                quiesce=self._empty_for_change, verify=verify)
+        finally:
+            self._applying = False
+            if self.scheduler.policy_failed or not self.scheduler.atoms.ready:
+                self._execution_failed = True
+
     def apply_healthy(self):
         return (not self._execution_failed and not self._closed and self.host_atoms.ready and
                 self.model_runner.platform_atoms.ready and not getattr(self.model_runner, "change_failed", False))

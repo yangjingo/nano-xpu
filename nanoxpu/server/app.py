@@ -10,7 +10,8 @@ import os
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from typing import Literal
 
 from nanoxpu.server.engine import InvalidRequest
 from nanoxpu.server.metadata import Capabilities, server_info
@@ -31,6 +32,13 @@ def error(status, message, code):
         status_code=status, headers=headers,
         content={"error": {"message": message, "type": "server_error" if status >= 500 else "invalid_request_error", "code": code}},
     )
+
+
+class SchedulerChange(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    profile: Literal["fcfs", "greedy"]
+    base_identity: str = Field(pattern=r"^[a-f0-9]{64}$")
+    wait_seconds: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
 
 
 class EngineService:
@@ -111,8 +119,14 @@ class EngineService:
         self.engine = None
 
     async def runtime_snapshot(self):
-        engine = await self.run(self.engine_atoms.snapshot) if self.engine_atoms is not None else None
-        return {"frontend": self.frontend_atoms.snapshot(), "engine": engine}
+        def inspect_engine():
+            result = self.engine_atoms.snapshot()
+            snapshot = getattr(self.engine, "inspect_atoms", None) or getattr(self.engine, "runtime_snapshot", None)
+            return {"binding": result, "runtime": snapshot() if callable(snapshot) else None}
+
+        engine = await self.run(inspect_engine) if self.engine_atoms is not None else None
+        return {"frontend": self.frontend_atoms.snapshot(), "engine": engine["binding"] if engine else None,
+                "runtime": engine["runtime"] if engine else None}
 
     async def start(self):
         await self.run(self.initialize)
@@ -152,14 +166,27 @@ class EngineService:
             return error(500, "Engine generation failed; restart the server", "engine_failed")
 
     async def apply_worker_atoms(self, target, *, base_identity, verify, wait_seconds=0):
-        """Trusted owner-process API; drain admitted work before worker changes."""
+        return await self._apply_engine_change("apply_worker_atoms", target, wait_seconds=wait_seconds,
+                                               base_identity=base_identity, verify=verify)
+
+    async def apply_host_atoms(self, target, *, base_identity, verify, wait_seconds=0):
+        return await self._apply_engine_change("apply_host_atoms", target, wait_seconds=wait_seconds,
+                                               base_identity=base_identity, verify=verify)
+
+    async def apply_scheduler_profile(self, profile, *, base_identity, wait_seconds=0):
+        return await self._apply_engine_change("apply_scheduler_profile", profile, wait_seconds=wait_seconds,
+                                               base_identity=base_identity)
+
+    async def _apply_engine_change(self, method, target, *, wait_seconds, **kwargs):
+        """Trusted owner-process API; drain admitted work before engine changes."""
         if not math.isfinite(wait_seconds) or wait_seconds < 0:
             raise ValueError("wait_seconds must be finite and nonnegative")
         async with self.change_lock:
             if self.closing or not self.ready or self.failed or self.config.role != "colocated":
                 raise RuntimeError("service unavailable for worker apply")
-            if not callable(getattr(self.engine, "apply_worker_atoms", None)):
-                raise RuntimeError("engine does not support worker apply")
+            operation = getattr(self.engine, method, None)
+            if not callable(operation):
+                raise RuntimeError("engine does not support requested apply")
             self.ready = False
             attempted = False
             try:
@@ -173,8 +200,7 @@ class EngineService:
                 # Shield the owner-thread operation. Cancellation must not reopen
                 # admission while native code still owns the candidate.
                 attempted = True
-                work = asyncio.create_task(self.run(partial(self.engine.apply_worker_atoms, target,
-                                                            base_identity=base_identity, verify=verify)))
+                work = asyncio.create_task(self.run(partial(operation, target, **kwargs)))
                 try:
                     return await asyncio.shield(work)
                 except asyncio.CancelledError:
@@ -305,6 +331,31 @@ def create_app(config, engine_factory, *, internal_token=None, frontend_manifest
         if not service.ready:
             return error(503, "Engine not ready", "engine_not_ready")
         return server_info(config, service.capabilities)
+
+    @app.get("/internal/atoms")
+    async def inspect_atoms(request: Request):
+        if not authorized(request):
+            return error(401, "Internal credentials required", "unauthorized")
+        if not service.ready:
+            return error(503, "Engine not ready", "engine_not_ready")
+        return await service.runtime_snapshot()
+
+    @app.post("/internal/atoms/scheduler")
+    async def change_scheduler(request: Request):
+        if not authorized(request):
+            return error(401, "Internal credentials required", "unauthorized")
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 4096:
+                return error(413, "Change request too large", "request_too_large")
+        try:
+            change = SchedulerChange.model_validate_json(body)
+            return await service.apply_scheduler_profile(change.profile, base_identity=change.base_identity,
+                                                         wait_seconds=change.wait_seconds)
+        except (ValueError, RuntimeError, TimeoutError):
+            status = 503 if service.failed else 409
+            return error(status, "Scheduler change rejected or unavailable", "change_rejected")
 
     @app.post("/v1/chat/completions")
     async def chat(http_request: Request):

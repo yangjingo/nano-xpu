@@ -96,6 +96,15 @@ class NanoEngine:
             raise RuntimeError("engine not initialized")
         return self.llm.apply_worker_atoms(target, base_identity=base_identity, verify=verify)
 
+    def apply_host_atoms(self, target, *, base_identity, verify):
+        return self.llm.apply_host_atoms(target, base_identity=base_identity, verify=verify)
+
+    def apply_scheduler_profile(self, profile, *, base_identity):
+        return self.llm.apply_scheduler_profile(profile, base_identity=base_identity)
+
+    def inspect_atoms(self):
+        return self.llm.inspect_atoms()
+
     def apply_healthy(self):
         return self.llm is not None and self.llm.apply_healthy()
 
