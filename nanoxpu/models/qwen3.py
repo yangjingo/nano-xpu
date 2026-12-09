@@ -143,6 +143,7 @@ class Qwen3DecoderLayer(nn.Module):
             head_dim=getattr(config, 'head_dim', None),
             rope_theta=getattr(config, "rope_theta", 1000000),
             rope_scaling=getattr(config, "rope_scaling", None),
+            attention_ops=attention_ops,
         )
         self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
@@ -173,6 +174,8 @@ class Qwen3Model(nn.Module):
     def __init__(
         self,
         config: Qwen3Config,
+        attention_ops: GQAOps | None = None,
+        ffn_executor: FFNExecutor | None = None,
     ) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
