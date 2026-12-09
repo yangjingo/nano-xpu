@@ -122,3 +122,25 @@ def cuda_execution_plan(enforce_eager=True, world_size=1):
     if world_size > 1:
         return resolve(atoms + (TP_CHANNEL,), ("cuda", "tp"))
     return resolve(atoms, ("cuda",))
+
+
+def host_plan():
+    """Host scope; scheduler and rank-local worker have their own nested plans."""
+    workers = Atom("host_workers", "state", "nanoxpu.engine.process_lifecycle.WorkerProcesses",
+                   ("host.workers@1",), owner="llm-engine",
+                   tests=("tests/engine/test_process_lifecycle.py",),
+                   sources=("nanoxpu/engine/process_lifecycle.py",))
+    runner = Atom("host_runner", "state", "nanoxpu.engine.model_runner.ModelRunner",
+                  ("host.runner@1",), ("host.workers@1",), owner="llm-engine",
+                  tests=("tests/test_host_atoms.py",), sources=("nanoxpu/engine/model_runner.py",))
+    tokenizer = Atom("host_tokenizer", "state", "transformers.AutoTokenizer",
+                     ("host.tokenizer@1",), ("host.runner@1",), owner="llm-engine",
+                     tests=("tests/test_host_atoms.py",))
+    scheduler = Atom("host_scheduler", "logic", "nanoxpu.engine.scheduler.Scheduler",
+                     ("host.scheduler@1",), ("host.runner@1", "host.tokenizer@1"),
+                     tests=("tests/engine",), sources=("nanoxpu/engine/scheduler.py",))
+    step = Atom("host_step", "logic", "nanoxpu.engine.host_step.HostStep",
+                ("host.step@1",), ("host.runner@1", "host.scheduler@1"),
+                tests=("tests/test_host_atoms.py",),
+                sources=("nanoxpu/engine/host_step.py", "nanoxpu/engine/llm_engine.py"))
+    return resolve((workers, runner, tokenizer, scheduler, step))

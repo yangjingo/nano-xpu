@@ -11,6 +11,9 @@ from nanoxpu.engine.sequence import Sequence
 from nanoxpu.engine.scheduler import Scheduler
 from nanoxpu.engine.model_runner import ModelRunner
 from nanoxpu.engine.process_lifecycle import WorkerProcesses
+from nanoxpu.engine.host_step import HostStep
+from nanoxpu.atoms import Bindings, Bound
+from nanoxpu.atom_catalog import host_plan
 
 
 class LLMEngine:
@@ -24,16 +27,45 @@ class LLMEngine:
         self.ps = self.workers.processes
         self.events = []
         ctx = mp.get_context("spawn")
-        try:
+        self._host_started = False
+
+        def start_workers():
             for i in range(1, config.tensor_parallel_size):
                 event = ctx.Event()
                 self.workers.start(ctx.Process(target=ModelRunner, args=(config, i, event)))
                 self.events.append(event)
-            self.model_runner = ModelRunner(config, 0, self.events)
-            self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
-            config.eos = self.tokenizer.eos_token_id
-            self.scheduler = Scheduler(config)
+
+        def stop_workers():
+            self.workers.stop(timeout=5 if self._host_started else 1, graceful=self._host_started)
+
+        def bind_runner(_):
+            runner = ModelRunner(config, 0, self.events)
+            return Bound(runner, lambda: runner.call("exit"))
+
+        def bind_tokenizer(_):
+            return Bound(AutoTokenizer.from_pretrained(config.model, use_fast=True))
+
+        def bind_scheduler(deps):
+            config.eos = deps["host.tokenizer@1"].eos_token_id
+            return Bound(Scheduler(config))
+
+        self.host_atoms = Bindings(host_plan(), {
+            "host_workers": lambda _: Bound(self.workers, stop_workers, start_workers),
+            "host_runner": bind_runner,
+            "host_tokenizer": bind_tokenizer,
+            "host_scheduler": bind_scheduler,
+            "host_step": lambda deps: Bound(HostStep(deps["host.scheduler@1"], deps["host.runner@1"])),
+        })
+        try:
+            self.host_atoms.start()
+            self.model_runner = self.host_atoms.get("host.runner@1")
+            self.tokenizer = self.host_atoms.get("host.tokenizer@1")
+            self.scheduler = self.host_atoms.get("host.scheduler@1")
+            self.host_step = self.host_atoms.get("host.step@1")
+            self._host_started = True
         except BaseException:
+            # Retain original bounded child-process cleanup if runner startup
+            # or a dependent close fails. Do not claim device state is fenced.
             self.workers.stop(timeout=1)
             raise
         self._closed = False
@@ -45,14 +77,16 @@ class LLMEngine:
         self._closed = True
         atexit.unregister(self.exit)
         try:
-            self.model_runner.call("exit")
-            del self.model_runner
+            self.host_atoms.close()
+            self.host_step = None
+            self.model_runner = None
         finally:
-            self.workers.stop(timeout=5, graceful=True)
+            if not self.host_atoms.closed:
+                self.workers.stop(timeout=5, graceful=True)
 
     def inspect_atoms(self):
         """Local rank only; remote ranks are not attested by this snapshot."""
-        return {"scheduler": self.scheduler.runtime_snapshot(),
+        return {"host": self.host_atoms.snapshot(), "scheduler": self.scheduler.runtime_snapshot(),
                 "local_worker": self.model_runner.runtime_snapshot()}
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
@@ -62,12 +96,7 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
-        seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        return outputs, num_tokens
+        return self.host_step.run()
 
     def is_finished(self):
         return self.scheduler.is_finished()
