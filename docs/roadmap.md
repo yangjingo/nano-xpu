@@ -2,7 +2,7 @@
 
 > **面向 Agent 自主开发、持续修改、独立验证与架构演进的轻量级推理运行时。**
 
-项目首要设计目标是 Agent 友好、持续迭代与易用性。第一方核心生产代码不超过 10,000 行是硬约束；当前实际代码量尚未按拟议口径核验。PD、EPD、AFD、跨代际和跨厂商硬件是验证场景。完整提案见 [RFC-0003](rfcs/0003-agent-native-evolution.md)。
+项目首要设计目标是 Agent 友好、持续迭代与易用性。第一方核心生产代码不超过 10,000 行是硬约束；第三阶段 a80a138 静态 CI 按该口径核验为 5,463 行。PD、EPD、AFD、跨代际和跨厂商硬件是验证场景。完整提案见 [RFC-0003](rfcs/0003-agent-native-evolution.md)。
 
 | 优先级 | 设计方向 | 验收依据 |
 | --- | --- | --- |
@@ -13,9 +13,9 @@
 
 核心演进主线：建立代码预算与可观测入口 → 明确组件与状态边界 → 独立评测与优化记录 → 按实测收益引入局部在线变更。架构验证主线保留原有合部 → PD → EPD → AFD 以及同代 → 跨代 → 跨厂商路径；两条主线并行，不改变既有设备 Gate。第三方算子通过固定版本 Vendor 库引入，第一方适配胶水仍计入预算。
 
-### Atom Core 第一阶段（部分实现）
+### Atom Core 第三阶段（现有组件组合与变更事务）
 
-现有 Host、Scheduler、CUDA Worker 与注入式 PD Stage 已有实际 Atom 组合，包含逻辑/状态/Artifact、源文件影响分析、运行时自省及受限空 Scheduler 策略重绑定。详见 [RFC-0003 §4.8](rfcs/0003-agent-native-evolution.md)。8f7b5e9 Static/325 项 CPU 通过；Host 提交需重新验证。完整 A0 尚未通过，原设备 Gate 不变。
+现有 Host、Scheduler、CUDA Worker、注入式 PD Stage、架构拓扑、控制面、HTTP 前端及节点命令均已接入 Atom 组合。共享 owner-local 事务支持受影响依赖重建与失败恢复；可信 Provider 可由配置选择。`nano-xpu inspect inventory` 审计源码边界。详见 [RFC-0003 §4.9](rfcs/0003-agent-native-evolution.md)。最新 CI、真实设备与跨 Rank 事务仍是验收门槛，完整 A0 未通过。
 
 ### 原子化底座之后的两项组合验证（设计草案）
 

@@ -172,3 +172,7 @@ core inference engine goes to the nano-vllm project.
 ## License
 
 [MIT](LICENSE)
+
+### Atom architecture audit
+
+`nano-xpu inspect inventory` classifies every package Python source into declared atom ownership or a stable framework/contract boundary. It fails on unclassified, stale or overlapping paths. This is not device or hot-reload acceptance. The shared owner-local transaction requires verified quiescence; full distributed apply remains gated. See [RFC-0003 §4.9](docs/rfcs/0003-agent-native-evolution.md).

@@ -1,8 +1,8 @@
 # RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
 
 - 方案状态：草案，待评审。
-- 实施状态：现有主执行链已实现 Host/Scheduler/CUDA Worker/注入式 PD Stage 的组件组合，新增空 Scheduler 纯策略重绑定、实例自省及离线 Manifest；完整 A0 和通用 RSI 未完成。
-- 验证状态：8f7b5e9 的 Static/325 项 CPU 通过，Host 提交 f85e9ec 需新 CI；局部真实 Torch CPU 数值对照 8 项通过；GPU/TP/PD 与 Agent 对照实验未验收。
+- 实施状态：现有推理链、架构、控制、前端及节点命令已接入原子组合；共享 owner-local 变更事务与可信 Provider 选择已实现，完整 RSI/设备验收未完成。
+- 验证状态：第三阶段固定提交与 CI 证据见 §4.9；最新提交须重新验收，完整 A0 未通过。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-07 / 2026-12-09。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
@@ -240,6 +240,55 @@ atoms:
 
 完整 Gate A0 未关闭：真实 CUDA/Qwen、TP、Graph、生产 PD/NIXL，配置驱动的通用 provider 装载、Vendor 实际版本锁、独立 Agent 对照实验仍需执行。最小 Scheduler RSI 已具备真实状态复用路径，但完整 RSInfer 的 runtime code reload、epoch、分布式事务、Graph 在线重录、commit/recovery 尚未实现；不得将本轮称为完整 RSI 或宣称 GPU/NPU、Mooncake、MFlashKV、DeepInfer 新算子已可用。
 
+### 4.9 Third-stage cross-plane atomization and acceptance (2026-12-09)
+
+The scope is the existing first-party runtime, not the unimplemented vendor roadmap. Every
+Python source is classified by `nano-xpu inspect inventory`: 78 files, 55 atom-owned
+sources and 23 stable framework/contract/entry sources, with no unclassified, stale or
+overlapping entries (repository tree audit). This measures source ownership, not semantic
+completeness, independently swappable code, or device readiness. Stable framework changes
+require restart; the lifecycle kernel must not replace itself.
+
+| Commit | Actual change |
+| --- | --- |
+| 3037a47 | Shared owner-local empty-runtime transaction: dependency closure, verification, rollback, instance identity |
+| f5459c4 | Scheduler uses shared transaction, retains unaffected state |
+| df2c05f | Trusted provider registry used by host, scheduler, worker and stage |
+| 444b903 | Architecture topology and external router adapters |
+| 91a178c | Control ledger, RPC transport, readiness and controller |
+| 44ddb0c | Frontend admission, request codec and engine-thread lifecycle |
+| 124da81 | Deployment-configured scheduler profile selection (fcfs/greedy) |
+| 20defae | Worker warmup and step use explicit provider dependencies |
+| 408dac0 | Bound launch planner and updated dependency regression |
+| a80a138 | PD destination quarantine state and fencing |
+| 5979036 | Host forwards trusted worker manifest/provider selection |
+| 8fc91dc | Node command dispatch uses bound providers |
+| 87f27a9 | Source-boundary inventory and regression guard |
+| 6cbc604 | Verified-process shutdown exit-race handling |
+
+`Bindings.apply` accepts trusted replacement factories only, requires a positive
+quiescence proof and candidate verification, and unloads affected atoms in reverse
+dependency order. Unaffected state survives; affected state requires explicit empty
+rebuild authorization. Rollback reconstructs old affected atoms, not arbitrary mutable
+state. Failed fencing or rollback leaves the runtime unavailable. Scheduler now uses this
+shared path. No source-file dynamic import, all-rank commit barrier, or automatic GPU
+quiescence is implied. Host and worker startup can select trusted registered providers;
+the external router binary remains external. Node RPC scope does not own detached
+processes; the stable supervisor and ledger retain ownership.
+
+Evidence at `a80a138`: static passed, 5,463 nonblank first-party lines under the 10K
+budget, 342 CPU tests passed without errors/skips. [CPU log](https://github.com/yangjingo/nano-xpu/actions/runs/48300387231/job/148291080846).
+At `8fc91dc`, CPU had 342 passed and one failure in process shutdown; the exit-race
+guard and regression were added in `6cbc604`. Latest-head CI must pass before acceptance.
+Superseding pushes can cancel older integration jobs. Current development environment
+could not clone GitHub directly, so full checkout regression is via GitHub CPU CI.
+
+**Open acceptance gates:** full latest-head integration, real CUDA Qwen/TP/graph and PD
+transport, general runtime provider replacement across worker/host/frontend scopes,
+distributed transaction and recovery, device-native dependency lock/provenance, and
+production Agent efficiency benchmark. RFC-0004/0005 new hardware/vendor integration
+remains future work. Do not mark A0 or full RSInfer parity complete based on source coverage.
+
 ## 5. 备选方案与取舍
 
 | 方案 | 收益 | 代价与决定 |
@@ -289,7 +338,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审。组件改造与验收边界见 §4.7–4.8，当前 CI 结果按固定 commit 记录；真实 GPU/TP/PD 与完整 A0 未通过。八张 SVG 为技术说明，浏览器视觉验收待完成。原 RFC-0001/0002 设备门槛不变。
+方案待评审。组件改造与验收边界见 §4.7–4.9；真实 GPU/TP/PD、跨 Rank 事务与完整 A0 未通过，原设备门槛不变。
 
 ## 10. 参考资料
 

@@ -186,3 +186,7 @@ The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [s
 - [8f7b5e9](https://github.com/yangjingo/nano-xpu/commit/8f7b5e96769148849912f57902b43349ea60626e): [static](https://github.com/yangjingo/nano-xpu/actions/runs/48245878637/job/148104268823) passed, **4,962** nonblank production/build/config lines; [CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48245878637/job/148104268571) **325 passed**, no failures/errors/skips. Full integration is separate; newer commits require fresh CI.
 - Local CPU: PyTorch 2.10.0+cpu, FP32/BF16 x SiLU/Mul, RMSNorm, Add-RMSNorm/residual, RoPE: 8 checks passed on synchronized copies of the vendor code after the FP32 residual alias fix. The script is tests/manual/pointwise_cpu.py. Local container cannot clone GitHub due to DNS; no claim of complete local checkout regression.
 - Host composition f85e9ec adds actual host binding and CPU fake runner regression. Latest CI must be checked independently; production CUDA/NPU, TP/Graph, PD/NIXL and full A0 remain open.
+
+## 2026-12-09 第三阶段 Atom Core
+
+固定提交 `a80a138`：342 CPU passed，0 failure/error/skip；static 通过，5,463 行。`8fc91dc`：342 passed，1 failed（进程退出竞争）；`6cbc604` 新增退出竞争保护与回归测试。完整最新提交的 CI 尚需通过；旧 integration 被后续提交取消不能算通过。源码归属审计见 `nano-xpu inspect inventory`。不代表真实 CUDA/TP/Graph/PD 或全局 RSI 事务验收。
