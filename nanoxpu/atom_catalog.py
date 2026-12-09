@@ -144,3 +144,17 @@ def host_plan():
                 tests=("tests/test_host_atoms.py",),
                 sources=("nanoxpu/engine/host_step.py", "nanoxpu/engine/llm_engine.py"))
     return resolve((workers, runner, tokenizer, scheduler, step))
+
+
+def topology_plan(mode):
+    implementations = {"colocated": "ColocatedTopology", "disaggregated": "PDTopology"}
+    if mode not in implementations:
+        raise ValueError("unsupported architecture topology")
+    topology = Atom("topology", "logic", "nanoxpu.deployment.topology." + implementations[mode],
+                    ("architecture.topology@1",), tests=("tests/deployment/test_planner.py",),
+                    sources=("nanoxpu/deployment/topology.py",))
+    router = Atom("router_adapter", "logic", "nanoxpu.deployment.router.RouterAdapter",
+                  ("router.adapter@1",), ("architecture.topology@1",),
+                  tests=("tests/deployment/test_controller.py",),
+                  sources=("nanoxpu/deployment/router.py",))
+    return resolve((topology, router))

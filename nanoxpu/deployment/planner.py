@@ -5,6 +5,7 @@ import re
 from dataclasses import asdict, dataclass
 
 from nanoxpu.deployment.schema import ClusterConfig, RuntimeProfile, load_config
+from nanoxpu.deployment.composition import bind_topology
 
 
 def digest(value) -> str:
@@ -88,17 +89,11 @@ def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
                                   argv, {"CUDA_VISIBLE_DEVICES": ",".join(map(str, node.gpus))},
                                   profile.runtime.workdir, http_port, distributed_port, kv_port,
                                   node.gpus, instance_id))
-    argv = [profile.router.executable, "--host", "0.0.0.0", "--port", str(profile.router.port),
-            "--policy", profile.router.policy, "--health-check-endpoint", "/ready", "--disable-retries",
-            "--request-timeout-secs", str(profile.timeouts.request_seconds),
-            "--worker-startup-timeout-secs", str(profile.timeouts.startup_seconds)]
-    if config.mode == "colocated":
-        argv += ["--worker-urls", *[worker.url for worker in workers]]
-    else:
-        argv += ["--vllm-pd-disaggregation", "--kv-connector", "nixl"]
-        # --prefill / --decode are repeatable in the upstream launcher contract.
-        for worker in workers:
-            argv += ["--" + worker.role, worker.url]
+    composition = bind_topology(config.mode)
+    try:
+        argv = composition.get("router.adapter@1").argv(profile, workers)
+    finally:
+        composition.close()
     router = LaunchSpec("router", "router", config.router.ip, config.router.advertise_ip or config.router.ip,
                         argv, {}, profile.runtime.workdir, profile.router.port, None, None, [], cluster_id + "-router")
     unresolved = []

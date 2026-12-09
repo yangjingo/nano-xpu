@@ -8,6 +8,7 @@ import uuid
 import httpx
 
 from nanoxpu.deployment.planner import LaunchPlan, LaunchSpec
+from nanoxpu.deployment.composition import bind_topology
 from nanoxpu.deployment.schema import RuntimeProfile
 from nanoxpu.deployment.ssh import SSHExecutor
 from nanoxpu.deployment.state import atomic_json, file_lock, read_json, safe_name, state_root
@@ -27,10 +28,16 @@ class Controller:
         self.executor = executor or SSHExecutor(plan.profile)
         self.http = http or httpx.Client(timeout=3, trust_env=False)
         self.owns_http = http is None
+        self.architecture_atoms = bind_topology(plan.mode)
+        self.topology = self.architecture_atoms.get("architecture.topology@1")
+        self.router_adapter = self.architecture_atoms.get("router.adapter@1")
 
     def close(self):
-        if self.owns_http:
-            self.http.close()
+        try:
+            if self.owns_http:
+                self.http.close()
+        finally:
+            self.architecture_atoms.close()
 
     @classmethod
     def load(cls, name, *, root=None, **kwargs):
@@ -60,9 +67,7 @@ class Controller:
     def router_ready(self, spec):
         self.get(spec, "/health")
         workers = self.get(spec, "/workers").json().get("workers", [])
-        expected = {(worker.url, "regular" if worker.role == "colocated" else worker.role) for worker in self.plan.workers}
-        observed = {(worker.get("url"), worker.get("worker_type")) for worker in workers if worker.get("is_healthy") is True}
-        if observed != expected or len(workers) != len(expected):
+        if not self.router_adapter.pool_ready(self.plan.workers, workers):
             raise DeploymentError("router worker pool is incomplete or unhealthy")
 
     def wait_ready(self, spec, token, generation, fingerprints):
@@ -203,8 +208,7 @@ class Controller:
     def _down(self, record):
         record["phase"] = "STOPPING"
         atomic_json(self.path, record)
-        order = {"router": 0, "decode": 1, "colocated": 1, "prefill": 2}
-        for entry in sorted(record["roles"], key=lambda item: order[item["spec"]["role"]]):
+        for entry in sorted(record["roles"], key=lambda item: self.topology.shutdown_order(item["spec"]["role"])):
             if entry["phase"] == "STOPPED":
                 continue
             spec = LaunchSpec(**entry["spec"])
