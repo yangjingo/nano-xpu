@@ -95,9 +95,13 @@ See `bench.py` for the benchmark script.
 nano-xpu inspect atoms
 ```
 
-This CPU-safe command reports the built-in scheduler, CUDA lifecycle, eager
-and graph execution composition plans, identity and source provenance. See
-[RFC-0003 §4.7](docs/rfcs/0003-agent-native-evolution.md) for component commits. It is not a device
+This CPU-safe command reports the built-in host, scheduler, CUDA eager, graph
+and TP execution composition plans, identity and source provenance. Use
+`nano-xpu inspect manifest PLAN.json --base BASE.json --changed-file PATH`
+for offline source-aware change analysis. The local `LLM.inspect_atoms()`
+method reports actual host/scheduler/local-worker binding states. See
+[RFC-0003 §4.8](docs/rfcs/0003-agent-native-evolution.md) for component commits
+and restricted empty-scheduler policy rebinding. It is not a device
 readiness check or a claim that all runtime components are replaceable.
 
 ## Roadmap

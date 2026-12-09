@@ -1,8 +1,8 @@
 # RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
 
 - 方案状态：草案，待评审。
-- 实施状态：部分实现。最小 Atom Core、Prefill Policy、CUDA GQA/FFN、模型权重、物理 KV、Sampler、Graph、Step 和注入式 StageEngine Transfer/Lease 已接入；完整硬件/模型和在线演进未完成；原 PD 合同不变。
-- 验证状态：此前 401147b 的 static/287 项 CPU 通过；本轮组件改造需重新运行 CI，真实 CUDA/PD、完整 A0 与 Agent 对照实验未验收。
+- 实施状态：现有主执行链已实现 Host/Scheduler/CUDA Worker/注入式 PD Stage 的组件组合，新增空 Scheduler 纯策略重绑定、实例自省及离线 Manifest；完整 A0 和通用 RSI 未完成。
+- 验证状态：8f7b5e9 的 Static/325 项 CPU 通过，Host 提交 f85e9ec 需新 CI；局部真实 Torch CPU 数值对照 8 项通过；GPU/TP/PD 与 Agent 对照实验未验收。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-07 / 2026-12-09。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
@@ -193,6 +193,53 @@ atoms:
 
 **本轮不宣称全部 A0 通过。** GPU/TP 设备回归、真实 PD/NIXL、其他算子/设备操作（Linear、Norm、RoPE、collective、memory/stream/event）、通用 Vendor 版本锁和完整 Agent benchmark 仍待完成。未实施热更新、跨厂商、Mooncake/MFlashKV 或 DeepInfer 新算子接入；后续必须沿 RFC-0004/0005 的设备门槛推进。
 
+### 4.8 第二阶段：完整现有主执行链的原子边界与最小 RSI 策略变更（2026-12-09）
+
+本轮目标是继续原子化已有 Qwen3/CUDA、Scheduler、注入式 PD Stage 和 Host 编排，不将尚不存在的 NPU、生产 NIXL、EPD/AFD 等新能力冒充本轮实现。
+
+![Current host, scheduler, worker and stage atom scopes](images/agent-native-runtime-scopes.svg)
+
+**Figure 8: Runtime composition scopes.** Host、Scheduler、rank-local CUDA Worker 与注入式 PD Stage 都使用同一 Bindings/Plan 机制。控制面 Router/部署 Planner 仍是外部编排边界，不是每个请求都经过 Atom Registry。图示是已有源码分组，不表示所有设备已验证。
+
+| 作用域 | 真实绑定组件 | 尚未覆盖的范围 |
+| --- | --- | --- |
+| Host | WorkerProcesses、ModelRunner、Tokenizer、Scheduler、HostStep | Router 与部署控制流程仍为独立外部控制组件；跨 Rank 的实时自省与事务未实现。 |
+| Scheduler | BlockManager、RequestState、Prefill、Decode/Preemption、Scheduler | 局部纯策略变更可在 owner-local 空状态应用；未开放生产 HTTP Apply。 |
+| CUDA Worker | CUDAPlatform、CUDADeviceOps、GQA、Dense/Embedding、Collective、Pointwise、LocalFFN、ModelWeights、ModelExecution、Sampler、BatchBuilder、PhysicalKV、可选 Graph、Step、可选 TPChannel | CUDA/TP/Graph 真实设备尚未验证；其它设备、算子和模型未适配。 |
+| PD Stage | StageModel、Scheduler、Transfer、LeaseTable | 当前仍为注入式实现及 CPU 测试；生产 NIXL/Mooncake 不可用。 |
+
+**关键依赖变化：** ModelWeights 是模型结构及参数 State，只依赖 Platform/Device；ModelExecution 负责注入 GQA、FFN、Dense、Collective、Pointwise。GQA vendor 实现变更只会沿 Logic 依赖影响 ModelExecution、PhysicalKV（容量测量依赖 warmup）、Graph 和 Step，不再直接标记权重状态失效。权重仍由 PyTorch 模型模块承载，尚未实现完全独立的裸 Tensor Store，也没有在线保留权重的实际事务。PhysicalKV 的兼容容量、缓存内容与旧 Graph 地址仍必须重新验证，不能凭相同 shape 假定可复用。
+
+**受限 RSI 变更：** `Scheduler.apply_policies()` 只接受纯 Prefill/Decode providers，检查旧 plan identity、空队列、无活动 block、owner thread、正向 quiescence 回调与 verifier 回调。通过后重绑定，复用 RequestState 与 BlockManager 对象，清除 idle prefix；验证/安全点失败时旧组合继续保留。它是同步的 owner-local API，外部调用者负责关闭真实请求入口、设备 quiescence 和独立验证，不支持任意模块热加载或跨 Rank Apply。通用 `change_plan` 仍保守返回 cold_restart，且不声称实时状态保留。
+
+**Manifest / Inspect：** `nano-xpu inspect atoms` 输出 Host、Scheduler、CUDA eager/Graph/TP 的静态计划；`LLM.inspect_atoms()` 返回 Host、Scheduler 与 local rank 的实际 Bindings 状态；注入式 StageEngine 提供 owner-local runtime_snapshot。JSON manifest 可以离线加载、解析和对照，但不从 manifest 动态 import 或执行任意实现。changed-file 依据声明的 sources 推导影响范围；未映射的文件按全图影响处理。依赖声明与 source revision 仍需要可信构建和独立验收，非自动全量 import 依赖追踪。
+
+### 组件提交记录（第二阶段）
+
+| Commit | 组件 | 实现 |
+| --- | --- | --- |
+| [06ef523](https://github.com/yangjingo/nano-xpu/commit/06ef523) | Dense / TP Collective | Linear、Embedding、TP reduce/gather 的版本化实现接口；保留 shard 权重布局。 |
+| [abceee9](https://github.com/yangjingo/nano-xpu/commit/abceee9) | Pointwise | RMSNorm、RoPE、SiLU/Mul 的独立执行供应者。 |
+| [e97dc73](https://github.com/yangjingo/nano-xpu/commit/e97dc73) | Numerical fix | FP32 residual 独立拷贝；新增实际 Torch CPU 手工对照脚本。 |
+| [a57ebd6](https://github.com/yangjingo/nano-xpu/commit/a57ebd6) | Scheduler | 请求队列 State、Decode/Preemption Policy；默认 FCFS 保持。 |
+| [3df9d71](https://github.com/yangjingo/nano-xpu/commit/3df9d71) | Model execution | ModelWeights 不再依赖 GQA/FFN/算子 Logic；独立 ModelExecution 绑定。 |
+| [b62ea74](https://github.com/yangjingo/nano-xpu/commit/b62ea74) | Device | 内存统计/分配、H2D、同步、Stream/Event 与 Graph 设备契约。 |
+| [8d19f0f](https://github.com/yangjingo/nano-xpu/commit/8d19f0f) | Batch | 从 ModelRunner 提取 BatchBuilder，按计划绑定。 |
+| [503666d](https://github.com/yangjingo/nano-xpu/commit/503666d) | Introspection | Owner-local Bindings 实例、生命周期和 plan identity。 |
+| [60f225f](https://github.com/yangjingo/nano-xpu/commit/60f225f) | Restricted RSI | 空 Scheduler 的受限纯策略重绑定，保留 BlockManager/RequestState；清除 idle prefix。 |
+| [57a60f2](https://github.com/yangjingo/nano-xpu/commit/57a60f2) | RoPE state | 单模型共享、跨模型隔离，去除全局缓存。 |
+| [e8dbd1f](https://github.com/yangjingo/nano-xpu/commit/e8dbd1f) | TP IPC | 按 world_size 组装 TPChannel State；关闭及大小检查。 |
+| [8f7b5e9](https://github.com/yangjingo/nano-xpu/commit/8f7b5e9) | Manifest | 严格 JSON 解析、changed-file 影响传播；未知文件保守重启。 |
+| [f85e9ec](https://github.com/yangjingo/nano-xpu/commit/f85e9ec) | Host | Worker Group、Local Runner、Tokenizer、Scheduler、HostStep 的真实组合。 |
+
+### CPU 验收与剩余 Gate
+
+代码提交 [8f7b5e9](https://github.com/yangjingo/nano-xpu/commit/8f7b5e96769148849912f57902b43349ea60626e) 的 [static](https://github.com/yangjingo/nano-xpu/actions/runs/48245878637/job/148104268823) 与 [CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48245878637/job/148104268571) 已通过：4,962 行非空第一方生产/构建配置行，325 项 CPU 测试通过，无失败/错误/跳过。Host 提交后需新 CI，不能以旧结果代替。
+
+本轮执行环境实际使用 PyTorch 2.10.0 CPU，在同步复制的 vendor pointwise 源码上对 FP32/BF16 的 SiLU/Mul、RMSNorm、Add-RMSNorm（含 residual）、RoPE 做数值对照，修复原 FP32 residual 别名后共 8 项通过。独立脚本：`tests/manual/pointwise_cpu.py`。环境 DNS 无法直接 clone GitHub，因此完整仓库回归采用远程 CPU CI；该局部 CPU 数值对照不是完整模型或设备验收。
+
+完整 Gate A0 未关闭：真实 CUDA/Qwen、TP、Graph、生产 PD/NIXL，配置驱动的通用 provider 装载、Vendor 实际版本锁、独立 Agent 对照实验仍需执行。最小 Scheduler RSI 已具备真实状态复用路径，但完整 RSInfer 的 runtime code reload、epoch、分布式事务、Graph 在线重录、commit/recovery 尚未实现；不得将本轮称为完整 RSI 或宣称 GPU/NPU、Mooncake、MFlashKV、DeepInfer 新算子已可用。
+
 ## 5. 备选方案与取舍
 
 | 方案 | 收益 | 代价与决定 |
@@ -242,7 +289,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审；组件实现和测试见 §4.7，旧提交的 CPU/static 证据见 §4.6，最新修订需重新验收；GPU/NPU 与 Agent benchmark 未执行，完整 A0 未通过。新增七张可编辑 SVG 示意图，与 Synapse 图稿共用设计语义；已检查相对引用及 SVG 结构，实际浏览器渲染与窄屏视觉验收待完成。先确认统计与边界，再拆分实现 PR。既有 RFC 设备 Gate 不变。
+方案待评审。组件改造与验收边界见 §4.7–4.8，当前 CI 结果按固定 commit 记录；真实 GPU/TP/PD 与完整 A0 未通过。八张 SVG 为技术说明，浏览器视觉验收待完成。原 RFC-0001/0002 设备门槛不变。
 
 ## 10. 参考资料
 

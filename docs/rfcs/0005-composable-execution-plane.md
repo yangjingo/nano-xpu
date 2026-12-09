@@ -1,7 +1,7 @@
 # RFC-0005：基于 Atom Core 组装 GPU/NPU 高性能 Execution Plane
 
 - 方案状态：草案，待评审。
-- 实施状态：新增 Vendor 算子未实现。RFC-0003 已部分落地 CUDA GQA、FFN、ModelWeights、PagedKVPool、Sampler、Graph 和 Step 组合；A0 仍未通过，DeepInfer GPU/NPU 算子尚未接入。
+- 实施状态：新增 Vendor 算子未实现。RFC-0003 已实现现有 GQA、Dense、Pointwise、Collective、FFN、ModelWeights/ModelExecution、Device、Batch、Sampler、Graph 与 Step 的原子组合；A0 仍未通过，DeepInfer GPU/NPU 算子尚未接入。
 - 验证状态：源码证据已阅读；未执行实现、CI、真实设备与 Agent 对照实验。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-08。

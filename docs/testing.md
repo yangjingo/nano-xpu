@@ -179,3 +179,10 @@ P/D controller 正向用例在测试内部注入 `cpu-test` 期望能力，与 w
 ## Atom Core component refactor (2026-12-09)
 
 The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [static](https://github.com/yangjingo/nano-xpu/actions/runs/48215462572/job/148002194037) (4,244 nonblank lines) and [CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48215462572/job/148002194717) (287 passed). Subsequent component changes invalidate that evidence for the new head. Follow [PR #8 checks](https://github.com/yangjingo/nano-xpu/pull/8/checks) for fresh results. Component tests cover injected startup/close, operator wiring, physical KV views, graph invalidation and step control. No real GPU/NPU or production PD acceptance has been performed. Full A0 remains open.
+
+
+## Atom Core second-stage verification (2026-12-09)
+
+- [8f7b5e9](https://github.com/yangjingo/nano-xpu/commit/8f7b5e96769148849912f57902b43349ea60626e): [static](https://github.com/yangjingo/nano-xpu/actions/runs/48245878637/job/148104268823) passed, **4,962** nonblank production/build/config lines; [CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48245878637/job/148104268571) **325 passed**, no failures/errors/skips. Full integration is separate; newer commits require fresh CI.
+- Local CPU: PyTorch 2.10.0+cpu, FP32/BF16 x SiLU/Mul, RMSNorm, Add-RMSNorm/residual, RoPE: 8 checks passed on synchronized copies of the vendor code after the FP32 residual alias fix. The script is tests/manual/pointwise_cpu.py. Local container cannot clone GitHub due to DNS; no claim of complete local checkout regression.
+- Host composition f85e9ec adds actual host binding and CPU fake runner regression. Latest CI must be checked independently; production CUDA/NPU, TP/Graph, PD/NIXL and full A0 remain open.

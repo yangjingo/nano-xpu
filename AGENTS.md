@@ -23,3 +23,5 @@ and PD acceptance gates.
   release on timeout. Do not weaken tests to promote a candidate.
 
 For component changes, keep one focused commit per atom or coupled contract boundary, including tests. See RFC-0003 §4.7 for the current implemented composition. A failed startup must not release a provider while a dependent cannot fence. Do not conflate CPU fake tests with actual device validation.
+
+The current plans cover Host, Scheduler, CUDA worker and injected PD Stage. See RFC-0003 §4.8. Use explicit source declarations, preserve the 10K budget, and never treat a declared plan as a live device snapshot. Only the restricted owner-local pure scheduler policy change may reuse state; it requires an empty healthy scheduler, verified quiescence and independent acceptance. All other changes default to cold restart. Production HTTP/distributed Apply is not available.

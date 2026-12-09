@@ -15,7 +15,7 @@
 
 ### Atom Core 第一阶段（部分实现）
 
-先统一 Control / Architecture / Shared Atom Core / Execution / Data / Platform 的职责，再完成 [RFC-0003 §4.6](rfcs/0003-agent-native-evolution.md) 的可执行切片。Scheduler Prefill Policy、BlockManager、CUDA 生命周期、GQA/FFN、权重、物理 KV、Sampler、Graph、Step 和注入式 StageEngine 已采用 Atom 契约；`nano-xpu inspect atoms` 可读取组合，static CI 已加入 10K 代码预算门禁。首版 static/CPU 通过，后续修订需重新验证；完整 A0 尚未通过，原设备 Gate 不变。
+现有 Host、Scheduler、CUDA Worker 与注入式 PD Stage 已有实际 Atom 组合，包含逻辑/状态/Artifact、源文件影响分析、运行时自省及受限空 Scheduler 策略重绑定。详见 [RFC-0003 §4.8](rfcs/0003-agent-native-evolution.md)。8f7b5e9 Static/325 项 CPU 通过；Host 提交需重新验证。完整 A0 尚未通过，原设备 Gate 不变。
 
 ### 原子化底座之后的两项组合验证（设计草案）
 
