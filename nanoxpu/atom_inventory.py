@@ -24,6 +24,7 @@ STABLE_SOURCES = {
     "nanoxpu/source_snapshot.py": "trusted content-addressed source loader",
     "nanoxpu/repository_snapshot.py": "immutable Git repository snapshot loader",
     "nanoxpu/repository_impact.py": "cross-scope source impact analysis",
+    "nanoxpu/repository_candidate.py": "independent repository CPU validation",
     "nanoxpu/config.py": "configuration contract",
     "nanoxpu/runtime_identity.py": "runtime provenance",
     "nanoxpu/sampling_params.py": "request value contract",
