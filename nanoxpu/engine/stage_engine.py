@@ -82,7 +82,8 @@ class StageEngine:
             self.scheduler = Scheduler(SimpleNamespace(
                 max_num_seqs=1, max_num_batched_tokens=self.config.max_num_batched_tokens,
                 eos=model.eos, kvcache_block_size=model.layout.block_size,
-                num_kvcache_blocks=model.num_blocks))
+                num_kvcache_blocks=model.num_blocks,
+                scheduler_policy=self.config.scheduler_policy))
             return Bound(self.scheduler)
 
         def bind_lease(_):

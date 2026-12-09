@@ -25,10 +25,13 @@ class Config:
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
+    scheduler_policy: str = "fcfs"
 
     def __post_init__(self):
         from transformers import AutoConfig
 
+        if self.scheduler_policy not in ("fcfs", "greedy"):
+            raise ValueError("unknown scheduler profile")
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8

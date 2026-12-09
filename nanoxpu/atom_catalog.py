@@ -6,6 +6,7 @@ BLOCKS = Atom("blocks", "state", "nanoxpu.engine.block_manager.BlockManager",
               ("kv.blocks@1",), owner="scheduler", tests=("tests/engine",), sources=("nanoxpu/engine/block_manager.py",))
 PREFILL = Atom("prefill", "logic", "nanoxpu.engine.policy.FCFSPrefill",
                ("sched.prefill@1",), tests=("tests/engine",), sources=("nanoxpu/engine/policy.py",))
+GREEDY_PREFILL = replace(PREFILL, impl="nanoxpu.engine.policy.GreedyPrefill")
 REQUESTS = Atom("requests", "state", "nanoxpu.engine.request_state.RequestState",
                 ("sched.requests@1",), owner="scheduler", tests=("tests/engine",), sources=("nanoxpu/engine/request_state.py", "nanoxpu/engine/sequence.py"))
 DECODE = Atom("decode", "logic", "nanoxpu.engine.policy.FCFSDecode",
@@ -16,6 +17,13 @@ SCHEDULER = Atom("scheduler", "logic", "nanoxpu.engine.scheduler.Scheduler",
 
 def scheduler_plan(policy=PREFILL, decode=DECODE):
     return resolve((BLOCKS, policy, REQUESTS, decode, SCHEDULER))
+
+
+def scheduler_profile_plan(name="fcfs"):
+    profiles = {"fcfs": PREFILL, "greedy": GREEDY_PREFILL}
+    if name not in profiles:
+        raise ValueError("unknown scheduler profile")
+    return scheduler_plan(profiles[name])
 
 
 CUDA_PLATFORM = Atom("cuda_platform", "state", "nanoxpu.platform.CUDAPlatform",

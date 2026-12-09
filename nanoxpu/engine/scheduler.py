@@ -2,11 +2,11 @@ from nanoxpu.config import Config
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.engine.block_manager import BlockManager
 from nanoxpu.engine.policy import (FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission,
-                                   DecodePolicy, FCFSDecode, checked_selection)
+                                   DecodePolicy, FCFSDecode, checked_selection, GreedyPrefill)
 from nanoxpu.engine.request_state import RequestState
 from nanoxpu.atoms import Bound, change_plan
-from nanoxpu.atom_registry import bind_registered
-from nanoxpu.atom_catalog import BLOCKS, PREFILL, REQUESTS, DECODE, scheduler_plan
+from nanoxpu.atom_registry import bind_registered, Provider
+from nanoxpu.atom_catalog import BLOCKS, PREFILL, REQUESTS, DECODE, GREEDY_PREFILL, scheduler_plan, scheduler_profile_plan
 
 
 class Scheduler:
@@ -25,15 +25,23 @@ class Scheduler:
             raise ValueError("custom decode policy requires its own atom identity and implementation")
         if decode_atom.kind != "logic" or decode_atom.provides != ("sched.decode@1",) or decode_atom.requires:
             raise ValueError("expected pure sched.decode@1 logic atom")
-        self.atom_plan = scheduler_plan(policy_atom, decode_atom)
+        default = scheduler_plan(policy_atom, decode_atom)
+        profile = getattr(config, "scheduler_policy", "fcfs")
+        if profile != "fcfs" and (prefill_policy is not None or decode_policy is not None):
+            raise ValueError("named scheduler profile conflicts with explicit policy providers")
+        selected = default if profile == "fcfs" else scheduler_profile_plan(profile)
+        alternatives = () if prefill_policy is not None else (
+            Provider(GREEDY_PREFILL, lambda _: Bound(GreedyPrefill())),
+        )
         # The scheduler remains the owner; bind once, not in the hot path.
-        atoms = bind_registered(self.atom_plan, {
+        atoms = bind_registered(default, {
             BLOCKS.id: lambda _: Bound(BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)),
             policy_atom.id: lambda _: Bound(FCFSPrefill() if prefill_policy is None else prefill_policy),
             REQUESTS.id: lambda _: Bound(RequestState()),
             decode_atom.id: lambda _: Bound(FCFSDecode() if decode_policy is None else decode_policy),
             "scheduler": lambda _: Bound(self),
-        }).start()
+        }, selected=selected, alternatives=alternatives).start()
+        self.atom_plan = atoms.plan
         self.atoms = atoms
         self.block_manager = atoms.get("kv.blocks@1")
         self.prefill_policy = atoms.get("sched.prefill@1")

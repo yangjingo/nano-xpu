@@ -173,3 +173,9 @@ def test_malformed_unsafe_and_boolean_version_yaml_rejected(tmp_path, text):
     source.write_text(text, encoding="utf-8")
     with pytest.raises(ValueError):
         load_config(source)
+
+
+def test_scheduler_profile_reaches_worker_command(inputs):
+    inputs[1]["engine"]["scheduler_policy"] = "greedy"
+    result = make_plan(inputs)
+    assert all(worker.argv[worker.argv.index("--scheduler-policy") + 1] == "greedy" for worker in result.workers)

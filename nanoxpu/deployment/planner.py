@@ -78,6 +78,8 @@ def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
                 "--port", str(http_port), "--distributed-port", str(distributed_port),
                 "--tensor-parallel-size", str(len(node.gpus))]
         for key, value in profile.engine.model_dump().items():
+            if key == "scheduler_policy" and value == "fcfs":
+                continue  # Preserve the default worker command for older profiles.
             if isinstance(value, bool):
                 if value:
                     argv.append("--" + key.replace("_", "-"))

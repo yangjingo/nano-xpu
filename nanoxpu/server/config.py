@@ -26,8 +26,11 @@ class ServerConfig:
     kv_connector: str | None = None
     cluster_id: str | None = None
     prefill_peers: tuple[str, ...] = ()
+    scheduler_policy: str = "fcfs"
 
     def __post_init__(self):
+        if self.scheduler_policy not in ("fcfs", "greedy"):
+            raise ValueError("unknown scheduler profile")
         shared_memory_name(self.instance_id, self.engine_generation)
         if self.cluster_id is not None:
             shared_memory_name(self.cluster_id, self.engine_generation)

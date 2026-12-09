@@ -21,6 +21,12 @@ class FCFSPrefill:
         return min(snapshot.tokens, snapshot.remaining)
 
 
+class GreedyPrefill:
+    """Fill the remaining token budget; the scheduler owns chunk/queue updates."""
+    def admit(self, snapshot: PrefillSnapshot) -> int:
+        return min(snapshot.tokens, snapshot.remaining)
+
+
 def checked_admission(policy: PrefillPolicy, snapshot: PrefillSnapshot) -> int:
     if snapshot.tokens <= 0 or snapshot.remaining <= 0 or snapshot.already_scheduled < 0:
         raise ValueError("invalid prefill snapshot")

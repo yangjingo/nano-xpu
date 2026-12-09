@@ -63,6 +63,7 @@ class NanoEngine:
             max_num_seqs=config.max_num_seqs,
             gpu_memory_utilization=config.gpu_memory_utilization,
             enforce_eager=config.enforce_eager,
+            scheduler_policy=config.scheduler_policy,
         )
         from nanoxpu.server.metadata import Capabilities, Fingerprints, model_fingerprints
         self.capabilities = Capabilities(fingerprints=Fingerprints(**model_fingerprints(config.model)))

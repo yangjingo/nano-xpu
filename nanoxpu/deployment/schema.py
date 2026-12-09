@@ -74,6 +74,7 @@ class EngineProfile(StrictModel):
     max_num_seqs: int = Field(default=1, gt=0)
     gpu_memory_utilization: float = Field(default=0.9, gt=0, lt=1, allow_inf_nan=False)
     enforce_eager: bool = True
+    scheduler_policy: Literal["fcfs", "greedy"] = "fcfs"
 
 
 class KVProfile(StrictModel):
