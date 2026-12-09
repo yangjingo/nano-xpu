@@ -22,7 +22,8 @@ def rms(x, weight, eps):
 def add_rms(x, residual, weight, eps):
     orig_dtype = x.dtype
     x = x.float().add_(residual.float())
-    residual = x.to(orig_dtype)
+    # FP32 .to() can alias x; preserve the pre-normalization residual.
+    residual = x.to(orig_dtype, copy=True)
     var = x.pow(2).mean(dim=-1, keepdim=True)
     x.mul_(torch.rsqrt(var + eps))
     return x.to(orig_dtype).mul_(weight), residual
