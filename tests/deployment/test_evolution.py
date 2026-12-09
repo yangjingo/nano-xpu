@@ -74,3 +74,27 @@ def test_failed_cleanup_blocks_normal_start_and_recovery(tmp_path, monkeypatch):
     finally:
         candidate.close()
         base.close()
+
+
+def test_commit_decision_survives_router_failure_and_recovery(tmp_path, monkeypatch):
+    base, candidate, fixture = setup(tmp_path, monkeypatch)
+    evolution = RepositoryEvolution(base)
+    def verify(controller, infos):
+        fixture.fail_start = "router"
+        return True
+    try:
+        with pytest.raises(DeploymentError, match="committed candidate"):
+            evolution.rollout(candidate, None, None, verify=verify, verify_base=lambda *_: True)
+        assert evolution.read()["decision"] == "commit"
+        assert evolution.read()["phase"] == "decided"
+        with pytest.raises(DeploymentError, match="explicit recovery"):
+            candidate.up()
+        fixture.fail_start = None
+        result = evolution.recover(controller_factory=lambda record: Controller.from_record(
+            record, root=tmp_path, executor=fixture, http=base.http), verify=lambda *_: True)
+        assert result["ready"] and evolution.read()["phase"] == "resumed"
+        assert candidate.ledger.read()["plan"]["config_hash"] == "c" * 64
+        candidate.down()
+    finally:
+        candidate.close()
+        base.close()

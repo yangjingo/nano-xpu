@@ -70,6 +70,9 @@ def main(argv=None):
     if argv and argv[0] == "_worker":
         from nanoxpu.server.cli import main as worker_main
         return worker_main(argv[1:])
+    if argv and argv[0] == "evolve":
+        from nanoxpu.evolution_cli import main as evolve_main
+        return evolve_main(argv[1:])
     if argv and argv[0] == "serve":
         try:
             from nanoxpu.deployment.cli import main as serve_main
@@ -78,6 +81,7 @@ def main(argv=None):
         return serve_main(argv[1:])
     parser = argparse.ArgumentParser(prog="nano-xpu")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("evolve", help="Stage, verify and activate repository versions")
     commands.add_parser("serve", help="Start from -f cluster.yaml, or plan/status/logs/down")
     inspect = commands.add_parser("inspect", help="Inspect implemented atom contracts")
     sub = inspect.add_subparsers(dest="inspect_command", required=True)
