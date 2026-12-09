@@ -23,6 +23,7 @@ class Atom:
     capabilities: tuple[str, ...] = ()
     tests: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
+    startup_only: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not all(isinstance(v, str) and v for v in (self.id, self.impl)) or self.kind not in ("logic", "state", "artifact"):
@@ -30,10 +31,12 @@ class Atom:
         if not isinstance(self.owner, str) or (self.kind != "logic" and not self.owner):
             raise ValueError("state/artifact requires an explicit owner")
         if not self.provides or any(not isinstance(v, tuple) for v in
-                (self.provides, self.requires, self.capabilities, self.tests, self.sources)):
+                (self.provides, self.requires, self.capabilities, self.tests, self.sources, self.startup_only)):
             raise ValueError("atom contracts must be immutable tuples")
-        if any(not isinstance(v, str) or not v for group in (self.provides, self.requires, self.capabilities, self.tests, self.sources) for v in group):
+        if any(not isinstance(v, str) or not v for group in (self.provides, self.requires, self.capabilities, self.tests, self.sources, self.startup_only) for v in group):
             raise ValueError("atom declarations require nonempty string entries")
+        if not set(self.startup_only) <= set(self.requires) or len(set(self.startup_only)) != len(self.startup_only):
+            raise ValueError("startup-only dependencies must be declared in requires")
         for contracts in (self.provides, self.requires):
             if len(set(contracts)) != len(contracts) or any(not _CONTRACT.fullmatch(c) for c in contracts):
                 raise ValueError("invalid or duplicate versioned contract")
@@ -106,7 +109,7 @@ def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_file
     all_atoms = old.atoms + new.atoms
     while True:
         contracts = {c for a in all_atoms if a.id in affected for c in a.provides}
-        added = {a.id for a in all_atoms if contracts.intersection(a.requires)} - affected
+        added = {a.id for a in all_atoms if contracts.intersection(set(a.requires) - set(a.startup_only))} - affected
         if not added:
             break
         affected.update(added)
@@ -290,8 +293,12 @@ class Bindings:
         if self._changing:
             raise RuntimeError("cannot close during atom apply")
         self.ready = False
-        while self._owned:
-            self._unload(self._owned[-1][0].id)
+        # Apply can retain an atom while rebuilding its startup-only predecessor.
+        # Use resolved dependency order, not insertion order, when closing.
+        for atom in reversed(self.plan.atoms):
+            self._unload(atom.id)
+        if self._owned:
+            raise RuntimeError("unmapped owned atoms remain; restart required")
         self.closed = True
 
 

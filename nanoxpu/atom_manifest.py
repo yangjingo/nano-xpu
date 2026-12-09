@@ -12,12 +12,12 @@ def parse_manifest(document):
     if not isinstance(document["capabilities"], (list, tuple)) or not isinstance(document["atoms"], (list, tuple)):
         raise ValueError("manifest capabilities and atoms must be arrays")
     atoms = []
-    fields = {"id", "kind", "impl", "provides", "requires", "owner", "capabilities", "tests", "sources"}
+    fields = {"id", "kind", "impl", "provides", "requires", "owner", "capabilities", "tests", "sources", "startup_only"}
     for item in document["atoms"]:
         if not isinstance(item, dict) or not {"id", "kind", "impl", "provides"} <= item.keys() or not item.keys() <= fields:
             raise ValueError("invalid atom manifest fields")
         values = dict(item)
-        for key in ("provides", "requires", "capabilities", "tests", "sources"):
+        for key in ("provides", "requires", "capabilities", "tests", "sources", "startup_only"):
             if key in values:
                 if not isinstance(values[key], (list, tuple)):
                     raise ValueError(f"{key} must be an array")
