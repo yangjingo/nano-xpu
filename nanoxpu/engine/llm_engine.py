@@ -46,20 +46,34 @@ class LLMEngine:
         self.workers = WorkerProcesses()
         self.ps = self.workers.processes
         self.events = []
+        self.change_peers = []
         ctx = mp.get_context("spawn")
         self._host_started = False
 
         def start_workers():
             for i in range(1, config.tensor_parallel_size):
                 event = ctx.Event()
-                self.workers.start(ctx.Process(target=ModelRunner, args=(config, i, event), kwargs=worker_options))
+                parent, child = ctx.Pipe()
+                self.change_peers.append(parent)
+                try:
+                    options = {**worker_options, "change_conn": child}
+                    self.workers.start(ctx.Process(target=ModelRunner, args=(config, i, event), kwargs=options))
+                finally:
+                    child.close()
                 self.events.append(event)
 
         def stop_workers():
-            self.workers.stop(timeout=5 if self._host_started else 1, graceful=self._host_started)
+            try:
+                self.workers.stop(timeout=5 if self._host_started else 1, graceful=self._host_started)
+            finally:
+                for conn in self.change_peers:
+                    conn.close()
 
         def bind_runner(_):
-            runner = ModelRunner(config, 0, self.events, **worker_options)
+            options = dict(worker_options)
+            if self.change_peers:
+                options["change_peers"] = tuple(self.change_peers)
+            runner = ModelRunner(config, 0, self.events, **options)
             return Bound(runner, lambda: runner.call("exit"))
 
         def bind_tokenizer(_):
@@ -87,6 +101,8 @@ class LLMEngine:
             # Retain original bounded child-process cleanup if runner startup
             # or a dependent close fails. Do not claim device state is fenced.
             self.workers.stop(timeout=1)
+            for conn in self.change_peers:
+                conn.close()
             raise
         self._closed = False
         self._applying = False
@@ -108,6 +124,8 @@ class LLMEngine:
         finally:
             if not self.host_atoms.closed:
                 self.workers.stop(timeout=5, graceful=True)
+                for conn in self.change_peers:
+                    conn.close()
 
     def inspect_atoms(self):
         """Local rank only; remote ranks are not attested by this snapshot."""
@@ -141,11 +159,14 @@ class LLMEngine:
                                                  verify=verify, empty=self._empty_for_change)
         finally:
             self._applying = False
-            if not self.model_runner.platform_atoms.ready:
+            if not self.apply_healthy():
                 self._execution_failed = True
+                if self.change_peers:
+                    self.workers.stop(timeout=1)
 
     def apply_healthy(self):
-        return not self._execution_failed and not self._closed and self.model_runner.platform_atoms.ready
+        return (not self._execution_failed and not self._closed and
+                self.model_runner.platform_atoms.ready and not getattr(self.model_runner, "change_failed", False))
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         self._require_serving()

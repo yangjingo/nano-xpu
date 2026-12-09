@@ -102,7 +102,7 @@ def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30):
         broadcast("resume", target)
         gather("resumed", target)
         return {**result, "transaction_id": txid, "rank_count": len(peers) + 1}
-    except Exception as exc:
+    except BaseException as exc:
         if committed or not dispatched:
             raise ChangeUncertain("rank transaction outcome uncertain; restart group") from exc
         try:
@@ -120,6 +120,6 @@ def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30):
                 raise ChangeUncertain("local rank could not restore base")
             broadcast("resume", base)
             gather("resumed", base)
-        except Exception as recovery:
+        except BaseException as recovery:
             raise ChangeUncertain("rank rollback uncertain; restart group") from recovery
         raise ChangeRejected("all ranks restored base") from exc
