@@ -11,7 +11,8 @@ from typing import Protocol
 import uuid
 
 from nanoxpu.engine.scheduler import Scheduler
-from nanoxpu.atoms import Bindings, Bound
+from nanoxpu.atoms import Bound
+from nanoxpu.atom_registry import bind_registered
 from nanoxpu.atom_catalog import stage_plan
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.kv.descriptor import KVDescriptor
@@ -90,7 +91,7 @@ class StageEngine:
 
         plan = stage_plan(implementation(self.model),
                           f"{implementation(self.connector)}:{self.connector.kind}:{self.connector.version}")
-        self.atoms = Bindings(plan, {
+        self.atoms = bind_registered(plan, {
             "stage_model": lambda _: Bound(self.model, self.model.close, lambda: self.model.start(self.config)),
             "stage_scheduler": bind_scheduler,
             "stage_transport": lambda _: Bound(self.connector, self.connector.close,

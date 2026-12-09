@@ -4,7 +4,8 @@ from nanoxpu.engine.block_manager import BlockManager
 from nanoxpu.engine.policy import (FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission,
                                    DecodePolicy, FCFSDecode, checked_selection)
 from nanoxpu.engine.request_state import RequestState
-from nanoxpu.atoms import Bindings, Bound, change_plan
+from nanoxpu.atoms import Bound, change_plan
+from nanoxpu.atom_registry import bind_registered
 from nanoxpu.atom_catalog import BLOCKS, PREFILL, REQUESTS, DECODE, scheduler_plan
 
 
@@ -26,7 +27,7 @@ class Scheduler:
             raise ValueError("expected pure sched.decode@1 logic atom")
         self.atom_plan = scheduler_plan(policy_atom, decode_atom)
         # The scheduler remains the owner; bind once, not in the hot path.
-        atoms = Bindings(self.atom_plan, {
+        atoms = bind_registered(self.atom_plan, {
             BLOCKS.id: lambda _: Bound(BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)),
             policy_atom.id: lambda _: Bound(FCFSPrefill() if prefill_policy is None else prefill_policy),
             REQUESTS.id: lambda _: Bound(RequestState()),
@@ -94,6 +95,10 @@ class Scheduler:
             self._changing_policy = False
             if not self.atoms.ready:
                 self.policy_failed = True
+            else:
+                self.atom_plan = self.atoms.plan
+                self.prefill_policy = self.atoms.get("sched.prefill@1")
+                self.decode_policy = self.atoms.get("sched.decode@1")
 
     def is_finished(self):
         return self.request_state.empty()

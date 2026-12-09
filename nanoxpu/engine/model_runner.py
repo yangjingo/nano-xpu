@@ -2,7 +2,8 @@ import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from nanoxpu.platform import CUDAPlatform, CUDADeviceOps
-from nanoxpu.atoms import Bindings, Bound
+from nanoxpu.atoms import Bound
+from nanoxpu.atom_registry import bind_registered
 from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, STEP, TP_CHANNEL, cuda_execution_plan
 from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
@@ -138,7 +139,7 @@ class ModelRunner:
             factories[CUDA_GRAPH.id] = bind_graph
         if self.world_size > 1:
             factories[TP_CHANNEL.id] = bind_channel
-        self.platform_atoms = Bindings(cuda_execution_plan(self.enforce_eager, self.world_size), factories)
+        self.platform_atoms = bind_registered(cuda_execution_plan(self.enforce_eager, self.world_size), factories)
         try:
             self.platform_atoms.start()
             self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")

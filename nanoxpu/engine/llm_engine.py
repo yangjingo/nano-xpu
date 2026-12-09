@@ -12,7 +12,8 @@ from nanoxpu.engine.scheduler import Scheduler
 from nanoxpu.engine.model_runner import ModelRunner
 from nanoxpu.engine.process_lifecycle import WorkerProcesses
 from nanoxpu.engine.host_step import HostStep
-from nanoxpu.atoms import Bindings, Bound
+from nanoxpu.atoms import Bound
+from nanoxpu.atom_registry import bind_registered
 from nanoxpu.atom_catalog import host_plan
 
 
@@ -49,7 +50,7 @@ class LLMEngine:
             config.eos = deps["host.tokenizer@1"].eos_token_id
             return Bound(Scheduler(config))
 
-        self.host_atoms = Bindings(host_plan(), {
+        self.host_atoms = bind_registered(host_plan(), {
             "host_workers": lambda _: Bound(self.workers, stop_workers, start_workers),
             "host_runner": bind_runner,
             "host_tokenizer": bind_tokenizer,
