@@ -63,7 +63,7 @@ def participate(connection, txid, base, target, apply, healthy, timeout):
     connection.send((txid, "resumed", identity))
 
 
-def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30):
+def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30, journal=None, generation=""):
     """Run in rank zero's owner thread; dispatch starts peer owner-thread apply.
 
     Only use with noncollective apply/verification. A commit decision is
@@ -75,6 +75,9 @@ def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30):
     deadline = monotonic() + timeout
     committed = False
     dispatched = False
+
+    if journal is not None:
+        journal.begin(txid, base, target, generation=generation)
 
     def broadcast(phase, identity):
         for peer in peers:
@@ -90,6 +93,8 @@ def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30):
         nonlocal committed
         gather("prepared", target)
         # Once the decision may reach a peer, never attempt distributed abort.
+        if journal is not None:
+            journal.decide(txid, "commit")
         committed = True
         broadcast("commit", target)
 
@@ -104,6 +109,8 @@ def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30):
             raise ChangeUncertain("local rank did not commit target")
         broadcast("resume", target)
         gather("resumed", target)
+        if journal is not None:
+            journal.resumed(txid, target)
         return {**result, "transaction_id": txid, "rank_count": len(peers) + 1}
     except BaseException as exc:
         if committed or not dispatched:
@@ -111,6 +118,8 @@ def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30):
         try:
             # Some peers can still be preparing. Pipe ordering lets them consume
             # the abort after acknowledging prepare or rejection.
+            if journal is not None:
+                journal.decide(txid, "abort")
             broadcast("abort", base)
             for peer in peers:
                 while True:
@@ -123,6 +132,8 @@ def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30):
                 raise ChangeUncertain("local rank could not restore base")
             broadcast("resume", base)
             gather("resumed", base)
+            if journal is not None:
+                journal.resumed(txid, base)
         except BaseException as recovery:
             raise ChangeUncertain("rank rollback uncertain; restart group") from recovery
         raise ChangeRejected("all ranks restored base") from exc

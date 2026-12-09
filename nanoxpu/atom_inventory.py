@@ -20,6 +20,7 @@ STABLE_SOURCES = {
     "nanoxpu/atom_manifest.py": "manifest validation",
     "nanoxpu/atom_registry.py": "trusted factory registry",
     "nanoxpu/atoms.py": "dependency and lifecycle kernel",
+    "nanoxpu/change_journal.py": "durable change decision boundary",
     "nanoxpu/config.py": "configuration contract",
     "nanoxpu/runtime_identity.py": "runtime provenance",
     "nanoxpu/sampling_params.py": "request value contract",

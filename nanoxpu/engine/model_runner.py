@@ -17,6 +17,7 @@ from nanoxpu.engine.warmup import WorkerWarmup
 from nanoxpu.engine.batch import BatchBuilder
 from nanoxpu.engine.tp_channel import TPChannel
 from nanoxpu.engine.rank_change import coordinate, participate, receive, ChangeUncertain
+from nanoxpu.change_journal import ChangeJournal
 from time import monotonic
 from uuid import uuid4
 from nanoxpu.kv.storage import PagedKVPool
@@ -44,6 +45,7 @@ class ModelRunner:
         self._change_capacity = None
         self.change_conn, self.change_peers = change_conn, tuple(change_peers)
         self.change_failed = False
+        self.change_journal = ChangeJournal.for_instance(config.instance_id) if rank == 0 else None
         if self.world_size > 1 and ((rank == 0 and len(self.change_peers) != self.world_size - 1) or
                                     (rank != 0 and change_conn is None)):
             raise ValueError("TP ranks require private change acknowledgement channels")
@@ -129,6 +131,11 @@ class ModelRunner:
         self.default_plan = cuda_execution_plan(self.enforce_eager, self.world_size)
         self.default_factories = factories
         self.providers = tuple(providers)
+        if self.change_journal is not None:
+            previous = self.change_journal.read()
+            chosen = self.default_plan if selected_plan is None else selected_plan
+            if previous is not None and (previous["phase"] != "resumed" or previous["identity"] != chosen.identity):
+                raise RuntimeError("durable change requires explicit recovery or matching selected plan")
         self.platform_atoms = bind_registered(self.default_plan, factories,
                                              selected=selected_plan, alternatives=providers)
         try:
@@ -244,7 +251,8 @@ class ModelRunner:
                               apply=lambda barrier: self._apply_local(
                                   target, base_identity=base_identity, verify=verify, empty=empty,
                                   before_commit=barrier),
-                              healthy=self.apply_healthy, timeout=timeout)
+                              healthy=self.apply_healthy, timeout=timeout, journal=self.change_journal,
+                              generation=self.config.engine_generation)
         except ChangeUncertain:
             self.change_failed = True
             self.step_executor = None

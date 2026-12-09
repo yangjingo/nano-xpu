@@ -90,7 +90,9 @@ def peer_loses_commit_ack(conn):
     conn.close()  # Simulate rank death immediately after the commit decision.
 
 
-def test_lost_commit_ack_never_rolls_back_committed_local_rank():
+def test_lost_commit_ack_never_rolls_back_committed_local_rank(tmp_path):
+    from nanoxpu.change_journal import ChangeJournal
+    journal = ChangeJournal(tmp_path / "decision.json")
     ctx = mp.get_context("spawn")
     parent, child = ctx.Pipe()
     process = ctx.Process(target=peer_loses_commit_ack, args=(child,))
@@ -106,7 +108,10 @@ def test_lost_commit_ack_never_rolls_back_committed_local_rank():
             coordinate([parent], base=old.identity, target=new.identity,
                        dispatch=lambda tx, _: parent.send((tx, old.identity, new.identity)),
                        apply=apply, healthy=lambda identity: runtime.ready and runtime.plan.identity == identity,
-                       timeout=10)
+                       timeout=10, journal=journal, generation="g1")
+        assert journal.read()["decision"] == "commit"
+        assert journal.read()["phase"] == "decided"
+        assert journal.recovery_target() == new.identity
         # The caller must fail the group closed, not try to resume the old identity.
         assert runtime.plan.identity == new.identity
         assert runtime.get("logic@1") == "new"
