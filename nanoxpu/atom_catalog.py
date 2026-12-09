@@ -68,6 +68,11 @@ POINTWISE = Atom("pointwise", "logic", "nanoxpu.vendor.torch_ops.TorchPointwise"
                  capabilities=("cuda",), tests=("tests/test_pointwise_atom.py",))
 
 
+BATCH = Atom("batch", "logic", "nanoxpu.engine.batch.BatchBuilder",
+             ("exec.batch@1",), ("platform.device@1",),
+             tests=("tests/test_batch_atom.py",))
+
+
 MODEL_WEIGHTS = Atom("model_weights", "state", "nanoxpu.engine.weights.ModelWeights",
                      ("model.weights@1",), ("platform.cuda.lifecycle@1", "platform.device@1"),
                      owner="model-runner", capabilities=("cuda",),
@@ -86,7 +91,7 @@ SAMPLER = Atom("sampler", "logic", "nanoxpu.layers.sampler.Sampler",
 
 
 PHYSICAL_KV = Atom("physical_kv", "state", "nanoxpu.kv.storage.PagedKVPool",
-                   ("kv.physical@1",), ("platform.cuda.lifecycle@1", "model.weights@1", "model.exec@1", "sample.tokens@1", "platform.device@1"),
+                   ("kv.physical@1",), ("platform.cuda.lifecycle@1", "model.weights@1", "model.exec@1", "sample.tokens@1", "platform.device@1", "exec.batch@1"),
                    owner="model-runner", capabilities=("cuda",), tests=("tests/test_physical_kv_atom.py",))
 
 
@@ -96,12 +101,12 @@ CUDA_GRAPH = Atom("cuda_graph", "artifact", "nanoxpu.engine.cuda_graph.CUDAGraph
 
 
 STEP = Atom("step", "logic", "nanoxpu.engine.step.StepExecutor",
-            ("exec.step@1",), ("model.exec@1", "sample.tokens@1", "kv.physical@1", "platform.device@1"),
+            ("exec.step@1",), ("model.exec@1", "sample.tokens@1", "kv.physical@1", "platform.device@1", "exec.batch@1"),
             tests=("tests/test_step_atom.py",))
 
 
 def cuda_execution_plan(enforce_eager=True):
-    atoms = (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV)
+    atoms = (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, BATCH, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV)
     if enforce_eager:
         return resolve(atoms + (STEP,), ("cuda",))
     graph_step = Atom(STEP.id, STEP.kind, STEP.impl, STEP.provides,

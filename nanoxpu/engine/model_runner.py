@@ -6,7 +6,7 @@ from multiprocessing.shared_memory import SharedMemory
 from nanoxpu.engine.identity import shared_memory_name
 from nanoxpu.platform import CUDAPlatform, CUDADeviceOps
 from nanoxpu.atoms import Bindings, Bound
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, STEP, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, STEP, cuda_execution_plan
 from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.layers.dense_ops import TorchDense, TorchCollective
@@ -15,6 +15,7 @@ from nanoxpu.vendor.torch_ops import TorchPointwise
 from nanoxpu.engine.weights import ModelWeights
 from nanoxpu.engine.model_execution import ModelExecution, UnboundOperator
 from nanoxpu.engine.step import StepExecutor, execute_step
+from nanoxpu.engine.batch import BatchBuilder
 from nanoxpu.kv.storage import PagedKVPool
 from nanoxpu.engine.cuda_graph import CUDAGraphRunner
 
@@ -47,6 +48,10 @@ class ModelRunner:
         def bind_device(_):
             self.device = CUDADeviceOps(torch)
             return Bound(self.device)
+
+        def bind_batch(deps):
+            self.batch_builder = BatchBuilder(torch, deps["platform.device@1"], self.block_size)
+            return Bound(self.batch_builder)
 
         def bind_weights(deps):
             def create():
@@ -101,8 +106,8 @@ class ModelRunner:
             return Bound(graph, close, graph.capture)
 
         def bind_step(deps):
-            self.step_executor = StepExecutor(rank, self.prepare_prefill, self.prepare_decode,
-                                              self.prepare_sample, self.run_model,
+            self.step_executor = StepExecutor(rank, self.batch_builder.prepare_prefill, self.batch_builder.prepare_decode,
+                                              self.batch_builder.prepare_sample, self.run_model,
                                               deps["sample.tokens@1"], reset_context)
 
             def close():
@@ -114,6 +119,7 @@ class ModelRunner:
         factories = {
             CUDA_PLATFORM.id: bind_platform,
             CUDA_DEVICE.id: bind_device,
+            BATCH.id: bind_batch,
             CUDA_GQA.id: lambda _: Bound(CUDAAttentionOps()),
             LOCAL_FFN.id: lambda _: Bound(LocalFFNExecutor()),
             DENSE_OPS.id: lambda _: Bound(TorchDense(F)),
@@ -195,78 +201,6 @@ class ModelRunner:
         self.run(seqs, True)
         self.device.empty_cache()
 
-    def prepare_block_tables(self, seqs: list[Sequence]):
-        max_len = max(len(seq.block_table) for seq in seqs)
-        block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
-        block_tables = self.device.upload(block_tables, torch.int32)
-        return block_tables
-
-    def prepare_prefill(self, seqs: list[Sequence]):
-        input_ids = []
-        positions = []
-        cu_seqlens_q = [0]
-        cu_seqlens_k = [0]
-        max_seqlen_q = 0
-        max_seqlen_k = 0
-        slot_mapping = []
-        block_tables = None
-        for seq in seqs:
-            start = seq.num_cached_tokens
-            seqlen_q = seq.num_scheduled_tokens
-            end = start + seqlen_q
-            seqlen_k = end
-            input_ids.extend(seq[start:end])
-            positions.extend(range(start, end))
-            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
-            cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
-            max_seqlen_q = max(seqlen_q, max_seqlen_q)
-            max_seqlen_k = max(seqlen_k, max_seqlen_k)
-            if not seq.block_table:    # warmup
-                continue
-            start_block = start // self.block_size
-            end_block = (end + self.block_size - 1) // self.block_size
-            for i in range(start_block, end_block):
-                slot_start = seq.block_table[i] * self.block_size
-                if i == start_block:
-                    slot_start += start % self.block_size
-                if i != end_block - 1:
-                    slot_end = seq.block_table[i] * self.block_size + self.block_size
-                else:
-                    slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
-                slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
-            block_tables = self.prepare_block_tables(seqs)
-        input_ids = self.device.upload(input_ids, torch.int64)
-        positions = self.device.upload(positions, torch.int64)
-        cu_seqlens_q = self.device.upload(cu_seqlens_q, torch.int32)
-        cu_seqlens_k = self.device.upload(cu_seqlens_k, torch.int32)
-        slot_mapping = self.device.upload(slot_mapping, torch.int32)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
-        return input_ids, positions
-
-    def prepare_decode(self, seqs: list[Sequence]):
-        input_ids = []
-        positions = []
-        slot_mapping = []
-        context_lens = []
-        for seq in seqs:
-            input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
-        input_ids = self.device.upload(input_ids, torch.int64)
-        positions = self.device.upload(positions, torch.int64)
-        slot_mapping = self.device.upload(slot_mapping, torch.int32)
-        context_lens = self.device.upload(context_lens, torch.int32)
-        block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
-        return input_ids, positions
-
-    def prepare_sample(self, seqs: list[Sequence]):
-        temperatures = [seq.temperature for seq in seqs]
-        temperatures = self.device.upload(temperatures, torch.float32)
-        return temperatures
-
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
         graph = self.graph_runner
@@ -278,6 +212,6 @@ class ModelRunner:
         if self.step_executor is not None:
             return self.step_executor(seqs, is_prefill)
         # Initialization warmup precedes physical KV allocation and graph capture.
-        return execute_step(seqs, is_prefill, self.rank, self.prepare_prefill, self.prepare_decode,
-                            self.prepare_sample, self.run_model, self.sampler, reset_context)
+        return execute_step(seqs, is_prefill, self.rank, self.batch_builder.prepare_prefill, self.batch_builder.prepare_decode,
+                            self.batch_builder.prepare_sample, self.run_model, self.sampler, reset_context)
 
