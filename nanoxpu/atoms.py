@@ -22,6 +22,7 @@ class Atom:
     owner: str = ""
     capabilities: tuple[str, ...] = ()
     tests: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not all(isinstance(v, str) and v for v in (self.id, self.impl)) or self.kind not in ("logic", "state", "artifact"):
@@ -29,9 +30,9 @@ class Atom:
         if not isinstance(self.owner, str) or (self.kind != "logic" and not self.owner):
             raise ValueError("state/artifact requires an explicit owner")
         if not self.provides or any(not isinstance(v, tuple) for v in
-                (self.provides, self.requires, self.capabilities, self.tests)):
+                (self.provides, self.requires, self.capabilities, self.tests, self.sources)):
             raise ValueError("atom contracts must be immutable tuples")
-        if any(not isinstance(v, str) or not v for group in (self.provides, self.requires, self.capabilities, self.tests) for v in group):
+        if any(not isinstance(v, str) or not v for group in (self.provides, self.requires, self.capabilities, self.tests, self.sources) for v in group):
             raise ValueError("atom declarations require nonempty string entries")
         for contracts in (self.provides, self.requires):
             if len(set(contracts)) != len(contracts) or any(not _CONTRACT.fullmatch(c) for c in contracts):
@@ -87,12 +88,19 @@ def resolve(atoms, capabilities=()) -> Plan:
     return Plan(tuple(order), tuple(sorted(caps)))
 
 
-def change_plan(old: Plan, new: Plan, *, environment_changed=False):
+def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_files=()):
     """Conservative offline impact analysis, not a live update protocol."""
     before = {a.id: a for a in old.atoms}
     after = {a.id: a for a in new.atoms}
     changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
-    if environment_changed or old.capabilities != new.capabilities:
+    changed_files = set(changed_files)
+    if any(not isinstance(path, str) or not path for path in changed_files):
+        raise ValueError("invalid changed file")
+    declared_sources = {path for atom in old.atoms + new.atoms for path in atom.sources}
+    unmapped = changed_files - declared_sources
+    changed.update(atom.id for atom in old.atoms + new.atoms if changed_files.intersection(atom.sources))
+    # Unknown source changes can include framework or undeclared imports.
+    if environment_changed or unmapped or old.capabilities != new.capabilities:
         changed.update(before.keys() | after.keys())
     affected = set(changed)
     all_atoms = old.atoms + new.atoms
@@ -104,6 +112,7 @@ def change_plan(old: Plan, new: Plan, *, environment_changed=False):
         affected.update(added)
     return {
         "changed_atoms": sorted(changed),
+        "unmapped_files": sorted(unmapped),
         "affected_atoms": sorted(affected),
         "retained_state": [],
         "unchanged_state_candidates": sorted(a.id for a in new.atoms if a.kind == "state" and a.id not in affected),

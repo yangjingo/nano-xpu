@@ -1,16 +1,17 @@
 """Implemented atom catalog. Does not import device libraries."""
+from dataclasses import replace
 from nanoxpu.atoms import Atom, resolve
 
 BLOCKS = Atom("blocks", "state", "nanoxpu.engine.block_manager.BlockManager",
-              ("kv.blocks@1",), owner="scheduler", tests=("tests/engine",))
+              ("kv.blocks@1",), owner="scheduler", tests=("tests/engine",), sources=("nanoxpu/engine/block_manager.py",))
 PREFILL = Atom("prefill", "logic", "nanoxpu.engine.policy.FCFSPrefill",
-               ("sched.prefill@1",), tests=("tests/engine",))
+               ("sched.prefill@1",), tests=("tests/engine",), sources=("nanoxpu/engine/policy.py",))
 REQUESTS = Atom("requests", "state", "nanoxpu.engine.request_state.RequestState",
-                ("sched.requests@1",), owner="scheduler", tests=("tests/engine",))
+                ("sched.requests@1",), owner="scheduler", tests=("tests/engine",), sources=("nanoxpu/engine/request_state.py", "nanoxpu/engine/sequence.py"))
 DECODE = Atom("decode", "logic", "nanoxpu.engine.policy.FCFSDecode",
-              ("sched.decode@1",), tests=("tests/engine",))
+              ("sched.decode@1",), tests=("tests/engine",), sources=("nanoxpu/engine/policy.py",))
 SCHEDULER = Atom("scheduler", "logic", "nanoxpu.engine.scheduler.Scheduler",
-                 ("sched.step@1",), ("kv.blocks@1", "sched.prefill@1", "sched.requests@1", "sched.decode@1"), tests=("tests/engine",))
+                 ("sched.step@1",), ("kv.blocks@1", "sched.prefill@1", "sched.requests@1", "sched.decode@1"), tests=("tests/engine",), sources=("nanoxpu/engine/scheduler.py",))
 
 
 def scheduler_plan(policy=PREFILL, decode=DECODE):
@@ -19,12 +20,12 @@ def scheduler_plan(policy=PREFILL, decode=DECODE):
 
 CUDA_PLATFORM = Atom("cuda_platform", "state", "nanoxpu.platform.CUDAPlatform",
                      ("platform.cuda.lifecycle@1",), owner="model-runner",
-                     capabilities=("cuda",), tests=("tests/test_atoms.py",))
+                     capabilities=("cuda",), tests=("tests/test_atoms.py",), sources=("nanoxpu/platform.py",))
 
 
 CUDA_DEVICE = Atom("cuda_device", "logic", "nanoxpu.platform.CUDADeviceOps",
                    ("platform.device@1",), ("platform.cuda.lifecycle@1",),
-                   capabilities=("cuda",), tests=("tests/test_device_atom.py",))
+                   capabilities=("cuda",), tests=("tests/test_device_atom.py",), sources=("nanoxpu/platform.py",))
 
 
 def cuda_platform_plan():
@@ -48,67 +49,67 @@ def stage_plan(model_impl: str, connector_impl: str):
 
 CUDA_GQA = Atom("cuda_gqa", "logic", "nanoxpu.vendor.cuda.attention.CUDAAttentionOps",
                 ("attention.gqa@1",), ("platform.cuda.lifecycle@1",),
-                capabilities=("cuda",), tests=("tests/test_attention_atoms.py",))
+                capabilities=("cuda",), tests=("tests/test_attention_atoms.py",), sources=("nanoxpu/vendor/cuda/attention.py", "nanoxpu/layers/attention_ops.py", "nanoxpu/layers/attention.py"))
 
 
 LOCAL_FFN = Atom("local_ffn", "logic", "nanoxpu.layers.ffn_executor.LocalFFNExecutor",
-                 ("ffn.dense@1",), tests=("tests/test_ffn_atom.py",))
+                 ("ffn.dense@1",), tests=("tests/test_ffn_atom.py",), sources=("nanoxpu/layers/ffn_executor.py",))
 
 
 DENSE_OPS = Atom("dense_ops", "logic", "nanoxpu.layers.dense_ops.TorchDense",
                  ("linear.dense@1",), ("platform.cuda.lifecycle@1",),
-                 capabilities=("cuda",), tests=("tests/test_dense_atoms.py",))
+                 capabilities=("cuda",), tests=("tests/test_dense_atoms.py",), sources=("nanoxpu/layers/dense_ops.py", "nanoxpu/layers/linear.py", "nanoxpu/layers/embed_head.py"))
 COLLECTIVE = Atom("collective", "logic", "nanoxpu.layers.dense_ops.TorchCollective",
                   ("collective.tp@1",), ("platform.cuda.lifecycle@1",),
-                  capabilities=("cuda",), tests=("tests/test_dense_atoms.py",))
+                  capabilities=("cuda",), tests=("tests/test_dense_atoms.py",), sources=("nanoxpu/layers/dense_ops.py", "nanoxpu/layers/linear.py", "nanoxpu/layers/embed_head.py"))
 
 
 POINTWISE = Atom("pointwise", "logic", "nanoxpu.vendor.torch_ops.TorchPointwise",
                  ("operator.pointwise@1",), ("platform.cuda.lifecycle@1",),
-                 capabilities=("cuda",), tests=("tests/test_pointwise_atom.py",))
+                 capabilities=("cuda",), tests=("tests/test_pointwise_atom.py",), sources=("nanoxpu/vendor/torch_ops.py", "nanoxpu/layers/pointwise_ops.py", "nanoxpu/layers/activation.py", "nanoxpu/layers/layernorm.py", "nanoxpu/layers/rotary_embedding.py"))
 
 
 BATCH = Atom("batch", "logic", "nanoxpu.engine.batch.BatchBuilder",
              ("exec.batch@1",), ("platform.device@1",),
-             tests=("tests/test_batch_atom.py",))
+             tests=("tests/test_batch_atom.py",), sources=("nanoxpu/engine/batch.py", "nanoxpu/utils/context.py"))
 
 
 MODEL_WEIGHTS = Atom("model_weights", "state", "nanoxpu.engine.weights.ModelWeights",
                      ("model.weights@1",), ("platform.cuda.lifecycle@1", "platform.device@1"),
                      owner="model-runner", capabilities=("cuda",),
-                     tests=("tests/test_weight_atom.py", "tests/test_model_atom_wiring.py"))
+                     tests=("tests/test_weight_atom.py", "tests/test_model_atom_wiring.py"), sources=("nanoxpu/engine/weights.py", "nanoxpu/models/qwen3.py", "nanoxpu/utils/loader.py", "nanoxpu/layers/linear.py", "nanoxpu/layers/embed_head.py", "nanoxpu/layers/layernorm.py", "nanoxpu/layers/rotary_embedding.py"))
 
 
 MODEL_EXEC = Atom("model_exec", "logic", "nanoxpu.engine.model_execution.ModelExecution",
                   ("model.exec@1",), ("model.weights@1", "attention.gqa@1", "ffn.dense@1",
                                      "linear.dense@1", "collective.tp@1", "operator.pointwise@1", "platform.device@1"),
-                  tests=("tests/test_model_execution_atom.py",))
+                  tests=("tests/test_model_execution_atom.py",), sources=("nanoxpu/engine/model_execution.py", "nanoxpu/models/qwen3.py"))
 
 
 SAMPLER = Atom("sampler", "logic", "nanoxpu.layers.sampler.Sampler",
                ("sample.tokens@1",), ("platform.cuda.lifecycle@1",),
-               capabilities=("cuda",), tests=("tests/test_step_atom.py",))
+               capabilities=("cuda",), tests=("tests/test_step_atom.py",), sources=("nanoxpu/layers/sampler.py",))
 
 
 PHYSICAL_KV = Atom("physical_kv", "state", "nanoxpu.kv.storage.PagedKVPool",
                    ("kv.physical@1",), ("platform.cuda.lifecycle@1", "model.weights@1", "model.exec@1", "sample.tokens@1", "platform.device@1", "exec.batch@1"),
-                   owner="model-runner", capabilities=("cuda",), tests=("tests/test_physical_kv_atom.py",))
+                   owner="model-runner", capabilities=("cuda",), tests=("tests/test_physical_kv_atom.py",), sources=("nanoxpu/kv/storage.py",))
 
 
 CUDA_GRAPH = Atom("cuda_graph", "artifact", "nanoxpu.engine.cuda_graph.CUDAGraphRunner",
                   ("exec.graph@1",), ("platform.cuda.lifecycle@1", "model.exec@1", "kv.physical@1", "platform.device@1"),
-                  owner="model-runner", capabilities=("cuda",), tests=("tests/test_graph_atom.py",))
+                  owner="model-runner", capabilities=("cuda",), tests=("tests/test_graph_atom.py",), sources=("nanoxpu/engine/cuda_graph.py",))
 
 
 STEP = Atom("step", "logic", "nanoxpu.engine.step.StepExecutor",
             ("exec.step@1",), ("model.exec@1", "sample.tokens@1", "kv.physical@1", "platform.device@1", "exec.batch@1"),
-            tests=("tests/test_step_atom.py",))
+            tests=("tests/test_step_atom.py",), sources=("nanoxpu/engine/step.py",))
 
 
 TP_CHANNEL = Atom("tp_channel", "state", "nanoxpu.engine.tp_channel.TPChannel",
                   ("worker.tp_channel@1",), ("platform.cuda.lifecycle@1", "exec.step@1"),
                   owner="model-runner", capabilities=("cuda", "tp"),
-                  tests=("tests/test_tp_channel_atom.py",))
+                  tests=("tests/test_tp_channel_atom.py",), sources=("nanoxpu/engine/tp_channel.py", "nanoxpu/engine/identity.py"))
 
 
 def cuda_execution_plan(enforce_eager=True, world_size=1):
@@ -116,8 +117,7 @@ def cuda_execution_plan(enforce_eager=True, world_size=1):
     if enforce_eager:
         atoms += (STEP,)
     else:
-        graph_step = Atom(STEP.id, STEP.kind, STEP.impl, STEP.provides,
-                          STEP.requires + ("exec.graph@1",), tests=STEP.tests)
+        graph_step = replace(STEP, requires=STEP.requires + ("exec.graph@1",))
         atoms += (CUDA_GRAPH, graph_step)
     if world_size > 1:
         return resolve(atoms + (TP_CHANNEL,), ("cuda", "tp"))

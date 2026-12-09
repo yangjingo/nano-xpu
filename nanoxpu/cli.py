@@ -21,6 +21,25 @@ def main(argv=None):
                           "tp_execution_plan": cuda_execution_plan(True, 2).public_dict(),
                           "runtime": runtime_identity()}, sort_keys=True))
         return
+    if argv[:2] == ["inspect", "manifest"]:
+        from nanoxpu.atom_manifest import read_manifest
+        from nanoxpu.atoms import change_plan
+        parser = argparse.ArgumentParser(prog="nano-xpu inspect manifest")
+        parser.add_argument("path")
+        parser.add_argument("--base")
+        parser.add_argument("--changed-file", action="append", default=[])
+        args = parser.parse_args(argv[2:])
+        try:
+            plan = read_manifest(args.path)
+            report = {"scope": "offline-manifest", "plan": plan.public_dict(), "plan_identity": plan.identity}
+            if args.base:
+                report["change"] = change_plan(read_manifest(args.base), plan, changed_files=args.changed_file)
+            elif args.changed_file:
+                parser.error("--changed-file requires --base")
+        except (OSError, ValueError, TypeError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(report, sort_keys=True))
+        return
     if argv == ["runtime-info"]:
         from nanoxpu.runtime_identity import runtime_identity
         print(json.dumps(runtime_identity(), sort_keys=True))
@@ -38,7 +57,9 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="Start from -f cluster.yaml, or plan/status/logs/down")
     inspect = commands.add_parser("inspect", help="Inspect implemented atom contracts")
-    inspect.add_subparsers(dest="inspect_command", required=True).add_parser("atoms")
+    sub = inspect.add_subparsers(dest="inspect_command", required=True)
+    sub.add_parser("atoms")
+    sub.add_parser("manifest", help="Validate or compare a JSON atom plan without importing providers")
     commands.add_parser("runtime-info", help="Report actual imported package provenance without loading a model")
     if argv and argv[0] == "deploy":
         parser.error("deploy was removed: use nano-xpu serve -f CONFIG to start, or nano-xpu serve plan/status/logs/down")
