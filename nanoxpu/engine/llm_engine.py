@@ -18,7 +18,7 @@ from nanoxpu.atom_registry import bind_registered, select_factories
 from nanoxpu.atom_catalog import host_plan, cuda_execution_plan
 from nanoxpu.atom_manifest import parse_manifest
 from nanoxpu.atoms import Plan
-from nanoxpu.change_journal import ChangeJournal
+from nanoxpu.change_journal import ChangeJournal, process_stamp
 from nanoxpu.source_snapshot import restore_snapshots, add_snapshots
 from nanoxpu.deployment.state import state_root
 
@@ -81,7 +81,10 @@ class LLMEngine:
                 self.change_peers.append(parent)
                 try:
                     options = {**worker_options, "change_conn": child}
-                    self.workers.start(ctx.Process(target=ModelRunner, args=(config, i, event), kwargs=options))
+                    process = ctx.Process(target=ModelRunner, args=(config, i, event), kwargs=options)
+                    self.workers.start(process)
+                    if recovering:
+                        journal.register_recovery_process(config.engine_generation, process_stamp(process.pid))
                 finally:
                     child.close()
                 self.events.append(event)
@@ -252,7 +255,8 @@ class LLMEngine:
         runner = self.model_runner
         runner.change_journal.begin(txid, base_identity, target.identity,
             generation=runner.config.engine_generation,
-            plans=(runner.platform_atoms.plan.public_dict(), target.public_dict()), mode="restart")
+            plans=(runner.platform_atoms.plan.public_dict(), target.public_dict()), mode="restart",
+            processes=[report["process"] for report in runner.inspect_group()])
         self.exit()
         return {**impact, "transaction_id": txid, "base_identity": base_identity,
                 "target_identity": target.identity, "phase": "pending", "old_group_closed": True}

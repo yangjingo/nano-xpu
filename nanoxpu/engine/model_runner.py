@@ -17,7 +17,7 @@ from nanoxpu.engine.warmup import WorkerWarmup
 from nanoxpu.engine.batch import BatchBuilder
 from nanoxpu.engine.tp_channel import TPChannel
 from nanoxpu.engine.rank_change import coordinate, participate, receive, ChangeUncertain
-from nanoxpu.change_journal import ChangeJournal
+from nanoxpu.change_journal import ChangeJournal, process_stamp
 from nanoxpu.source_snapshot import stage_provider, add_snapshots, SnapshotFactory
 from nanoxpu.deployment.state import state_root
 from time import monotonic
@@ -274,6 +274,7 @@ class ModelRunner:
         snapshots = tuple(p for p in self.providers if isinstance(p.factory, SnapshotFactory))
         if self.world_size > 1:
             self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout, snapshots)
+        processes = [report["process"] for report in self.inspect_group()]
         try:
             return coordinate(getattr(self, "change_peers", ()), base=base_identity, target=target.identity,
                               dispatch=lambda tx, deadline: self.write_shm(
@@ -284,7 +285,7 @@ class ModelRunner:
                                   before_commit=barrier),
                               healthy=self.apply_healthy, timeout=timeout, journal=self.change_journal,
                               generation=self.config.engine_generation,
-                              plans=(self.platform_atoms.plan.public_dict(), target.public_dict()))
+                              plans=(self.platform_atoms.plan.public_dict(), target.public_dict()), processes=processes)
         except ChangeUncertain:
             self.change_failed = True
             self.step_executor = None
@@ -346,6 +347,7 @@ class ModelRunner:
     def runtime_snapshot(self):
         result = self.platform_atoms.snapshot()
         result["rank"] = self.rank
+        result["process"] = process_stamp()
         result["generation"] = self.config.engine_generation
         result["change_failed"] = self.change_failed
         return result

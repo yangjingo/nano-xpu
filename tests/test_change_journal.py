@@ -56,7 +56,9 @@ def test_journal_reconstructs_committed_snapshot_manifest(tmp_path):
     assert reopened.selected_plan() == target
 
 
-def test_restart_authorization_does_not_release_gate_until_acceptance(tmp_path):
+def test_restart_authorization_does_not_release_gate_until_acceptance(tmp_path, monkeypatch):
+    import nanoxpu.change_journal as module
+    monkeypatch.setattr(module, "require_stopped", lambda _: None)
     journal = ChangeJournal(tmp_path / "change.json")
     journal.begin("tx", "old", "new", generation="g1")
     journal.decide("tx", "commit")
@@ -74,7 +76,9 @@ def test_restart_authorization_does_not_release_gate_until_acceptance(tmp_path):
     assert journal.read()["phase"] == "resumed"
 
 
-def test_collective_restart_candidate_only_commits_after_new_group_verification(tmp_path):
+def test_collective_restart_candidate_only_commits_after_new_group_verification(tmp_path, monkeypatch):
+    import nanoxpu.change_journal as module
+    monkeypatch.setattr(module, "require_stopped", lambda _: None)
     from nanoxpu.atoms import Atom, resolve
     from dataclasses import replace
     op = Atom("op", "logic", "old", ("op@1",))
@@ -99,3 +103,28 @@ def test_collective_restart_candidate_only_commits_after_new_group_verification(
     journal.accept_restart(identity=target.identity, generation="candidate2", verified=lambda: True)
     assert journal.read()["decision"] == "commit"
     assert journal.selected_plan() == target
+
+
+def test_recovery_refuses_live_recorded_process_even_with_external_stop_claim(tmp_path):
+    import multiprocessing as mp
+    import time
+    from nanoxpu.change_journal import process_stamp
+    ctx = mp.get_context("spawn")
+    child = ctx.Process(target=time.sleep, args=(30,))
+    child.start()
+    try:
+        journal = ChangeJournal(tmp_path / "change.json")
+        journal.begin("tx", "old", "new", generation="g1", processes=[process_stamp(child.pid)])
+        journal.decide("tx", "commit")
+        with pytest.raises(RuntimeError, match="process still alive"):
+            journal.prepare_restart(identity="new", generation="g2", stopped=lambda: True)
+        child.terminate()
+        child.join(5)
+        assert not child.is_alive()
+        journal.prepare_restart(identity="new", generation="g2", stopped=lambda: True)
+        journal.accept_restart(identity="new", generation="g2", verified=lambda: True)
+        assert journal.recovery_target() == "new"
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)

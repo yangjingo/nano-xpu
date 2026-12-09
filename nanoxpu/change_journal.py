@@ -1,9 +1,27 @@
 """Durable change decisions; uncertain outcomes require a fresh execution group."""
 import json
 import os
+import psutil
 from pathlib import Path
 from nanoxpu.deployment.state import atomic_json, file_lock, safe_name, state_root
 from nanoxpu.atom_manifest import parse_manifest
+
+
+def process_stamp(pid=None):
+    process = psutil.Process(pid)
+    return {"pid": process.pid, "created_at": process.create_time()}
+
+
+def require_stopped(processes):
+    for stamp in processes:
+        try:
+            process = psutil.Process(stamp["pid"])
+            if process.create_time() != stamp["created_at"]:
+                continue  # Reused PID: the recorded process is gone.
+            if process.is_running() and process.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                raise RuntimeError("recorded execution-group process still alive")
+        except psutil.NoSuchProcess:
+            continue
 
 
 class ChangeJournal:
@@ -31,7 +49,7 @@ class ChangeJournal:
             finally:
                 os.close(fd)
 
-    def begin(self, txid, base, target, *, generation="", plans=None, mode="apply"):
+    def begin(self, txid, base, target, *, generation="", plans=None, mode="apply", processes=()):
         if mode not in ("apply", "restart"):
             raise ValueError("unknown change mode")
         with file_lock(self.lock):
@@ -46,7 +64,7 @@ class ChangeJournal:
                     raise ValueError("journal manifests do not match change identities")
             self._write({"txid": txid, "base": base, "target": target,
                         "generation": generation, "phase": "pending", "decision": None,
-                        "identity": base, "plans": plans, "mode": mode})
+                        "identity": base, "plans": plans, "mode": mode, "processes": list(processes)})
 
     def decide(self, txid, decision):
         if decision not in ("commit", "abort"):
@@ -103,8 +121,19 @@ class ChangeJournal:
                 raise ValueError("recovery must use durable identity")
             if stopped() is not True:
                 raise RuntimeError("restart requires positive stop proof")
+            require_stopped(record.get("processes", ()))
+            require_stopped(record.get("recovery_processes", ()))
             record.update(phase="recovering", recovery_generation=generation,
-                          recovery_identity=identity, recovery_candidate=candidate)
+                          recovery_identity=identity, recovery_candidate=candidate,
+                          recovery_processes=[process_stamp()])
+            self._write(record)
+
+    def register_recovery_process(self, generation, stamp):
+        with file_lock(self.lock):
+            record = self.read()
+            if record is None or record["phase"] != "recovering" or record.get("recovery_generation") != generation:
+                raise RuntimeError("process does not belong to this recovery attempt")
+            record["recovery_processes"].append(stamp)
             self._write(record)
 
     def accept_restart(self, *, identity, generation, verified):
@@ -117,8 +146,9 @@ class ChangeJournal:
                 raise RuntimeError("restart verification rejected")
             if record["decision"] is None:
                 record["decision"] = "commit" if record.get("recovery_candidate") else "abort"
-            record.update(phase="resumed", generation=generation, identity=identity)
-            for key in ("recovery_generation", "recovery_identity", "recovery_candidate"):
+            record.update(phase="resumed", generation=generation, identity=identity,
+                          processes=record.get("recovery_processes", []))
+            for key in ("recovery_generation", "recovery_identity", "recovery_candidate", "recovery_processes"):
                 record.pop(key, None)
             self._write(record)
 
@@ -134,6 +164,8 @@ class ChangeJournal:
                 raise ValueError("recovery must use durable identity")
             if stopped() is not True or verified() is not True:
                 raise RuntimeError("restart requires positive stop and verification proofs")
+            require_stopped(record.get("processes", ()))
+            require_stopped(record.get("recovery_processes", ()))
             if record["decision"] is None:
                 record["decision"] = "abort"
             record.update(phase="resumed", generation=generation)

@@ -63,7 +63,7 @@ def participate(connection, txid, base, target, apply, healthy, timeout):
     connection.send((txid, "resumed", identity))
 
 
-def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30, journal=None, generation="", plans=None):
+def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30, journal=None, generation="", plans=None, processes=()):
     """Run in rank zero's owner thread; dispatch starts peer owner-thread apply.
 
     Only use with noncollective apply/verification. A commit decision is
@@ -77,7 +77,7 @@ def coordinate(peers, *, base, target, dispatch, apply, healthy, timeout=30, jou
     dispatched = False
 
     if journal is not None:
-        journal.begin(txid, base, target, generation=generation, plans=plans)
+        journal.begin(txid, base, target, generation=generation, plans=plans, processes=processes)
 
     def broadcast(phase, identity):
         for peer in peers:
