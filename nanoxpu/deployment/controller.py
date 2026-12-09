@@ -9,6 +9,7 @@ import httpx
 from nanoxpu.deployment.planner import LaunchPlan, LaunchSpec
 from nanoxpu.deployment.composition import topology_factories
 from nanoxpu.deployment.ledger import DeploymentLedger
+from nanoxpu.deployment.state import read_json
 from nanoxpu.deployment.readiness import ReadinessClient
 from nanoxpu.atom_catalog import control_plan
 from nanoxpu.atom_registry import bind_registered
@@ -55,6 +56,10 @@ class Controller:
         record = DeploymentLedger(name, root).read()
         if record is None:
             raise DeploymentError("no recorded deployment with this name")
+        return cls.from_record(record, root=root, **kwargs)
+
+    @classmethod
+    def from_record(cls, record, *, root=None, **kwargs):
         data = record["plan"]
         plan = LaunchPlan(data["name"], data["mode"], data["config_hash"], data["cluster_id"],
                           [LaunchSpec(**worker) for worker in data["workers"]], LaunchSpec(**data["router"]),
@@ -109,80 +114,91 @@ class Controller:
                 raise DeploymentError(f"{spec.id} has incompatible KV capabilities")
         return info
 
+    def _check_evolution(self):
+        change = read_json(self.path.with_suffix(".evolution.json"))
+        if change and change["phase"] != "resumed":
+            raise DeploymentError("repository evolution requires explicit recovery")
+
     def up(self):
         with self.ledger.locked():
-            old = self.ledger.read()
-            if old and old["phase"] != "STOPPED":
-                if old["plan"]["config_hash"] != self.plan.config_hash:
-                    raise DeploymentError("configuration changed; stop the recorded deployment first")
-                result = self.status()
-                if old["phase"] == "RUNNING" and result["ready"]:
-                    return result
-                raise DeploymentError("recorded deployment is incomplete/degraded; run down before retrying")
-            if self.plan.unresolved:
-                raise DeploymentError("; ".join(self.plan.unresolved))
-            fingerprints = {}
-            # Complete ALL preflight checks before the first worker is started.
-            for spec in [*self.plan.workers, self.plan.router]:
-                request = {"spec": asdict(spec)}
-                if spec.role == "router":
-                    request["router_revision"] = self.plan.profile.router.source_revision
-                else:
-                    request.update(expected_revision=self.plan.profile.runtime.expected_nano_xpu_revision,
-                                   model_path=spec.argv[spec.argv.index("_worker") + 1])
-                evidence = self.rpc(spec, "preflight", **request)
-                if spec.role != "router":
-                    fingerprints[spec.id] = Fingerprints.model_validate(evidence["model"]).model_dump()
-            if any(value != next(iter(fingerprints.values())) for value in fingerprints.values()):
-                raise DeploymentError("workers have different model/tokenizer/template/RoPE contents")
-            generations = {spec.id: uuid.uuid4().hex for spec in [*self.plan.workers, self.plan.router]}
-            peers = [f"{spec.instance_id}={generations[spec.id]}" for spec in self.plan.workers if spec.role == "prefill"]
-            specs = []
-            for spec in self.plan.workers:
-                argv = [*spec.argv, "--cluster-id", self.plan.cluster_id, "--engine-generation", generations[spec.id]]
-                if spec.role == "decode":
-                    for peer in peers:
-                        argv += ["--prefill-peer", peer]
-                specs.append(replace(spec, argv=argv))
-            specs.append(self.plan.router)
-            record = {"phase": "STARTING", "plan": self.plan.public_dict(), "profile": self.plan.profile.model_dump(),
-                      "roles": [], "started_at": time.time()}
-            self.ledger.write(record)
-            token = secrets.token_urlsafe(32)
-            infos = []
-            try:
-                for spec in specs:
-                    entry = {"spec": asdict(spec), "generation": generations[spec.id], "owner": uuid.uuid4().hex,
-                             "phase": "STARTING"}
-                    record["roles"].append(entry)
-                    # Persist the ownership nonce before sending start, including for lost replies.
-                    self.ledger.write(record)
-                    remote = self.rpc(spec, "start", spec=asdict(spec), config_hash=self.plan.config_hash,
-                                      generation=entry["generation"], owner=entry["owner"], auth_token=token,
-                                      drain_seconds=float(self.plan.profile.timeouts.drain_seconds))
-                    if remote.get("owner") != entry["owner"] or remote.get("generation") != entry["generation"]:
-                        raise DeploymentError("start response belongs to a different owner/generation")
-                    info = self.wait_ready(spec, token, entry["generation"], fingerprints.get(spec.id))
-                    if info:
-                        infos.append(info)
-                        if self.plan.mode == "disaggregated" and any(
-                            item["capabilities"]["layout_digest"] != infos[0]["capabilities"]["layout_digest"] for item in infos
-                        ):
-                            raise DeploymentError("P/D KV layouts differ")
-                    entry["phase"] = "RUNNING"
-                    entry["metadata"] = info
-                    self.ledger.write(record)
-                record["phase"] = "RUNNING"
-                self.ledger.write(record)
-                result = self.status()
-                if not result["ready"]:
-                    raise DeploymentError("cluster lost readiness before startup completed")
+            self._check_evolution()
+            return self._up_locked()
+
+    def _up_locked(self, before_router=None):
+        old = self.ledger.read()
+        if old and old["phase"] != "STOPPED":
+            if old["plan"]["config_hash"] != self.plan.config_hash:
+                raise DeploymentError("configuration changed; stop the recorded deployment first")
+            result = self.status()
+            if old["phase"] == "RUNNING" and result["ready"]:
                 return result
-            except BaseException as exc:
-                # Never persist arbitrary exception text that might carry bootstrap credentials.
-                record["failure"] = type(exc).__name__
-                self._down(record)
-                raise
+            raise DeploymentError("recorded deployment is incomplete/degraded; run down before retrying")
+        if self.plan.unresolved:
+            raise DeploymentError("; ".join(self.plan.unresolved))
+        fingerprints = {}
+        # Complete ALL preflight checks before the first worker is started.
+        for spec in [*self.plan.workers, self.plan.router]:
+            request = {"spec": asdict(spec)}
+            if spec.role == "router":
+                request["router_revision"] = self.plan.profile.router.source_revision
+            else:
+                request.update(expected_revision=self.plan.profile.runtime.expected_nano_xpu_revision,
+                               model_path=spec.argv[spec.argv.index("_worker") + 1])
+            evidence = self.rpc(spec, "preflight", **request)
+            if spec.role != "router":
+                fingerprints[spec.id] = Fingerprints.model_validate(evidence["model"]).model_dump()
+        if any(value != next(iter(fingerprints.values())) for value in fingerprints.values()):
+            raise DeploymentError("workers have different model/tokenizer/template/RoPE contents")
+        generations = {spec.id: uuid.uuid4().hex for spec in [*self.plan.workers, self.plan.router]}
+        peers = [f"{spec.instance_id}={generations[spec.id]}" for spec in self.plan.workers if spec.role == "prefill"]
+        specs = []
+        for spec in self.plan.workers:
+            argv = [*spec.argv, "--cluster-id", self.plan.cluster_id, "--engine-generation", generations[spec.id]]
+            if spec.role == "decode":
+                for peer in peers:
+                    argv += ["--prefill-peer", peer]
+            specs.append(replace(spec, argv=argv))
+        specs.append(self.plan.router)
+        record = {"phase": "STARTING", "plan": self.plan.public_dict(), "profile": self.plan.profile.model_dump(),
+                  "roles": [], "started_at": time.time()}
+        self.ledger.write(record)
+        token = secrets.token_urlsafe(32)
+        infos = []
+        try:
+            for spec in specs:
+                if spec.role == "router" and before_router is not None:
+                    before_router(tuple(infos))
+                entry = {"spec": asdict(spec), "generation": generations[spec.id], "owner": uuid.uuid4().hex,
+                         "phase": "STARTING"}
+                record["roles"].append(entry)
+                # Persist the ownership nonce before sending start, including for lost replies.
+                self.ledger.write(record)
+                remote = self.rpc(spec, "start", spec=asdict(spec), config_hash=self.plan.config_hash,
+                                  generation=entry["generation"], owner=entry["owner"], auth_token=token,
+                                  drain_seconds=float(self.plan.profile.timeouts.drain_seconds))
+                if remote.get("owner") != entry["owner"] or remote.get("generation") != entry["generation"]:
+                    raise DeploymentError("start response belongs to a different owner/generation")
+                info = self.wait_ready(spec, token, entry["generation"], fingerprints.get(spec.id))
+                if info:
+                    infos.append(info)
+                    if self.plan.mode == "disaggregated" and any(
+                        item["capabilities"]["layout_digest"] != infos[0]["capabilities"]["layout_digest"] for item in infos
+                    ):
+                        raise DeploymentError("P/D KV layouts differ")
+                entry["phase"] = "RUNNING"
+                entry["metadata"] = info
+                self.ledger.write(record)
+            record["phase"] = "RUNNING"
+            self.ledger.write(record)
+            result = self.status()
+            if not result["ready"]:
+                raise DeploymentError("cluster lost readiness before startup completed")
+            return result
+        except BaseException as exc:
+            # Never persist arbitrary exception text that might carry bootstrap credentials.
+            record["failure"] = type(exc).__name__
+            self._down(record)
+            raise
 
     def status(self):
         record = self.ledger.read()
@@ -237,6 +253,7 @@ class Controller:
 
     def down(self):
         with self.ledger.locked():
+            self._check_evolution()
             record = self.ledger.read()
             if record and not self._down(record):
                 raise DeploymentError("some resources could not be cleaned; ledger retained, retry down")
