@@ -162,6 +162,10 @@ class LLMEngine:
                 and not self.scheduler.policy_failed and self.scheduler.is_finished()
                 and not manager.used_block_ids and not any(b.ref_count for b in manager.blocks))
 
+    def stage_worker_source(self, atom_id, path, *, entry="build"):
+        self._require_serving()
+        return self.model_runner.stage_source(atom_id, path, entry=entry)
+
     def apply_worker_atoms(self, target, *, base_identity, verify):
         """Trusted local control entry; no HTTP code upload or arbitrary import."""
         self._require_serving()

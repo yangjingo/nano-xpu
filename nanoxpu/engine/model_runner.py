@@ -3,7 +3,7 @@ import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from nanoxpu.platform import CUDAPlatform, CUDADeviceOps
-from nanoxpu.atoms import Bound, change_plan
+from nanoxpu.atoms import Bound, change_plan, resolve
 from nanoxpu.atom_registry import bind_registered, select_factories
 from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, WARMUP, STEP, TP_CHANNEL, cuda_execution_plan
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
@@ -18,6 +18,8 @@ from nanoxpu.engine.batch import BatchBuilder
 from nanoxpu.engine.tp_channel import TPChannel
 from nanoxpu.engine.rank_change import coordinate, participate, receive, ChangeUncertain
 from nanoxpu.change_journal import ChangeJournal
+from nanoxpu.source_snapshot import stage_provider, add_snapshots, SnapshotFactory
+from nanoxpu.deployment.state import state_root
 from time import monotonic
 from uuid import uuid4
 from nanoxpu.kv.storage import PagedKVPool
@@ -211,6 +213,27 @@ class ModelRunner:
         return (not self.change_failed and runtime.ready and
                 (identity is None or runtime.plan.identity == identity))
 
+    def stage_source(self, atom_id, path, *, entry="build"):
+        """Local trusted operator only; staging does not change active execution."""
+        self.platform_atoms._check_owner()
+        if self.rank != 0 or not self.apply_healthy():
+            raise RuntimeError("source staging requires healthy rank zero")
+        current = self.platform_atoms.plan
+        atom = next((a for a in current.atoms if a.id == atom_id), None)
+        if atom is None:
+            raise ValueError("unknown worker atom")
+        provider = stage_provider(atom, path, state_root() / "provider-snapshots", entry=entry)
+        target = resolve(tuple(provider.atom if a.id == atom_id else a for a in current.atoms),
+                         current.capabilities)
+        previous = self.providers
+        self.providers = add_snapshots(previous, (provider,))
+        try:
+            self.plan_change(target, current.identity)
+        except BaseException:
+            self.providers = previous
+            raise
+        return target
+
     def plan_change(self, target, base_identity):
         if self.rank != 0 or not self.apply_healthy():
             raise RuntimeError("only healthy rank zero may coordinate a change")
@@ -243,11 +266,12 @@ class ModelRunner:
             return self._apply_local(target, base_identity=base_identity, verify=verify, empty=empty)
         # Validate serialization and bounded command size before any rank is
         # notified. An invalid verifier must not strand a healthy group.
-        self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout)
+        snapshots = tuple(p for p in self.providers if isinstance(p.factory, SnapshotFactory))
+        self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout, snapshots)
         try:
             return coordinate(self.change_peers, base=base_identity, target=target.identity,
                               dispatch=lambda tx, deadline: self.write_shm(
-                                  "_rank_change", target, base_identity, verify, tx, deadline),
+                                  "_rank_change", target, base_identity, verify, tx, deadline, snapshots),
                               apply=lambda barrier: self._apply_local(
                                   target, base_identity=base_identity, verify=verify, empty=empty,
                                   before_commit=barrier),
@@ -258,13 +282,15 @@ class ModelRunner:
             self.step_executor = None
             raise
 
-    def _rank_change(self, target, base_identity, verify, txid, timeout):
+    def _rank_change(self, target, base_identity, verify, txid, timeout, snapshots=()):
         if self.rank == 0:
             raise RuntimeError("rank zero is the change coordinator")
+        def apply(barrier):
+            self.providers = add_snapshots(self.providers, snapshots)
+            return self._apply_local(target, base_identity=base_identity,
+                                     verify=verify, empty=lambda: True, before_commit=barrier)
         try:
-            participate(self.change_conn, txid, base_identity, target.identity,
-                        lambda barrier: self._apply_local(target, base_identity=base_identity,
-                            verify=verify, empty=lambda: True, before_commit=barrier),
+            participate(self.change_conn, txid, base_identity, target.identity, apply,
                         self.apply_healthy, timeout)
         except BaseException:
             self.change_failed = True

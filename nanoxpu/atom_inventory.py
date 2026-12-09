@@ -21,6 +21,7 @@ STABLE_SOURCES = {
     "nanoxpu/atom_registry.py": "trusted factory registry",
     "nanoxpu/atoms.py": "dependency and lifecycle kernel",
     "nanoxpu/change_journal.py": "durable change decision boundary",
+    "nanoxpu/source_snapshot.py": "trusted content-addressed source loader",
     "nanoxpu/config.py": "configuration contract",
     "nanoxpu/runtime_identity.py": "runtime provenance",
     "nanoxpu/sampling_params.py": "request value contract",
