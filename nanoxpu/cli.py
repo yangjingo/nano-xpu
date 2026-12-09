@@ -6,6 +6,13 @@ import sys
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv == ["inspect", "inventory"]:
+        from nanoxpu.atom_inventory import inventory
+        report = inventory()
+        print(json.dumps(report, sort_keys=True))
+        if report["unclassified"] or report["stale"] or report["overlap"]:
+            raise SystemExit(1)
+        return
     if argv == ["inspect", "atoms"]:
         from nanoxpu.atom_catalog import scheduler_plan, cuda_platform_plan, cuda_execution_plan, host_plan, control_plan, frontend_plan, scheduler_profile_plan, planning_plan, node_plan
         from nanoxpu.runtime_identity import runtime_identity
@@ -66,6 +73,7 @@ def main(argv=None):
     inspect = commands.add_parser("inspect", help="Inspect implemented atom contracts")
     sub = inspect.add_subparsers(dest="inspect_command", required=True)
     sub.add_parser("atoms")
+    sub.add_parser("inventory", help="Audit atom-owned and stable framework source boundaries")
     sub.add_parser("manifest", help="Validate or compare a JSON atom plan without importing providers")
     commands.add_parser("runtime-info", help="Report actual imported package provenance without loading a model")
     if argv and argv[0] == "deploy":

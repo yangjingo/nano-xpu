@@ -215,7 +215,7 @@ def frontend_plan():
 def service_engine_plan(engine_impl):
     engine = Atom("service_engine", "state", engine_impl, ("service.engine@1",), owner="engine-thread",
                   tests=("tests/server/test_engine.py", "tests/engine/test_stage_engine.py"),
-                  sources=("nanoxpu/server/engine.py",))
+                  sources=("nanoxpu/server/engine.py", "nanoxpu/engine/stage_engine.py"))
     metadata = Atom("service_capabilities", "logic", "nanoxpu.server.metadata.Capabilities",
                     ("service.capabilities@1",), ("service.engine@1",),
                     tests=("tests/server/test_stage_http.py",),
