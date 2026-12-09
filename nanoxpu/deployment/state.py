@@ -107,18 +107,27 @@ def command_hash(argv):
 
 
 def process_identity(pid, owner):
-    process = psutil.Process(pid)
-    try:
-        if process.environ().get(OWNER_ENV) != owner:
-            raise RuntimeError("process ownership marker does not match")
-        return {"pid": pid, "created_at": process.create_time(), "user": process.username(),
-                "command_hash": command_hash(process.cmdline()), "owner": owner}
-    except psutil.AccessDenied:
-        # A process can exit after our status check, making /proc identity fields
-        # unreadable. Only a confirmed exit overrides denial for a live process.
-        if process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
-            raise psutil.ZombieProcess(pid) from None
-        raise
+    # /proc may deny environ/cmdline access while a process is exiting but
+    # before its status becomes ZOMBIE. Never equate AccessDenied with exit.
+    deadline = time.monotonic() + 0.5
+    while True:
+        process = psutil.Process(pid)
+        try:
+            if process.environ().get(OWNER_ENV) != owner:
+                if process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                    raise psutil.ZombieProcess(pid)
+                raise RuntimeError("process ownership marker does not match")
+            return {"pid": pid, "created_at": process.create_time(), "user": process.username(),
+                    "command_hash": command_hash(process.cmdline()), "owner": owner}
+        except psutil.AccessDenied:
+            try:
+                if process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                    raise psutil.ZombieProcess(pid) from None
+            except psutil.AccessDenied:
+                pass
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
 
 
 def owned_process(identity):
