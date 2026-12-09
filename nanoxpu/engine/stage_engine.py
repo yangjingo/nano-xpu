@@ -11,6 +11,8 @@ from typing import Protocol
 import uuid
 
 from nanoxpu.engine.scheduler import Scheduler
+from nanoxpu.atoms import Bindings, Bound
+from nanoxpu.atom_catalog import stage_plan
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.kv.descriptor import KVDescriptor
 from nanoxpu.kv.connector import KVConnector
@@ -39,7 +41,9 @@ class StageModel(Protocol):
     def content_digest(self, blocks, cached_tokens: int) -> str: ...
     def cancel_and_fence(self, timeout: float) -> bool: ...
     def decode(self, tokens: list[int]) -> str: ...
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Fence and close, including after partial start; raise if unsafe."""
+        ...
 
 
 class StageEngine:
@@ -59,20 +63,42 @@ class StageEngine:
         self.started = False
         self.owner = None
         self.closed = False
+        self.atoms = None
 
     def _owner(self):
         if threading.get_ident() != self.owner:
             raise RuntimeError("stage allocations belong to the engine thread")
 
     def start(self):
+        if self.owner is not None:
+            raise RuntimeError("stage engine cannot be started twice")
         self.owner = threading.get_ident()
-        self.model.start(self.config)
+        def implementation(value):
+            return f"{type(value).__module__}.{type(value).__qualname__}"
+
+        def bind_scheduler(deps):
+            model = deps["stage.model@1"]
+            self.scheduler = Scheduler(SimpleNamespace(
+                max_num_seqs=1, max_num_batched_tokens=self.config.max_num_batched_tokens,
+                eos=model.eos, kvcache_block_size=model.layout.block_size,
+                num_kvcache_blocks=model.num_blocks))
+            return Bound(self.scheduler)
+
+        def bind_lease(_):
+            self.leases = LeaseTable(self.max_leases, self.max_pinned_bytes)
+            return Bound(self.leases, close=self._close_leases)
+
+        plan = stage_plan(implementation(self.model),
+                          f"{implementation(self.connector)}:{self.connector.kind}:{self.connector.version}")
+        self.atoms = Bindings(plan, {
+            "stage_model": lambda _: Bound(self.model, self.model.close, lambda: self.model.start(self.config)),
+            "stage_scheduler": bind_scheduler,
+            "stage_transport": lambda _: Bound(self.connector, self.connector.close,
+                                                lambda: self.connector.start(self.config)),
+            "stage_lease": bind_lease,
+        })
+        self.atoms.start()
         layout = self.model.layout
-        self.scheduler = Scheduler(SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=self.config.max_num_batched_tokens,
-                                                   eos=self.model.eos, kvcache_block_size=layout.block_size,
-                                                   num_kvcache_blocks=self.model.num_blocks))
-        self.leases = LeaseTable(self.max_leases, self.max_pinned_bytes)
-        self.connector.start(self.config)
         self.capabilities = Capabilities(
             transport=self.connector.kind, transport_version=self.connector.version, connector_ready=True,
             fingerprints=Fingerprints(model=layout.model_fingerprint, tokenizer=layout.tokenizer_fingerprint,
@@ -260,19 +286,21 @@ class StageEngine:
                 del self.quarantine[lease_id]
         return self.healthy and self.leases.healthy
 
-    def close(self):
-        self._owner()
-        if self.closed:
-            return
-        if self.leases is not None:
-            self.leases.close()
+    def _close_leases(self):
+        self.leases.close()
         for lease_id, (seq, transfer, compute_pending) in list(self.quarantine.items()):
             if (transfer is None or transfer.cancel_and_fence(self.transfer_timeout)) and (not compute_pending or self._fence_model()):
                 self._release(seq)
                 del self.quarantine[lease_id]
         if self.quarantine:
             raise RuntimeError("destination transfers are not fenced; allocations remain quarantined")
-        self.connector.close()
-        self.model.close()
+    def close(self):
+        if self.owner is None:
+            return
+        self._owner()
+        if self.closed:
+            return
         self.started = False
+        if self.atoms is not None:
+            self.atoms.close()
         self.closed = True

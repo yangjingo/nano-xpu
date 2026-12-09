@@ -20,3 +20,18 @@ CUDA_PLATFORM = Atom("cuda_platform", "state", "nanoxpu.platform.CUDAPlatform",
 
 def cuda_platform_plan():
     return resolve((CUDA_PLATFORM,), ("cuda",))
+
+
+def stage_plan(model_impl: str, connector_impl: str):
+    """Only an injected stage adapter is declared; this does not enable device PD."""
+    model = Atom("stage_model", "state", model_impl, ("stage.model@1",),
+                 owner="stage-engine", tests=("tests/engine/test_stage_engine.py",))
+    sched = Atom("stage_scheduler", "logic", "nanoxpu.engine.scheduler.Scheduler",
+                 ("stage.scheduler@1",), ("stage.model@1",), tests=("tests/engine",))
+    transport = Atom("stage_transport", "state", connector_impl, ("kv.transfer@1",),
+                     ("stage.model@1", "stage.scheduler@1"), owner="stage-engine",
+                     tests=("tests/kv", "tests/engine/test_stage_engine.py"))
+    lease = Atom("stage_lease", "state", "nanoxpu.kv.leases.LeaseTable",
+                 ("kv.lease@1",), ("kv.transfer@1", "stage.scheduler@1"),
+                 owner="stage-engine", tests=("tests/kv", "tests/engine/test_stage_engine.py"))
+    return resolve((model, sched, transport, lease))
