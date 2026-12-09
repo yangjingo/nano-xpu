@@ -100,6 +100,8 @@ def test_empty_policy_rebind_preserves_state_and_rejects_busy_or_failed_candidat
     from nanoxpu.atom_catalog import DECODE
     atom, policy = replace(PREFILL, impl="test.cap2"), Cap()
     old = scheduler.atom_plan.identity
+    before = {a["id"]: a["instance_id"] for a in scheduler.atoms.snapshot()["atoms"]}
+    runtime = scheduler.atoms
     blocks, requests = scheduler.block_manager, scheduler.request_state
     args = dict(base_identity=old, prefill=policy, prefill_atom=atom,
                 decode=scheduler.decode_policy, decode_atom=DECODE, quiesce=lambda: True,
@@ -119,6 +121,10 @@ def test_empty_policy_rebind_preserves_state_and_rejects_busy_or_failed_candidat
         scheduler.apply_policies(**{**args, "quiesce": lambda: False})
     result = scheduler.apply_policies(**{**args, "verify": lambda p, d: True})
     assert result["retained_state"] == ["blocks", "requests"]
+    after = {a["id"]: a["instance_id"] for a in scheduler.atoms.snapshot()["atoms"]}
+    assert scheduler.atoms is runtime
+    for key in ("blocks", "requests", "decode"):
+        assert before[key] == after[key]
     assert scheduler.block_manager is blocks and scheduler.request_state is requests
     assert not blocks.hash_to_block_id
     assert scheduler.atom_plan.identity != old

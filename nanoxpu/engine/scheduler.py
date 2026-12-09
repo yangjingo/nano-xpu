@@ -75,37 +75,33 @@ class Scheduler:
                 raise ValueError("changed policy requires a new declared identity")
         target = scheduler_plan(prefill_atom, decode_atom)
         impact = change_plan(self.atom_plan, target)
-        if not impact["changed_atoms"]:
-            return impact
+        providers = {prefill_atom.id: lambda _: Bound(prefill), decode_atom.id: lambda _: Bound(decode)}
+        replacements = {key: providers[key] for key in impact["changed_atoms"] if key in providers}
         self._changing_policy = True
         try:
-            if quiesce() is not True:
-                raise RuntimeError("policy change requires a positive quiescence proof")
-            if verify(prefill, decode) is not True:
-                raise ValueError("candidate policy verification failed")
-            candidate = Bindings(target, {
-                BLOCKS.id: lambda _: Bound(self.block_manager),
-                REQUESTS.id: lambda _: Bound(self.request_state),
-                prefill_atom.id: lambda _: Bound(prefill),
-                decode_atom.id: lambda _: Bound(decode),
-                "scheduler": lambda _: Bound(self),
-            }).start()
-            # No live requests or leases; conservatively invalidate prefix contents.
-            self.block_manager.invalidate_idle_prefixes()
-            self.atoms.close()
-            self.atoms, self.atom_plan = candidate, target
-            self.prefill_policy, self.decode_policy = prefill, decode
-            return {**impact, "action": "empty_policy_rebind", "retained_state": [BLOCKS.id, REQUESTS.id]}
+            result = self.atoms.apply(
+                target, base_identity=base_identity, replacements=replacements, quiesce=quiesce,
+                verify=lambda values: verify(values["sched.prefill@1"], values["sched.decode@1"]),
+                before_commit=self.block_manager.invalidate_idle_prefixes,
+            )
+            if result["action"] != "no_change":
+                self.atom_plan = self.atoms.plan
+                self.prefill_policy = self.atoms.get("sched.prefill@1")
+                self.decode_policy = self.atoms.get("sched.decode@1")
+                result["action"] = "empty_policy_rebind"
+            return result
         finally:
             self._changing_policy = False
+            if not self.atoms.ready:
+                self.policy_failed = True
 
     def is_finished(self):
         return self.request_state.empty()
 
     def add(self, seq: Sequence):
         self.atoms._check_owner()
-        if self._changing_policy:
-            raise RuntimeError("scheduler admission is closed during policy change")
+        if self._changing_policy or not self.atoms.ready or self.policy_failed:
+            raise RuntimeError("scheduler admission is closed")
         self.waiting.append(seq)
 
     def schedule(self) -> tuple[list[Sequence], bool]:
