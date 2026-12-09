@@ -46,6 +46,8 @@ class RepositoryEvolution:
         if self.base.path != candidate.path or self.base.plan.mode != candidate.plan.mode:
             raise ValueError("evolution requires the same cluster ledger and topology mode")
         evidence = read_receipt(snapshot, receipt)
+        if evidence.get("baseline_revision") != self.base.plan.profile.runtime.expected_nano_xpu_revision:
+            raise ValueError("candidate receipt must include the recorded baseline regression")
         if evidence["revision"] != candidate.plan.profile.runtime.expected_nano_xpu_revision:
             raise ValueError("candidate deployment revision does not match verified snapshot")
         if self.base.plan.config_hash == candidate.plan.config_hash:

@@ -25,12 +25,14 @@ def environment_identity():
                              "dependencies": versions}, sort_keys=True).encode()).hexdigest()
 
 
-def verify_candidate(snapshot, receipt, *, timeout=300, python=sys.executable):
+def verify_candidate(snapshot, receipt, *, timeout=300, baseline=None):
     """Fixed CPU gate; run outside the active engine, do not install candidate."""
+    python = sys.executable
     source = Path(snapshot).resolve()
     record = verify_snapshot(source)
+    base = verify_snapshot(baseline) if baseline is not None else None
     receipt = Path(receipt).resolve()
-    if receipt.is_relative_to(source):
+    if receipt.is_relative_to(source) or (baseline is not None and receipt.is_relative_to(Path(baseline).resolve())):
         raise ValueError("receipt must live outside immutable snapshot")
     receipt.unlink(missing_ok=True)  # A failed rerun cannot reuse an old receipt.
     started = time.monotonic()
@@ -55,12 +57,27 @@ def verify_candidate(snapshot, receipt, *, timeout=300, python=sys.executable):
                        "--strict-markers", "--junitxml=" + str(Path(tmp) / "cpu.xml")]),
             ("report", [python, ".github/ci/check_junit.py", str(Path(tmp) / "cpu.xml")]),
         ]
+        if base is not None:
+            # Run the trusted baseline suite against candidate code as a separate
+            # gate, not candidate-modified tests alone. Copy into a second tree
+            # to preserve the candidate's test and fixture paths.
+            regression = Path(tmp) / "regression"
+            shutil.copytree(work, regression)
+            shutil.rmtree(regression / "tests")
+            shutil.copytree(Path(baseline) / "tests", regression / "tests")
+            checks += [
+                ("baseline_cpu", [python, "-m", "pytest", "-q", "tests", "--ignore=tests/integration",
+                                  "--strict-markers", "--junitxml=" + str(Path(tmp) / "base.xml")]),
+                ("baseline_report", [python, str(Path(baseline).resolve() / ".github/ci/check_junit.py"), str(Path(tmp) / "base.xml")]),
+            ]
         evidence = []
         for name, args in checks:
             remaining = timeout - (time.monotonic() - started)
             if remaining <= 0:
                 raise TimeoutError("candidate verification exceeded deadline")
-            result = subprocess.run(args, cwd=work, env=env, capture_output=True,
+            cwd = regression if name.startswith("baseline_") else work
+            check_env = {**env, "PYTHONPATH": str(cwd)}
+            result = subprocess.run(args, cwd=cwd, env=check_env, capture_output=True,
                                     timeout=remaining, text=True, errors="replace")
             evidence.append({"check": name, "returncode": result.returncode,
                              "output_sha256": sha256((result.stdout + result.stderr).encode()).hexdigest()})
@@ -72,8 +89,12 @@ def verify_candidate(snapshot, receipt, *, timeout=300, python=sys.executable):
             if not file.is_file() or file.is_symlink() or sha256(file.read_bytes()).hexdigest() != expected["sha256"]:
                 raise RuntimeError("candidate test modified tracked input")
         verify_snapshot(source)
+        if base is not None:
+            verify_snapshot(baseline)
     receipt_data = {"schema_version": 1, "snapshot": record["identity"],
                     "revision": record["revision"], "environment": environment_identity(),
+                    "baseline": base["identity"] if base else None,
+                    "baseline_revision": base["revision"] if base else None,
                     "checks": evidence, "status": "cpu_verified"}
     atomic_json(receipt, receipt_data)
     return receipt_data
@@ -82,10 +103,13 @@ def verify_candidate(snapshot, receipt, *, timeout=300, python=sys.executable):
 def read_receipt(snapshot, receipt):
     record = verify_snapshot(snapshot)
     result = json.loads(Path(receipt).read_text(encoding="utf-8"))
+    expected_checks = ["source", "budget", "compile", "inventory", "cpu", "report"]
+    if result.get("baseline") is not None:
+        expected_checks += ["baseline_cpu", "baseline_report"]
     if (result.get("schema_version") != 1 or result.get("snapshot") != record["identity"]
             or result.get("revision") != record["revision"] or result.get("status") != "cpu_verified"
             or [c.get("check") for c in result.get("checks", [])] !=
-               ["source", "budget", "compile", "inventory", "cpu", "report"]
+               expected_checks
             or any(c.get("returncode") != 0 for c in result["checks"])):
         raise ValueError("candidate verification receipt mismatch")
     return result

@@ -15,7 +15,7 @@ def setup(tmp_path, monkeypatch):
     candidate = Controller(replace(base.plan, config_hash="c" * 64, profile=profile),
                            root=tmp_path, executor=fixture, http=base.http)
     monkeypatch.setattr("nanoxpu.deployment.evolution.read_receipt",
-                        lambda *_: {"revision": "b" * 40, "snapshot": "d" * 64})
+                        lambda *_: {"revision": "b" * 40, "snapshot": "d" * 64, "baseline_revision": "a" * 40})
     return base, candidate, fixture
 
 
