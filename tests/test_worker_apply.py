@@ -150,3 +150,33 @@ def test_tp_collective_bearing_change_plans_restart_instead_of_unsafe_apply(monk
         runner.apply_atoms(target, base_identity=base, verify=lambda _: True, empty=lambda: True)
     assert runner.apply_healthy(base) and runner.run([], False) == ["old"]
     runner.platform_atoms.close()
+
+
+def test_worker_source_package_changes_helper_without_reallocating_weights(tmp_path, monkeypatch):
+    from nanoxpu.change_journal import ChangeJournal
+    from nanoxpu.engine.rank_change import ChangeRejected
+    monkeypatch.setenv("NANO_XPU_STATE_DIR", str(tmp_path / "state"))
+    runner, _, weight, _ = fixture(monkeypatch)
+    runner.config.engine_generation = "g1"
+    runner.change_journal = ChangeJournal(tmp_path / "decision.json")
+    package = tmp_path / "provider"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "from nanoxpu.atoms import Bound\nfrom .helper import name\n"
+        "def build(deps): return Bound(name)\n")
+    helper = package / "helper.py"
+    helper.write_text("name = 'first'\n")
+    base = runner.platform_atoms.plan.identity
+    first = runner.stage_source("cuda_gqa", package)
+    runner.apply_atoms(first, base_identity=base, verify=lambda _: True, empty=lambda: True)
+    assert runner.run([], False) == ["first"]
+    helper.write_text("name = 'second'\n")
+    second = runner.stage_source("cuda_gqa", package)
+    with pytest.raises(ChangeRejected):
+        runner.apply_atoms(second, base_identity=first.identity, verify=lambda _: False, empty=lambda: True)
+    assert runner.run([], False) == ["first"]
+    runner.apply_atoms(second, base_identity=first.identity, verify=lambda _: True, empty=lambda: True)
+    assert runner.run([], False) == ["second"]
+    assert runner.platform_atoms.get("model.weights@1") is weight
+    assert runner.change_journal.selected_plan() == second
+    runner.platform_atoms.close()
