@@ -112,6 +112,19 @@ nano-xpu serve down --name qwen-cpu
 端口时，以服务返回的 `router_url` 为准。需要收集日志时，在停止前执行
 `nano-xpu serve logs --name qwen-cpu`。
 
+## 本机流式请求
+
+将下面请求发给单 rank 合部 worker 的 HTTP 地址。PowerShell 示例使用
+`curl.exe -N` 禁用客户端输出缓冲。以下端口和模型名应与本机启动参数一致。
+
+```powershell
+'{"model":"qwen-cpu","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":32,"stream":true}' |
+  curl.exe -N -sS --fail-with-body -H 'Content-Type: application/json' --data-binary '@-' http://127.0.0.1:8000/v1/chat/completions
+```
+
+每条 `data:` 记录携带一个角色、文本增量或结束原因。收到
+`data: [DONE]` 后结束读取。同一个 worker 忙时会返回 `429 engine_busy`。
+
 ## Qwen 配置启动
 
 准备实际模型服务时，先阅读[部署配置](deploy.md)，保存拓扑与公共 profile，并准备节点上的模型、Python 环境、router 和 SSH。启动脚本只负责把选定配置交给 Controller；模型不会由它下载，远端依赖也不会由它自动安装。

@@ -63,6 +63,7 @@ The CPU worker uses FP32, eager execution and an explicit KV page budget
 [CPU deployment profile](examples/deploy.md#qwen25-cpu-合部部署) and
 [serve and curl example](examples/server.md#qwen25-cpu-启动与请求).
 See [CPU acceptance](docs/testing.md#real-qwen25-cpu-acceptance) for CI evidence.
+For direct single-rank worker access, see the [streaming curl request](examples/server.md#本机流式请求).
 
 ## Model Download
 
