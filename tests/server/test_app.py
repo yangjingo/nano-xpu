@@ -92,7 +92,7 @@ def test_routes_and_lifecycle(tmp_path):
 
 @pytest.mark.parametrize("changes", [
     {"messages": []}, {"messages": [{"role": "user", "content": ["image"]}]},
-    {"temperature": 0}, {"temperature": "0.6"}, {"temperature": True},
+    {"temperature": -0.1}, {"temperature": "0.6"}, {"temperature": True},
     {"stream": True}, {"stream": "false"}, {"n": 2}, {"n": True},
     {"max_tokens": 0}, {"max_tokens": True}, {"max_tokens": "8"},
     {"stop": ["end"]}, {"tools": []},
