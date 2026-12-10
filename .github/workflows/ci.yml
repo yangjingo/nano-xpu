@@ -38,6 +38,12 @@ jobs:
           python -m ruff check .
           python -m compileall -q nanoxpu tests .github/ci
           python -m unittest discover -s .github/ci -p 'test_*.py' -v
+      - name: Check bounded rank-change protocol and missing-barrier mutant
+        run: |
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl --fail --location --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
+          echo "28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b  $jar" | sha256sum -c -
+          python tests/formal/check.py java "$jar"
       - name: Check workflow syntax
         env:
           ACTIONLINT_VERSION: '1.7.12'
