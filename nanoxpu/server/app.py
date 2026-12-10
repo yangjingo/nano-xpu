@@ -244,9 +244,10 @@ class EngineService:
             raise
         return failure if failure is not None else ChatStreamResponse(outgoing, task)
 
-    async def apply_worker_atoms(self, target, *, base_identity, verify, wait_seconds=0):
+    async def apply_worker_atoms(self, target, *, base_identity, verify, wait_seconds=0, base_epoch=None):
         return await self._apply_engine_change("apply_worker_atoms", target, wait_seconds=wait_seconds,
-                                               base_identity=base_identity, verify=verify)
+                                               base_identity=base_identity, verify=verify,
+                                               **({} if base_epoch is None else {"base_epoch": base_epoch}))
 
     async def apply_host_atoms(self, target, *, base_identity, verify, wait_seconds=0):
         return await self._apply_engine_change("apply_host_atoms", target, wait_seconds=wait_seconds,

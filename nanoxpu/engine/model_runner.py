@@ -33,6 +33,7 @@ from nanoxpu.utils.loader import load_model
 
 
 class ModelRunner:
+    completed_steps = 0
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event], *, selected_plan=None, providers=(), change_conn=None, change_peers=()):
         self.config = config
@@ -194,14 +195,9 @@ class ModelRunner:
             raise RuntimeError("worker apply requires an empty engine")
         target, factories = select_factories(self.default_plan, self.default_factories,
                                             selected=target, alternatives=self.providers)
-        impact = change_plan(runtime.plan, target)
-        affected = set(impact["affected_atoms"])
-        if affected & {"cuda_platform", "cuda_device", "cpu_device", "collective", "model_weights", "tp_channel"}:
-            raise ValueError("platform, topology or weight changes require restart")
-        if self.world_size > 1 and affected & {"physical_kv", "cuda_graph", "warmup"}:
-            raise ValueError("TP collective-bearing rebuild requires device-qualified restart")
-        if "physical_kv" in impact["changed_atoms"]:
-            raise ValueError("physical KV implementation changes require restart")
+        impact = self._change_impact(target)
+        if impact["action"] == "restart_group":
+            raise ValueError("change requires verified execution-group restart")
         replacements = {key: factories[key] for key in impact["changed_atoms"]}
         device = runtime.get("platform.device@1")
         self._change_capacity = self.config.num_kvcache_blocks
@@ -269,6 +265,9 @@ class ModelRunner:
             raise ValueError("stale atom plan identity")
         select_factories(self.default_plan, self.default_factories,
                          selected=target, alternatives=self.providers)
+        return self._change_impact(target)
+
+    def _change_impact(self, target):
         impact = change_plan(self.platform_atoms.plan, target)
         affected = set(impact["affected_atoms"])
         restart = bool(affected & {"cuda_platform", "cuda_device", "cpu_device", "collective", "model_weights", "tp_channel"}
@@ -350,7 +349,7 @@ class ModelRunner:
                 snapshot = reply[2]
                 if (snapshot["rank"] != rank or snapshot["generation"] != local["generation"]
                     or snapshot["plan_identity"] != local["plan_identity"] or snapshot["epoch"] != local["epoch"]
-                    or not snapshot["ready"]
+                    or snapshot["completed_steps"] != local["completed_steps"] or not snapshot["ready"]
                     or snapshot["change_failed"]):
                     raise ChangeUncertain("rank identities or health do not match")
                 snapshots.append(snapshot)
@@ -368,6 +367,7 @@ class ModelRunner:
 
     def runtime_snapshot(self):
         result = self.platform_atoms.snapshot()
+        result["completed_steps"] = self.completed_steps
         result["rank"] = self.rank
         result["process"] = process_stamp()
         result["generation"] = self.config.engine_generation
@@ -410,4 +410,6 @@ class ModelRunner:
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         if not self.apply_healthy() or self.step_executor is None:
             raise RuntimeError("worker composition unavailable")
-        return self.step_executor(seqs, is_prefill)
+        result = self.step_executor(seqs, is_prefill)
+        self.completed_steps += 1
+        return result

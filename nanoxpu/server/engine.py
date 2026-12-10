@@ -137,10 +137,10 @@ class NanoEngine:
             if not seq.is_finished:
                 llm.abort_request(seq)
 
-    def apply_worker_atoms(self, target, *, base_identity, verify):
+    def apply_worker_atoms(self, target, *, base_identity, verify, base_epoch=None):
         if self.llm is None:
             raise RuntimeError("engine not initialized")
-        return self.llm.apply_worker_atoms(target, base_identity=base_identity, verify=verify)
+        return self.llm.apply_worker_atoms(target, base_identity=base_identity, verify=verify, base_epoch=base_epoch)
 
     def apply_host_atoms(self, target, *, base_identity, verify):
         return self.llm.apply_host_atoms(target, base_identity=base_identity, verify=verify)

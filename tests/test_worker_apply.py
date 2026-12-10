@@ -180,3 +180,19 @@ def test_worker_source_package_changes_helper_without_reallocating_weights(tmp_p
     assert runner.platform_atoms.get("model.weights@1") is weight
     assert runner.change_journal.selected_plan() == second
     runner.platform_atoms.close()
+
+
+def test_group_inspect_rejects_rank_at_earlier_step(monkeypatch):
+    from nanoxpu.engine.rank_change import ChangeUncertain
+    runner, _, _, _ = fixture(monkeypatch)
+    runner.config.engine_generation = "generation"
+    runner.run([], False)
+    assert runner.runtime_snapshot()["completed_steps"] == 1
+    runner.world_size = 2
+    peer_snapshot = dict(runner.runtime_snapshot(), rank=1, completed_steps=0)
+    reply = []
+    runner.write_shm = lambda method, txid: reply.append((txid, "snapshot", peer_snapshot))
+    runner.change_peers = [SimpleNamespace(poll=lambda _: True, recv=lambda: reply.pop())]
+    with pytest.raises(ChangeUncertain, match="do not match"):
+        runner.inspect_group()
+    assert not runner.apply_healthy()
