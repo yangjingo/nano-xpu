@@ -59,7 +59,8 @@ def select_factories(default: Plan, factories, *, selected: Plan | None = None, 
         raise ValueError("manifest changes required scope slots")
     for key, atom in desired.items():
         old = original[key]
-        if (atom.kind, atom.provides, atom.requires, atom.owner, atom.startup_only) != (old.kind, old.provides, old.requires, old.owner, old.startup_only):
+        fixed = ("kind", "provides", "requires", "owner", "startup_only", "by_address", "by_value")
+        if any(getattr(atom, field) != getattr(old, field) for field in fixed):
             raise ValueError("manifest changes scope contract or ownership")
     base = ProviderRegistry.from_plan(default, factories)
     registry = ProviderRegistry((*base.entries.values(), *alternatives))

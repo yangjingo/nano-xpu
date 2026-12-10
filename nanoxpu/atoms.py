@@ -24,6 +24,8 @@ class Atom:
     tests: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
     startup_only: tuple[str, ...] = ()
+    by_address: tuple[str, ...] = ()
+    by_value: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not all(isinstance(v, str) and v for v in (self.id, self.impl)) or self.kind not in ("logic", "state", "artifact"):
@@ -31,10 +33,14 @@ class Atom:
         if not isinstance(self.owner, str) or (self.kind != "logic" and not self.owner):
             raise ValueError("state/artifact requires an explicit owner")
         if not self.provides or any(not isinstance(v, tuple) for v in
-                (self.provides, self.requires, self.capabilities, self.tests, self.sources, self.startup_only)):
+                (self.provides, self.requires, self.capabilities, self.tests, self.sources, self.startup_only, self.by_address, self.by_value)):
             raise ValueError("atom contracts must be immutable tuples")
-        if any(not isinstance(v, str) or not v for group in (self.provides, self.requires, self.capabilities, self.tests, self.sources, self.startup_only) for v in group):
+        if any(not isinstance(v, str) or not v for group in (self.provides, self.requires, self.capabilities, self.tests, self.sources, self.startup_only, self.by_address, self.by_value) for v in group):
             raise ValueError("atom declarations require nonempty string entries")
+        captured = self.by_address + self.by_value
+        if (len(set(captured)) != len(captured) or not set(captured) <= set(self.requires)
+                or set(captured).intersection(self.startup_only) or (captured and self.kind != "artifact")):
+            raise ValueError("invalid artifact capture bindings")
         if not set(self.startup_only) <= set(self.requires) or len(set(self.startup_only)) != len(self.startup_only):
             raise ValueError("startup-only dependencies must be declared in requires")
         for contracts in (self.provides, self.requires):
@@ -49,7 +55,8 @@ class Plan:
 
     def public_dict(self):
         return {"schema_version": 1, "capabilities": list(self.capabilities),
-                "atoms": [asdict(atom) for atom in self.atoms]}
+                "atoms": [{k: v for k, v in asdict(atom).items() if v or k not in ("by_address", "by_value")}
+                          for atom in self.atoms]}
 
     @property
     def identity(self):
@@ -344,6 +351,23 @@ class Bindings:
         if not self.ready or self._changing:
             raise RuntimeError("bindings not ready")
         return self._values[contract]
+
+    def capture_guard(self, atom_id):
+        """Bind captured instance identities once. Address providers expose a storage token."""
+        self._check_owner()
+        atom = next(a for a in self.plan.atoms if a.id == atom_id)
+        providers = {c: a.id for a in self.plan.atoms for c in a.provides}
+        ids = tuple(providers[c] for c in atom.by_address + atom.by_value)
+        addresses = tuple(self._values[c].storage_token for c in atom.by_address)
+
+        def signature():
+            return tuple(self._instances.get(i) for i in ids), tuple(read() for read in addresses)
+
+        captured = signature()
+        def check():
+            if signature() != captured:
+                raise RuntimeError("stale artifact capture; rebuild before replay")
+        return check
 
     def reference(self, contract):
         self.get(contract)  # Requires an active, owner-local scope.

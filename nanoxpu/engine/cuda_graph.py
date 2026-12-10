@@ -12,11 +12,12 @@ def graph_buckets(max_bs):
 
 
 class CUDAGraphRunner:
-    def __init__(self, torch, model, config, device=None):
+    def __init__(self, torch, model, config, device=None, *, check_capture=None):
         self.torch, self.model, self.config = torch, model, config
         self.device = CUDADeviceOps(torch) if device is None else device
         self.buckets = graph_buckets(min(config.max_num_seqs, 512))
         self.graphs = {}
+        self.check_capture = check_capture
         self.pool = None
         self.vars = None
 
@@ -52,6 +53,8 @@ class CUDAGraphRunner:
         return 0 < size <= self.buckets[-1] and bool(self.graphs)
 
     def replay(self, input_ids, positions, context):
+        if self.check_capture is not None:
+            self.check_capture()
         bs = input_ids.size(0)
         if not self.supports(bs):
             raise ValueError("batch outside captured graph capacity")

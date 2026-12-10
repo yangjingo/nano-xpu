@@ -43,3 +43,20 @@ def test_graph_close_fences_before_releasing_artifact():
     graph.close()
     assert events == ["fence", "safe"]
     assert graph.vars is None and not graph.graphs and graph.pool is None
+
+
+def test_capture_rejects_changed_storage_before_any_replay():
+    from nanoxpu.atoms import Bindings, Bound
+    plan = cuda_execution_plan(False)
+    address = [1, 1234]
+    resources = {a.id: (lambda _: Bound(object())) for a in plan.atoms}
+    resources["physical_kv"] = lambda _: Bound(SimpleNamespace(storage_token=lambda: tuple(address)))
+    runtime = Bindings(plan, resources).start()
+    guard = runtime.capture_guard("cuda_graph")
+    guard()
+    address[0] += 1  # Even reallocating at the same numerical address is stale.
+    graph = CUDAGraphRunner(object(), object(), SimpleNamespace(max_num_seqs=1),
+                            device=object(), check_capture=guard)
+    with pytest.raises(RuntimeError, match="stale artifact"):
+        graph.replay(None, None, None)
+    runtime.close()

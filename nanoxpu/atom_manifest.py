@@ -13,16 +13,15 @@ def parse_manifest(document):
         raise ValueError("unsupported manifest schema")
     if not isinstance(document["capabilities"], (list, tuple)) or not isinstance(document["atoms"], (list, tuple)):
         raise ValueError("manifest capabilities and atoms must be arrays")
-    atoms = []
     return resolve((parse_atom(item) for item in document["atoms"]), document["capabilities"])
 
 
 def parse_atom(item):
-    fields = {"id", "kind", "impl", "provides", "requires", "owner", "capabilities", "tests", "sources", "startup_only"}
+    fields = {"id", "kind", "impl", "provides", "requires", "owner", "capabilities", "tests", "sources", "startup_only", "by_address", "by_value"}
     if not isinstance(item, dict) or not {"id", "kind", "impl", "provides"} <= item.keys() or not item.keys() <= fields:
         raise ValueError("invalid atom manifest fields")
     values = dict(item)
-    for key in ("provides", "requires", "capabilities", "tests", "sources", "startup_only"):
+    for key in ("provides", "requires", "capabilities", "tests", "sources", "startup_only", "by_address", "by_value"):
         if key in values:
             if not isinstance(values[key], (list, tuple)):
                 raise ValueError(f"{key} must be an array")

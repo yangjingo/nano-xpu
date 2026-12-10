@@ -100,7 +100,8 @@ class ModelRunner:
             return Bound(pool, pool.close, start)
 
         def bind_graph(deps):
-            graph = CUDAGraphRunner(torch, deps["model.exec@1"].model, config, deps["platform.device@1"])
+            graph = CUDAGraphRunner(torch, deps["model.exec@1"].model, config, deps["platform.device@1"],
+                                    check_capture=self.platform_atoms.capture_guard(CUDA_GRAPH.id))
             return Bound(graph, graph.close, graph.capture)
 
         def bind_step(deps):

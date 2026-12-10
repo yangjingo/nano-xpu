@@ -19,8 +19,12 @@ class PagedKVPool:
         self.device = CUDADeviceOps(torch) if device is None else device
         self.cache = None
         self.attached = []
+        self.allocation_epoch = 0
         self.fixed_blocks = fixed_blocks
         self.cpu_blocks = cpu_blocks
+
+    def storage_token(self):
+        return (self.allocation_epoch, self.cache.data_ptr() if self.cache is not None else None)
 
     def start(self):
         if self.cache is not None:
@@ -44,6 +48,7 @@ class PagedKVPool:
         if len(layers) != shape[1]:
             raise ValueError("KV layout does not match model layers")
         self.cache = self.device.empty(*shape)
+        self.allocation_epoch += 1
         for i, layer in enumerate(layers):
             self.attached.append((layer, layer.k_cache, layer.v_cache))
             layer.k_cache = self.cache[0, i]
