@@ -27,10 +27,14 @@ class LLMEngine:
 
     def __init__(self, model, *, worker_manifest=None, worker_providers=(),
                  host_manifest=None, host_providers=(), recovery_stopped=None,
-                 recovery_verify=None, restart_candidate=False, **kwargs):
+                 recovery_verify=None, restart_candidate=False, track_trial=False, **kwargs):
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
+        self._trial_inputs = None
+        if track_trial:
+            from nanoxpu.trial import startup_inputs
+            self._trial_inputs = startup_inputs(config)
         worker_options = {}
         journal = ChangeJournal.for_instance(config.instance_id)
         previous = journal.read()
@@ -300,6 +304,10 @@ class LLMEngine:
             else:
                 self._execution_failed = True
                 self.host_step = None
+
+    def trial_record(self):
+        from nanoxpu.trial import trial_record
+        return trial_record(self)
 
     def inspect_config(self):
         from nanoxpu.config import CONFIG_BINDINGS

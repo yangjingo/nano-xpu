@@ -84,7 +84,7 @@ def run_steps(llm, tokens, expected):
 
 def exercise_runtime(root, model, short, long, outputs):
     llm = LLM(model, device="cpu", max_num_batched_tokens=128, max_model_len=512,
-              max_num_seqs=2, cpu_kv_blocks=8)
+              max_num_seqs=2, cpu_kv_blocks=8, track_trial=True)
     try:
         cold = run_steps(llm, long, outputs[1])
         warm = run_steps(llm, long, outputs[1])
@@ -150,12 +150,16 @@ def exercise_runtime(root, model, short, long, outputs):
         assert runtime.get("model.weights@1").model is weights
         assert runtime.get("kv.physical@1").cache is pool
         run_steps(llm, short, outputs[0])
+        prior_trial = llm.trial_record()["identity"]
         config = llm.apply_config("max_num_seqs", 1, base_epoch=0)
+        assert llm.trial_record()["identity"] != prior_trial
         assert config["bindings"]["max_num_seqs"]["value"] == 1 and llm.scheduler.max_num_seqs == 1
         config = llm.apply_config("scheduler_policy", "greedy", base_epoch=1)
         assert config["epoch"] == 2 and config["bindings"]["scheduler_policy"]["value"] == "greedy"
         run_steps(llm, short, outputs[0])
-        return {"cold": cold, "prefix_hit": warm, "apply_ms": apply_ms, "rollback_ms": rollback_ms,
+        record = llm.trial_record()
+        (root / "trial.json").write_text(json.dumps(record), encoding="utf-8")
+        return {"trial_identity": record["identity"], "cold": cold, "prefix_hit": warm, "apply_ms": apply_ms, "rollback_ms": rollback_ms,
                 "retained": result["retained_state"], "selected_plan": target.identity}
     finally:
         llm.exit()
@@ -239,6 +243,15 @@ def main():
         os.environ["NANO_XPU_STATE_DIR"] = str(root / "state")
         report = exercise_runtime(root, model, short, long, expected)
         gc.collect()
+        refs = [{"input_ids": ids, "expected_ids": result} for ids, result in zip((short, long), expected)]
+        reference_path = root / "reference.json"
+        reference_path.write_text(json.dumps(refs), encoding="utf-8")
+        cold = subprocess.check_output([sys.executable, "-m", "nanoxpu", "evolve", "verify-trial",
+            str(root / "trial.json"), "--model", model, "--reference", str(reference_path),
+            "--receipt", str(root / "cold.json")], timeout=180, text=True)
+        report["cold_verification"] = json.loads(cold)
+        assert report["cold_verification"]["identity"] == report["trial_identity"]
+        assert report["cold_verification"]["pid"] != os.getpid()
         cli = subprocess.check_output([sys.executable, "-m", "nanoxpu", "generate", model, PROMPT],
                                       text=True, timeout=90)
         assert json.loads(cli)["token_ids"] == expected[0]

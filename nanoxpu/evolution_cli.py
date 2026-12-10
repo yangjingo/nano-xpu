@@ -43,6 +43,11 @@ def main(argv=None):
     verify.add_argument("--baseline", required=True)
     verify.add_argument("--receipt", required=True)
     verify.add_argument("--timeout", type=int, default=300)
+    trial = commands.add_parser("verify-trial", help="Cold-start a recorded trial and compare independent greedy IDs")
+    trial.add_argument("record")
+    trial.add_argument("--model", required=True)
+    trial.add_argument("--reference", required=True)
+    trial.add_argument("--receipt", required=True)
     dist = commands.add_parser("distribute", help="Prepare verified repository checkout on deployment nodes")
     dist.add_argument("repository")
     dist.add_argument("--snapshot", required=True)
@@ -66,6 +71,9 @@ def main(argv=None):
             result = {"snapshot_path": str(stage_repository(args.repository, args.revision, args.store))}
         elif args.action == "plan":
             result = repository_impact(args.base, args.candidate)
+        elif args.action == "verify-trial":
+            from nanoxpu.trial import verify_trial
+            result = verify_trial(args.record, args.model, args.reference, args.receipt)
         elif args.action == "verify":
             result = verify_candidate(args.candidate, args.receipt, baseline=args.baseline, timeout=args.timeout)
         elif args.action == "distribute":
