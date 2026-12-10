@@ -72,7 +72,8 @@ class ModelRunner:
                 if cpu:
                     return Qwen3ForCausalLM(hf_config, unbound, unbound, deps["collective.tp@1"])
                 return Qwen3ForCausalLM(hf_config, unbound, unbound)
-            weights = ModelWeights(create, load_model, config.model, deps["platform.device@1"].synchronize)
+            loader = (lambda model, path: load_model(model, path, strict=True)) if cpu else load_model
+            weights = ModelWeights(create, loader, config.model, deps["platform.device@1"].synchronize)
             return Bound(weights, weights.close, weights.start)
 
         def bind_model_exec(deps):

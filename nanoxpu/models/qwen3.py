@@ -237,12 +237,13 @@ class Qwen3ForCausalLM(nn.Module):
         super().__init__()
         if getattr(config, "model_type", None) == "qwen2" and (
             getattr(config, "use_sliding_window", False) or getattr(config, "rope_scaling", None)
+            or "sliding_attention" in (getattr(config, "layer_types", None) or ())
         ):
             raise ValueError("Qwen2 requires full attention and default RoPE")
         self.model = Qwen3Model(config, attention_ops, ffn_executor, collective)
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size, collective=collective)
         if config.tie_word_embeddings:
-            self.lm_head.weight.data = self.model.embed_tokens.weight.data
+            self.lm_head.weight = self.model.embed_tokens.weight
 
     def forward(
         self,
