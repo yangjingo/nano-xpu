@@ -20,6 +20,7 @@ from nanoxpu.deployment.supervisor import detached_options, role_directory
 from nanoxpu.atom_catalog import node_plan
 from nanoxpu.atom_registry import bind_registered
 from nanoxpu.atoms import Bound
+from nanoxpu.deployment.node_snapshot import SnapshotTransfer, snapshot_rpc
 
 
 class ProcessSpec(StrictModel):
@@ -64,7 +65,7 @@ class ProcessSpec(StrictModel):
 
 
 class HelperRequest(StrictModel):
-    action: Literal["preflight", "start", "status", "logs", "stop"]
+    action: Literal["preflight", "start", "status", "logs", "stop", "snapshot"]
     name: str
     role_id: str
     spec: ProcessSpec | None = None
@@ -79,11 +80,14 @@ class HelperRequest(StrictModel):
     router_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{40}$")
     expected_snapshot: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     source_only: bool = False
+    snapshot_transfer: SnapshotTransfer | None = None
 
     _names = field_validator("name", "role_id")(safe_name)
 
     @model_validator(mode="after")
     def required_fields(self):
+        if (self.action == "snapshot") != (self.snapshot_transfer is not None):
+            raise ValueError("snapshot action requires its own payload")
         if self.action in ("start", "preflight") and (self.spec is None or self.spec.id != self.role_id):
             raise ValueError("start/preflight require a matching process spec")
         if (self.expected_snapshot or self.source_only) and self.action != "preflight":
@@ -311,8 +315,9 @@ def dispatch(request: HelperRequest, root=None):
         "node_start": lambda deps: Bound(lambda req, path: start(req, path, status_check=deps["node.status@1"])),
         "node_stop": lambda _: Bound(stop),
         "node_logs": lambda _: Bound(logs),
+        "node_snapshot": lambda _: Bound(snapshot_rpc),
         "node_agent": lambda deps: Bound(NodeAgent(deps["node.root@1"], {
-            name: deps[f"node.{name}@1"] for name in ("preflight", "status", "start", "stop", "logs")
+            name: deps[f"node.{name}@1"] for name in ("preflight", "status", "start", "stop", "logs", "snapshot")
         })),
     }).start()
     try:

@@ -43,6 +43,11 @@ def main(argv=None):
     verify.add_argument("--baseline", required=True)
     verify.add_argument("--receipt", required=True)
     verify.add_argument("--timeout", type=int, default=300)
+    dist = commands.add_parser("distribute", help="Prepare verified repository checkout on deployment nodes")
+    dist.add_argument("repository")
+    dist.add_argument("--snapshot", required=True)
+    dist.add_argument("--receipt", required=True)
+    dist.add_argument("-f", "--file", required=True)
     rollout = commands.add_parser("rollout", help="Stop recorded deployment and activate prepared candidate checkout")
     rollout.add_argument("--name", required=True)
     rollout.add_argument("-f", "--file", required=True)
@@ -63,6 +68,14 @@ def main(argv=None):
             result = repository_impact(args.base, args.candidate)
         elif args.action == "verify":
             result = verify_candidate(args.candidate, args.receipt, baseline=args.baseline, timeout=args.timeout)
+        elif args.action == "distribute":
+            from nanoxpu.deployment.planner import plan_file
+            from nanoxpu.deployment.ssh import SSHExecutor
+            from nanoxpu.deployment.node_snapshot import distribute
+            from nanoxpu.repository_candidate import read_receipt
+            read_receipt(args.snapshot, args.receipt)
+            deployment = plan_file(args.file)
+            result = distribute(args.repository, args.snapshot, deployment, SSHExecutor(deployment.profile))
         else:
             from nanoxpu.deployment.controller import Controller
             from nanoxpu.deployment.evolution import RepositoryEvolution
