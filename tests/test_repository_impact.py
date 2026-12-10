@@ -48,3 +48,19 @@ def test_native_and_unknown_runtime_sources_force_full_impact(tmp_path):
     assert result["unknown_sources"] == ["nanoxpu/unknown.py"]
     assert result["build_inputs"] == ["kernel.cu"]
     assert result["scopes"]["scope"]["affected_atoms"] == ["a"]
+
+
+def test_native_recipe_and_rust_only_changes_affect_all_scopes(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "config", "user.name", "test")
+    (repo / "main.rs").write_text("fn main() {}")
+    base = stage_repository(repo, commit(repo), tmp_path / "store")
+    (repo / "main.rs").write_text("fn main() { return; }")
+    (repo / "native-build.json").write_text("{}")
+    target = stage_repository(repo, commit(repo), tmp_path / "store")
+    result = repository_impact(base, target)
+    assert result["build_inputs"] == ["main.rs", "native-build.json"]
+    assert result["scopes"] and all(scope["affected_atoms"] for scope in result["scopes"].values())

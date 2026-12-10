@@ -52,27 +52,22 @@ def repository_impact(base, candidate, plans=None):
     report = compare_snapshots(base, candidate)
     changed = set(report["changed_files"])
     runtime = {p for p in changed if p.startswith("nanoxpu/")}
-    config = {p for p in changed if p in ("pyproject.toml", "setup.py", "setup.cfg")
+    config = {p for p in changed if p in ("pyproject.toml", "setup.py", "setup.cfg", "native-build.json")
               or p.startswith(("vendor/", "scripts/", ".github/ci/", ".github/workflows/"))
-              or p.endswith((".so", ".cu", ".cpp", ".c", ".h", ".hpp", ".toml", ".lock"))}
+              or p.endswith((".rs", ".so", ".cu", ".cuh", ".cpp", ".c", ".h", ".hpp", ".toml", ".lock"))}
     impacted = set(runtime)
-    for root in (base, candidate):
-        reverse, opaque = import_graph(root)
-        if runtime:
+    if runtime:
+        consumers = {}
+        for root in (base, candidate):
+            reverse, opaque = import_graph(root)
             impacted.update(opaque)
-        # Reverse closure includes deleted files and changed import edges.
-        while True:
-            closure = impacted | {consumer for dep in impacted for consumer in reverse.get(dep, ())}
-            if closure == impacted:
-                break
-            impacted = closure
-    # Edges may alternate between old and new graphs: converge across both.
-    graphs = [import_graph(root)[0] for root in (base, candidate)]
-    while True:
-        closure = impacted | {consumer for graph in graphs for dep in impacted for consumer in graph.get(dep, ())}
-        if closure == impacted:
-            break
-        impacted = closure
+            for source, users in reverse.items():
+                consumers.setdefault(source, set()).update(users)
+        pending = list(impacted)
+        while pending:
+            additions = consumers.get(pending.pop(), set()) - impacted
+            pending.extend(additions)
+            impacted.update(additions)
     plans = scope_plans() if plans is None else plans
     owners = {p for plan in plans.values() for atom in plan.atoms for p in atom.sources}
     unknown = impacted - owners - STABLE_SOURCES.keys()
