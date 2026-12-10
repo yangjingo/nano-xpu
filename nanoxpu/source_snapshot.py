@@ -4,6 +4,7 @@ A snapshot is executable code, not a sandbox. Only an operator who already
 has code execution authority may stage it. Imports outside this single file
 use the installed environment; shared/framework/native changes need restart.
 """
+import ast
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from importlib.abc import MetaPathFinder, Loader
@@ -48,6 +49,9 @@ class SnapshotFactory:
         if sha256(data).hexdigest() != self.digest:
             raise ValueError("provider source digest mismatch")
         return compile(data, self.path, "exec", dont_inherit=True)
+
+    def check_boundary(self, atom):
+        check_source(atom, read_source(self.path), self.path)
 
     def __call__(self, deps):
         code = self.verified_code()
@@ -154,6 +158,10 @@ class PackageSnapshotFactory(SnapshotFactory):
         PackageLoader("_nanoxpu_validation", files)
         return files
 
+    def check_boundary(self, atom):
+        for name, data in package_files(self.path).items():
+            check_source(atom, data, name)
+
     def __call__(self, deps):
         loader = PackageLoader("_nanoxpu_provider_" + self.digest + "_" + uuid4().hex, self.verified_code())
         effects = EffectScope()
@@ -171,8 +179,37 @@ class PackageSnapshotFactory(SnapshotFactory):
         return Bound(bound.value, effects.close, bound.start)
 
 
+def check_source(atom, data, name):
+    """Check statically visible provider boundary violations before changing the worker."""
+    tree = ast.parse(data, filename=name)
+    allowed = {"nanoxpu.atoms", *(p[:-3].replace("/", ".") for p in atom.sources if p.endswith(".py"))}
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            try:
+                value = ast.literal_eval(node.value)
+            except (ValueError, TypeError):
+                raise ValueError(f"{name}:{node.lineno}: module state must be an immutable literal") from None
+            if not isinstance(value, (str, bytes, bool, int, float, complex, type(None))):
+                raise ValueError(f"{name}:{node.lineno}: module state must be an immutable scalar")
+    for node in ast.walk(tree):
+        modules = ()
+        if isinstance(node, ast.Import):
+            modules = tuple(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            modules = (node.module or "",)
+        if any((module == "nanoxpu" or module.startswith("nanoxpu.")) and module not in allowed for module in modules):
+            raise ValueError(f"{name}:{node.lineno}: undeclared cross-unit import")
+        if isinstance(node, ast.Global):
+            raise ValueError(f"{name}:{node.lineno}: mutable global in logic provider")
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "deps":
+            if not isinstance(node.slice, ast.Constant) or node.slice.value not in atom.requires:
+                raise ValueError(f"{name}:{node.lineno}: undeclared provider dependency")
+
+
 def stage_package(atom, path, store, entry):
     files = package_files(path)
+    for name, data in files.items():
+        check_source(atom, data, name)
     digest = package_digest(files)
     root = Path(store).resolve()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -207,6 +244,7 @@ def stage_provider(atom, path, store, *, entry="build"):
     if Path(path).is_dir():
         return stage_package(atom, path, store, entry)
     data = read_source(path)
+    check_source(atom, data, str(path))
     digest = sha256(data).hexdigest()
     root = Path(store).resolve()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -235,6 +273,7 @@ def add_snapshots(existing, additions):
         if not isinstance(p.factory, SnapshotFactory) or p.atom.impl != p.factory.implementation:
             raise ValueError("expected versioned source provider")
         p.factory.verified_code()
+        p.factory.check_boundary(p.atom)
         key = (p.atom.id, p.atom.impl)
         if key in result and result[key] != p:
             raise ValueError("snapshot provider identity conflict")
@@ -256,5 +295,6 @@ def restore_snapshots(plan, store):
         cls, extension = (PackageSnapshotFactory, ".pkg") if kind == "snapshot-package" else (SnapshotFactory, ".py")
         factory = cls(str(Path(store).resolve() / (digest + extension)), digest, entry)
         factory.verified_code()
+        factory.check_boundary(atom)
         providers.append(Provider(atom, factory))
     return tuple(providers)

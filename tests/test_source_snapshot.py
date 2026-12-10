@@ -44,3 +44,23 @@ def test_staging_does_not_execute_and_tampering_is_rejected(tmp_path):
     assert not marker.exists()
     with pytest.raises(ValueError, match="only trusted Python logic"):
         stage_provider(replace(slot, kind="state", owner="worker"), source, tmp_path / "store")
+
+
+@pytest.mark.parametrize("body,message", [
+    ("cache = []", "immutable"),
+    ("from nanoxpu.engine.scheduler import Scheduler", "cross-unit"),
+    ("def build(deps): return deps['wrong@1']", "undeclared provider dependency"),
+])
+@pytest.mark.parametrize("package", [False, True])
+def test_staging_rejects_source_boundary_violations(tmp_path, body, message, package):
+    slot = Atom("logic", "logic", "initial", ("logic@1",))
+    source = tmp_path / "candidate"
+    if package:
+        source.mkdir()
+        (source / "__init__.py").write_text("from .helper import build")
+        (source / "helper.py").write_text(body)
+    else:
+        source.write_text(body)
+    with pytest.raises(ValueError, match=message):
+        stage_provider(slot, source, tmp_path / "store")
+    assert not (tmp_path / "store").exists()
