@@ -98,6 +98,57 @@ def expected_outputs(args, report):
     return cases
 
 
+def verify_cuda_change(llm, case, args):
+    from nanoxpu import SamplingParams
+    from nanoxpu.engine.rank_change import ChangeRejected
+    from nanoxpu.engine.sequence import Sequence
+
+    runtime = llm.model_runner.platform_atoms
+    weights = runtime.get("model.weights@1").model
+    capacity = llm.model_runner.config.num_kvcache_blocks
+    def instances():
+        return {row["id"]: row["instance_id"] for row in runtime.snapshot()["atoms"]}
+
+    def verify(values):
+        seq = Sequence(case["input_ids"], SamplingParams(temperature=0))
+        seq.block_table = list(range((len(seq) + 1 + seq.block_size - 1) // seq.block_size))
+        seq.num_scheduled_tokens = len(seq)
+        execute = values["exec.step@1"]
+        first, = execute([seq], True)
+        seq.append_token(first)
+        seq.num_scheduled_tokens = 1
+        second, = execute([seq], False)
+        return [first, second] == case["hf_ids"][:2]
+
+    require(len(case["hf_ids"]) >= 2, "apply gate needs two independent HF tokens")
+    source = args.output / "gqa_candidate.py"
+    source.write_text("from nanoxpu.atoms import Bound\n"
+                      "from nanoxpu.vendor.cuda.attention import CUDAAttentionOps\n"
+                      "def build(deps): return Bound(CUDAAttentionOps())\n", encoding="utf-8")
+    before = instances()
+    target = llm.stage_worker_source("cuda_gqa", source)
+    accepted = llm.apply_worker_atoms(target, base_identity=runtime.plan.identity,
+                                      base_epoch=runtime.epoch, verify=verify)
+    require(runtime.get("model.weights@1").model is weights, "apply replaced model weights")
+    if args.graph:
+        require(instances()["cuda_graph"] != before["cuda_graph"], "graph was not recaptured")
+    source.write_text(source.read_text(encoding="utf-8") + "# rejection probe\n", encoding="utf-8")
+    bad = llm.stage_worker_source("cuda_gqa", source)
+    epoch = runtime.epoch
+    try:
+        llm.apply_worker_atoms(bad, base_identity=target.identity, base_epoch=epoch,
+                               verify=lambda values: verify(values) and False)
+    except ChangeRejected:
+        pass
+    else:
+        raise RuntimeError("rejected candidate committed")
+    require(runtime.plan.identity == target.identity and runtime.epoch == epoch and llm.apply_healthy(),
+            "rollback did not restore the committed plan")
+    require(runtime.get("model.weights@1").model is weights and llm.model_runner.config.num_kvcache_blocks == capacity,
+            "rollback changed weights or physical capacity")
+    return {"commit": accepted, "rollback_epoch": epoch, "capacity_blocks": capacity}
+
+
 def verify_offline(args, cases, report):
     import torch
     from nanoxpu import LLM, SamplingParams
@@ -105,9 +156,13 @@ def verify_offline(args, cases, report):
     _, dist_port = port_pair()
     llm = LLM(str(args.model), device="cuda", tensor_parallel_size=args.tp, distributed_port=dist_port,
               max_num_seqs=1, max_model_len=MAX_CONTEXT, max_num_batched_tokens=CHUNK_TOKENS,
-              gpu_memory_utilization=args.memory, enforce_eager=not args.graph)
+              gpu_memory_utilization=args.memory, enforce_eager=not args.graph,
+              kvcache_block_size=args.block_size)
     try:
         report["worker_atoms"] = llm.inspect_atoms()["local_worker"]
+        if args.tp == 1:
+            report["cuda_change"] = verify_cuda_change(llm, cases[0], args)
+        report["offline_block_size"] = args.block_size
         report["offline_token_ids"] = {}
         for case in cases:
             result, = llm.generate([case["input_ids"]], SamplingParams(temperature=0, max_tokens=MAX_TOKENS),
@@ -248,6 +303,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=lambda value: Path(value).resolve(), help="local Qwen3-0.6B safetensors directory")
     parser.add_argument("--tp", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--block-size", type=int, choices=(256, 512), default=256, help="offline KV page size")
     parser.add_argument("--graph", action="store_true", help="test CUDA Graph instead of eager mode")
     parser.add_argument("--cluster-config", type=Path, help="also test public serve through localhost SSH and Router")
     parser.add_argument("--memory", type=float, default=0.8, help="CUDA memory utilization for direct worker")

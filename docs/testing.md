@@ -278,3 +278,26 @@ rollback took 26 ms on those inputs. Both preserved the model and KV buffer
 objects. CLI and HTTP produced the expected text, including the chat response
 “The capital of France is Paris.” Router and native build run in the Linux
 CI job, and device acceptance remains separate.
+
+
+### CUDA RSI 验收顺序
+
+在同一个干净提交上使用本地 Qwen3-0.6B 完整权重，安装环境见上面的 NVIDIA 验收说明。
+四次运行各写独立目录。每次先核对 HF greedy token，再检查真实 Worker 的 curl 和同端口重启。
+
+```bash
+export MODEL=/models/Qwen3-0.6B
+CUDA_VISIBLE_DEVICES=0 python -m tests.manual.nvidia_acceptance "$MODEL" --output artifacts/rsi-eager
+CUDA_VISIBLE_DEVICES=0 python -m tests.manual.nvidia_acceptance "$MODEL" --graph --output artifacts/rsi-graph
+CUDA_VISIBLE_DEVICES=0,1 python -m tests.manual.nvidia_acceptance "$MODEL" --tp 2 --block-size 512 --output artifacts/rsi-tp2
+CUDA_VISIBLE_DEVICES=0,1 python -m tests.manual.nvidia_acceptance "$MODEL" --tp 2 --graph --block-size 512 --output artifacts/rsi-tp2-graph
+```
+
+| 次序 | 判定条件 |
+| --- | --- |
+| 单卡 eager | 空载换 GQA 前后保持同一个权重对象；独立 HF 参考验证 prefill 和 decode。人为拒绝第二个候选后，确认 plan、epoch、KV 容量恢复，重新验证短长文本及 SSE。 |
+| 单卡 Graph | 同上，并核对变更后 Graph 实例已重建，用候选和回滚后的实现重跑生成。 |
+| 双卡 eager / Graph | 两个 rank 启动成功，直接推理使用 512-token KV 页，对照 HF 检查超过 256 token 的输入。HTTP Worker 使用其默认页大小。 |
+| 公开部署 | 追加 `--cluster-config ./cluster-colocated.yaml`，配置匹配卡数及 Graph 模式，保存 Router curl、down 及日志。 |
+
+每次归档 `report.json`、Worker 日志、GPU 型号、驱动、依赖版本和提交。TP collective 内故障、设备挂死恢复、P/D 传输和多机恢复需要专门的设备故障测试；以上四项分别判定。
