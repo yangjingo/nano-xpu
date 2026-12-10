@@ -25,3 +25,18 @@ def test_batch_atom_paged_prefill_and_decode_mapping():
         assert get_context().context_lens == [5]
     finally:
         reset_context()
+
+
+def test_decode_uses_rank_local_layout_after_tp_deserialization():
+    import pickle
+    seq = Sequence([10] * 300)
+    seq.is_prefill = False
+    seq.block_table = [3, 7]  # A private stage may reserve future blocks.
+    peer = pickle.loads(pickle.dumps(seq))
+    builder = BatchBuilder(SimpleNamespace(int32="i32", int64="i64"),
+                           SimpleNamespace(upload=lambda data, dtype: data), 512)
+    try:
+        builder.prepare_decode([peer])
+        assert get_context().slot_mapping == [3 * 512 + 299]
+    finally:
+        reset_context()

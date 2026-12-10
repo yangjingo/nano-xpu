@@ -65,7 +65,8 @@ class BatchBuilder:
             input_ids.append(seq.last_token)
             positions.append(len(seq) - 1)
             context_lens.append(len(seq))
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
+            slot_mapping.append(seq.block_table[(len(seq) - 1) // self.block_size] * self.block_size
+                                + (len(seq) - 1) % self.block_size)
         input_ids = self.device.upload(input_ids, self.torch.int64)
         positions = self.device.upload(positions, self.torch.int64)
         slot_mapping = self.device.upload(slot_mapping, self.torch.int32)
