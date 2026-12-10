@@ -11,7 +11,7 @@ def materialize_examples(destination):
     destination = Path(destination).resolve()
     if destination.is_relative_to(EXAMPLES):
         raise ValueError("generated examples must stay outside the documentation directory")
-    for document_name, folder, count in (("server.md", "serve", 4), ("deploy.md", "deployment", 3)):
+    for document_name, folder, count in (("server.md", "serve", 4), ("deploy.md", "deployment", 5)):
         document = EXAMPLES / document_name
         blocks = re.findall(r"^```(?:yaml|bash|powershell) filename=([\w.-]+)\n(.*?)^```$",
                             document.read_text(encoding="utf-8"), flags=re.M | re.S)

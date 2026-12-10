@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+serve=false
+if [[ ${1:-} == --serve ]]; then
+  serve=true
+  shift
+fi
+
 python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
 python -m pip install -r tests/requirements-real-cpu.txt
 python -m pip install --no-deps --no-build-isolation -e .
@@ -17,3 +23,9 @@ print(snapshot_download("Qwen/Qwen2.5-0.5B-Instruct",
 PYMODEL
 )
 python -m tests.manual.real_cpu "$model" --report artifacts/real-cpu.json "$@"
+if "$serve"; then
+  NANO_XPU_REAL_CPU_MODEL="$model" NANO_XPU_REAL_CPU_REPORT=artifacts/real-cpu.json \
+    python -m pytest -q tests/integration/real_cpu_serve.py --strict-markers \
+      --junitxml=artifacts/real-cpu-serve.xml --basetemp=artifacts/real-cpu-serve
+  python .github/ci/check_junit.py artifacts/real-cpu-serve.xml
+fi

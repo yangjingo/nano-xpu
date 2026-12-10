@@ -31,7 +31,12 @@ from tests.helpers.http import payload
 
 
 @pytest.fixture
-def ssh_host(tmp_path, example_files):
+def runtime_checkout():
+    return committed_checkout
+
+
+@pytest.fixture
+def ssh_host(tmp_path, example_files, runtime_checkout):
     if sys.platform != "linux":
         pytest.fail("real SSH integration requires Linux")
     sshd = shutil.which("sshd") or "/usr/sbin/sshd"
@@ -92,12 +97,17 @@ LogLevel VERBOSE
                 time.sleep(0.1)
             else:
                 pytest.fail(log.read_text())
-            checkout, revision = committed_checkout(root / "checkout")
+            checkout, revision = runtime_checkout(root / "checkout")
             wrapper = root / "helper-python"
             # Both actual helper and worker must import the same clean checkout.
+            thread_env = "".join(
+                f"export {key}={shlex.quote(os.environ[key])}\n"
+                for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS") if key in os.environ
+            )
             wrapper.write_text("#!/bin/sh\n"
                                f"export NANO_XPU_STATE_DIR={shlex.quote(str(root / 'remote-state'))}\n"
                                f"export LD_LIBRARY_PATH={shlex.quote(os.environ.get('LD_LIBRARY_PATH', ''))}\n"
+                               f"{thread_env}"
                                f"cd {shlex.quote(str(checkout))} || exit 1\n"
                                f"exec {shlex.quote(sys.executable)} \"$@\"\n")
             wrapper.chmod(0o700)

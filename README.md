@@ -56,14 +56,13 @@ python -m pip install -r tests/requirements-real-cpu.txt
 python -m pip install --no-deps --no-build-isolation -e .
 hf download Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f167def9a775 --local-dir ./qwen-cpu
 OMP_NUM_THREADS=4 nano-xpu generate ./qwen-cpu "The capital of France is" --max-tokens 8
-OMP_NUM_THREADS=4 nano-xpu _worker ./qwen-cpu --device cpu --served-model-name qwen-cpu --max-model-len 512 --max-num-batched-tokens 128 --max-num-seqs 1
 ```
 
 The CPU worker uses FP32, eager execution and an explicit KV page budget
-(`--cpu-kv-blocks`, default 16). For a routed deployment, use a colocated
-profile with `engine.device: cpu`, `gpus: []` on workers and the usual
-pinned Router. See [deployment](docs/deployment.md) and
-[CPU acceptance](docs/testing.md#real-qwen25-cpu-acceptance).
+(`--cpu-kv-blocks`, default 16). To start the real model and the pinned Router through the public CLI, use the
+[CPU deployment profile](examples/deploy.md#qwen25-cpu-合部部署) and
+[serve and curl example](examples/server.md#qwen25-cpu-启动与请求).
+See [CPU acceptance](docs/testing.md#real-qwen25-cpu-acceptance) for CI evidence.
 
 ## Model Download
 
