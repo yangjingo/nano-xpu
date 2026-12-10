@@ -3,6 +3,7 @@
 A cold candidate may rebind a compatible model structure, but this module
 does not authorize online mutation or retention of previously computed KV.
 """
+from nanoxpu.atoms import EffectScope
 from nanoxpu.layers.dense_ops import bind_dense
 from nanoxpu.layers.pointwise_ops import bind_pointwise
 
@@ -19,15 +20,16 @@ class ModelExecution:
         self.dense, self.collective, self.pointwise = dense, collective, pointwise
         self.synchronize = synchronize
         self.ready = False
+        self.effects = EffectScope()
 
     def start(self):
-        if self.ready:
-            raise RuntimeError("model execution already bound")
-        bind_dense(self.model, self.dense, self.collective)
-        bind_pointwise(self.model, self.pointwise)
+        if self.ready or self.effects.closed:
+            raise RuntimeError("model execution already bound or disposed")
+        bind_dense(self.model, self.dense, self.collective, assign=self.effects.assign)
+        bind_pointwise(self.model, self.pointwise, assign=self.effects.assign)
         for layer in self.model.model.layers:
-            layer.self_attn.attn.ops = self.attention
-            layer.ffn_executor = self.ffn
+            self.effects.assign(layer.self_attn.attn, "ops", self.attention)
+            self.effects.assign(layer, "ffn_executor", self.ffn)
         self.ready = True
 
     def forward(self, ids, positions):
@@ -43,12 +45,4 @@ class ModelExecution:
     def close(self):
         self.ready = False
         self.synchronize()
-        unbound = UnboundOperator()
-        for layer in self.model.model.layers:
-            layer.self_attn.attn.ops = unbound
-            layer.ffn_executor = unbound
-        for module in self.model.modules():
-            if hasattr(module, "dense_ops"):
-                module.dense_ops = unbound
-            if hasattr(module, "pointwise_ops"):
-                module.pointwise_ops = unbound
+        self.effects.close()

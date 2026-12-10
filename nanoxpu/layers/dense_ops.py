@@ -46,11 +46,12 @@ class TorchCollective:
         self.dist.gather(tensor, outputs, dst)
 
 
-def bind_dense(model, dense: DenseOps, collective: Collective):
+def bind_dense(model, dense: DenseOps, collective: Collective, *, assign=setattr):
     """Bind once after loading; reject incompatible TP weight shards."""
     modules = [m for m in model.modules() if hasattr(m, "dense_ops")]
     for m in modules:
         if m.tp_rank != collective.rank() or m.tp_size != collective.size():
             raise ValueError("collective topology does not match loaded weights")
     for m in modules:
-        m.dense_ops, m.collective = dense, collective
+        assign(m, "dense_ops", dense)
+        assign(m, "collective", collective)

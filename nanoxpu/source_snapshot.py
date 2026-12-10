@@ -13,7 +13,7 @@ import re
 import sys
 from uuid import uuid4
 
-from nanoxpu.atoms import Bound
+from nanoxpu.atoms import Bound, EffectScope
 from nanoxpu.atom_registry import Provider
 
 MAX_SOURCE_BYTES = 1024 * 1024
@@ -44,22 +44,22 @@ class SnapshotFactory:
         name = "_nanoxpu_provider_" + self.digest + "_" + uuid4().hex
         module = ModuleType(name)
         module.__file__ = self.path
+        effects = EffectScope()
         sys.modules[name] = module
+        def remove_module():
+            sys.modules.pop(name, None)
+        effects.defer(remove_module)
         try:
             exec(code, module.__dict__)
             bound = getattr(module, self.entry)(deps)
             if not isinstance(bound, Bound):
                 raise TypeError("snapshot entry must return Bound")
         except BaseException:
-            sys.modules.pop(name, None)
+            effects.close()
             raise
-
-        def close():
-            if bound.close is not None and bound.close() is not None:
-                raise RuntimeError("snapshot close did not confirm safe release")
-            sys.modules.pop(name, None)
-
-        return Bound(bound.value, close, bound.start)
+        if bound.close is not None:
+            effects.defer(bound.close)
+        return Bound(bound.value, effects.close, bound.start)
 
 
 def stage_provider(atom, path, store, *, entry="build"):

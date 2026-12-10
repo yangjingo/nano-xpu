@@ -9,7 +9,7 @@ class PointwiseOps(Protocol):
     def rope(self, positions, query, key, cache): ...
 
 
-def bind_pointwise(model, ops: PointwiseOps):
+def bind_pointwise(model, ops: PointwiseOps, *, assign=setattr):
     for module in model.modules():
         if hasattr(module, "pointwise_ops"):
-            module.pointwise_ops = ops
+            assign(module, "pointwise_ops", ops)

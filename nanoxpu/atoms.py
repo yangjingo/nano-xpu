@@ -125,6 +125,49 @@ def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_file
     }
 
 
+class EffectScope:
+    """Owner-local reversible registrations; failed undo retains its providers.
+
+    Setup must either return its undo or leave no side effect on failure.
+    Unlike best-effort cleanup, a failed undo stops reverse release until safe.
+    """
+    def __init__(self):
+        self.owner = get_ident()
+        self._undos = []
+        self.closed = False
+
+    def _check(self):
+        if get_ident() != self.owner:
+            raise RuntimeError("effect scope belongs to its owner thread")
+
+    def defer(self, undo):
+        self._check()
+        if self.closed or not callable(undo):
+            raise ValueError("active effect scope requires callable undo")
+        self._undos.append(undo)
+
+    def effect(self, setup):
+        self._check()
+        if self.closed:
+            raise RuntimeError("effect scope is closed")
+        self.defer(setup())
+
+    def assign(self, obj, name, value):
+        previous = getattr(obj, name)
+        def setup():
+            setattr(obj, name, value)
+            return lambda: setattr(obj, name, previous)
+        self.effect(setup)
+
+    def close(self):
+        self._check()
+        while self._undos:
+            if self._undos[-1]() is not None:
+                raise RuntimeError("effect undo must return None after safe release")
+            self._undos.pop()
+        self.closed = True
+
+
 @dataclass(frozen=True)
 class Bound:
     value: object
