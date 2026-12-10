@@ -15,7 +15,7 @@ from nanoxpu.engine.process_lifecycle import WorkerProcesses
 from nanoxpu.engine.host_step import HostStep
 from nanoxpu.atoms import Bound
 from nanoxpu.atom_registry import bind_registered, select_factories
-from nanoxpu.atom_catalog import host_plan, cuda_execution_plan
+from nanoxpu.atom_catalog import host_plan, worker_execution_plan
 from nanoxpu.atom_manifest import parse_manifest
 from nanoxpu.atoms import Plan
 from nanoxpu.change_journal import ChangeJournal, process_stamp, require_stopped
@@ -44,7 +44,7 @@ class LLMEngine:
         if worker_manifest is None and previous is not None:
             worker_manifest = journal.selected_plan(candidate=restart_candidate)
         if worker_manifest is not None or worker_providers:
-            default = cuda_execution_plan(config.enforce_eager, config.tensor_parallel_size)
+            default = worker_execution_plan(config)
             selected = worker_manifest if isinstance(worker_manifest, Plan) else (
                 parse_manifest(worker_manifest) if worker_manifest is not None else default)
             providers = add_snapshots(tuple(worker_providers), restore_snapshots(selected, state_root() / "provider-snapshots"))

@@ -12,6 +12,8 @@ class WorkerWarmup:
         self.device.empty_cache()
         self.device.reset_peak()
         budget, max_len = self.config.max_num_batched_tokens, self.config.max_model_len
+        if getattr(self.config, "device", "cuda") == "cpu":
+            budget = min(budget, 16)
         length = min(budget, max_len)
         if length <= 0:
             raise ValueError("warmup requires positive token capacity")

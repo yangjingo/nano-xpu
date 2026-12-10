@@ -14,20 +14,27 @@ def kv_capacity(config, free, total, peak, current, world_size):
 
 
 class PagedKVPool:
-    def __init__(self, torch, config, model, world_size, device=None, *, fixed_blocks=None):
+    def __init__(self, torch, config, model, world_size, device=None, *, fixed_blocks=None, cpu_blocks=None):
         self.torch, self.config, self.model, self.world_size = torch, config, model, world_size
         self.device = CUDADeviceOps(torch) if device is None else device
         self.cache = None
         self.attached = []
         self.fixed_blocks = fixed_blocks
+        self.cpu_blocks = cpu_blocks
 
     def start(self):
         if self.cache is not None:
             raise RuntimeError("KV already allocated")
-        free, total = self.device.memory_info()
-        stats = self.device.memory_stats()
-        count, shape = kv_capacity(self.config, free, total, stats["allocated_bytes.all.peak"],
-                                   stats["allocated_bytes.all.current"], self.world_size)
+        if self.cpu_blocks is None:
+            free, total = self.device.memory_info()
+            stats = self.device.memory_stats()
+            count, shape = kv_capacity(self.config, free, total, stats["allocated_bytes.all.peak"],
+                                       stats["allocated_bytes.all.current"], self.world_size)
+        else:
+            hf = self.config.hf_config
+            count = self.cpu_blocks
+            dim = getattr(hf, "head_dim", None) or hf.hidden_size // hf.num_attention_heads
+            shape = (2, hf.num_hidden_layers, count, self.config.kvcache_block_size, hf.num_key_value_heads, dim)
         if self.fixed_blocks is not None:
             if not 0 < self.fixed_blocks <= count:
                 raise ValueError("candidate cannot preserve logical KV capacity")

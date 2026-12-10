@@ -6,7 +6,7 @@ Stable framework changes require restart rather than self-replacement.
 from pathlib import Path
 
 from nanoxpu.atom_catalog import (
-    control_plan, cuda_execution_plan, frontend_plan, host_plan, node_plan,
+    control_plan, cpu_execution_plan, cuda_execution_plan, frontend_plan, host_plan, node_plan,
     planning_plan, scheduler_profile_plan, service_engine_plan, stage_plan, UNIT_NAMES,
 )
 
@@ -50,6 +50,7 @@ def scope_plans():
         **{f"scheduler/{p}": scheduler_profile_plan(p) for p in ("fcfs", "greedy")},
         **{f"worker/{mode}/tp{tp}": cuda_execution_plan(mode == "eager", tp)
            for mode in ("eager", "graph") for tp in (1, 2)},
+        "worker/cpu/tp1": cpu_execution_plan(),
         "host": host_plan(),
         "frontend": frontend_plan(),
         "service": service_engine_plan("nanoxpu.server.engine.NanoEngine"),

@@ -23,7 +23,7 @@ def main(argv=None):
             raise SystemExit(1)
         return
     if argv == ["inspect", "atoms"]:
-        from nanoxpu.atom_catalog import scheduler_plan, cuda_platform_plan, cuda_execution_plan, host_plan, control_plan, frontend_plan, scheduler_profile_plan, planning_plan, node_plan
+        from nanoxpu.atom_catalog import scheduler_plan, cpu_execution_plan, cuda_platform_plan, cuda_execution_plan, host_plan, control_plan, frontend_plan, scheduler_profile_plan, planning_plan, node_plan
         from nanoxpu.runtime_identity import runtime_identity
         plan = scheduler_plan()
         print(json.dumps({"scope": "builtin-scheduler", "plan": plan.public_dict(),
@@ -35,6 +35,7 @@ def main(argv=None):
                           "execution_plan_identity": cuda_execution_plan().identity,
                           "graph_execution_plan": cuda_execution_plan(False).public_dict(),
                           "graph_execution_plan_identity": cuda_execution_plan(False).identity,
+                          "cpu_execution_plan": cpu_execution_plan().public_dict(),
                           "tp_execution_plan": cuda_execution_plan(True, 2).public_dict(),
                           "host_plan": host_plan().public_dict(),
                           "host_plan_identity": host_plan().identity,

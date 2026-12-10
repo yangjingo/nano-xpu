@@ -26,12 +26,20 @@ class Config:
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
     scheduler_policy: str = "fcfs"
+    device: str = "cuda"
+    cpu_kv_blocks: int = 16
 
     def __post_init__(self):
         from transformers import AutoConfig
 
         if self.scheduler_policy not in ("fcfs", "greedy"):
             raise ValueError("unknown scheduler profile")
+        if self.device not in ("cpu", "cuda"):
+            raise ValueError("unsupported device")
+        if self.device == "cpu":
+            if self.tensor_parallel_size != 1 or self.cpu_kv_blocks < 1:
+                raise ValueError("CPU requires TP=1 and positive cpu_kv_blocks")
+            self.enforce_eager = True
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8

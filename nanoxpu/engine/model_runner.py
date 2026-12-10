@@ -5,7 +5,7 @@ from multiprocessing.synchronize import Event
 from nanoxpu.platform import CUDAPlatform, CUDADeviceOps
 from nanoxpu.atoms import Bound, change_plan, resolve
 from nanoxpu.atom_registry import bind_registered, select_factories
-from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, WARMUP, STEP, TP_CHANNEL, cuda_execution_plan
+from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, WARMUP, STEP, TP_CHANNEL, worker_execution_plan
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
 from nanoxpu.layers.dense_ops import TorchDense, TorchCollective
 import torch.nn.functional as F
@@ -37,6 +37,8 @@ class ModelRunner:
     def __init__(self, config: Config, rank: int, event: Event | list[Event], *, selected_plan=None, providers=(), change_conn=None, change_peers=()):
         self.config = config
         hf_config = config.hf_config
+        self.device = getattr(config, "device", "cuda")
+        cpu = self.device == "cpu"
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
         self.world_size = config.tensor_parallel_size
@@ -64,9 +66,11 @@ class ModelRunner:
 
         def bind_weights(deps):
             def create():
-                torch.set_default_dtype(hf_config.dtype)
-                torch.set_default_device("cuda")
+                torch.set_default_dtype(torch.float32 if cpu else hf_config.dtype)
+                torch.set_default_device(self.device)
                 unbound = UnboundOperator()
+                if cpu:
+                    return Qwen3ForCausalLM(hf_config, unbound, unbound, deps["collective.tp@1"])
                 return Qwen3ForCausalLM(hf_config, unbound, unbound)
             weights = ModelWeights(create, load_model, config.model, deps["platform.device@1"].synchronize)
             return Bound(weights, weights.close, weights.start)
@@ -83,8 +87,10 @@ class ModelRunner:
                                       deps["model.exec@1"], deps["sample.tokens@1"], torch.inference_mode))
 
         def bind_kv(deps):
+            options = {"cpu_blocks": config.cpu_kv_blocks} if cpu else {}
             pool = PagedKVPool(torch, config, deps["model.weights@1"].model,
-                               self.world_size, deps["platform.device@1"], fixed_blocks=self._change_capacity)
+                               self.world_size, deps["platform.device@1"], fixed_blocks=self._change_capacity,
+                               **options)
 
             def start():
                 deps["exec.warmup@1"].run()
@@ -121,7 +127,7 @@ class ModelRunner:
             POINTWISE.id: lambda _: Bound(TorchPointwise()),
             MODEL_WEIGHTS.id: bind_weights,
             MODEL_EXEC.id: bind_model_exec,
-            SAMPLER.id: lambda _: Bound(Sampler()),
+            SAMPLER.id: lambda _: Bound(Sampler(eager=True) if cpu else Sampler()),
             WARMUP.id: bind_warmup,
             PHYSICAL_KV.id: bind_kv,
             STEP.id: bind_step,
@@ -130,7 +136,16 @@ class ModelRunner:
             factories[CUDA_GRAPH.id] = bind_graph
         if self.world_size > 1:
             factories[TP_CHANNEL.id] = bind_channel
-        self.default_plan = cuda_execution_plan(self.enforce_eager, self.world_size)
+        if cpu:
+            from nanoxpu.vendor.cpu import CPUAttentionOps, CPUDeviceOps, LocalCollective
+            from nanoxpu.vendor.torch_ops import EagerTorchPointwise
+            for atom in (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA):
+                del factories[atom.id]
+            factories.update(cpu_device=lambda _: Bound(CPUDeviceOps()),
+                             cpu_gqa=lambda _: Bound(CPUAttentionOps()))
+            factories[COLLECTIVE.id] = lambda _: Bound(LocalCollective())
+            factories[POINTWISE.id] = lambda _: Bound(EagerTorchPointwise())
+        self.default_plan = worker_execution_plan(config)
         self.default_factories = factories
         self.providers = tuple(providers)
         if self.change_journal is not None:
@@ -150,7 +165,8 @@ class ModelRunner:
                                              selected=selected_plan, alternatives=providers)
         try:
             self.platform_atoms.start()
-            self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
+            if not cpu:
+                self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
             self.step_executor = self.platform_atoms.reference("exec.step@1")
             if self.world_size > 1:
                 self.channel = self.platform_atoms.get("worker.tp_channel@1")
@@ -178,7 +194,7 @@ class ModelRunner:
                                             selected=target, alternatives=self.providers)
         impact = change_plan(runtime.plan, target)
         affected = set(impact["affected_atoms"])
-        if affected & {"cuda_platform", "cuda_device", "collective", "model_weights", "tp_channel"}:
+        if affected & {"cuda_platform", "cuda_device", "cpu_device", "collective", "model_weights", "tp_channel"}:
             raise ValueError("platform, topology or weight changes require restart")
         if self.world_size > 1 and affected & {"physical_kv", "cuda_graph", "warmup"}:
             raise ValueError("TP collective-bearing rebuild requires device-qualified restart")
@@ -191,8 +207,9 @@ class ModelRunner:
         try:
             # Restore allocation context for KV/graph reconstruction; ordinary
             # steady-state execution uses explicit device upload.
-            torch.set_default_device("cuda")
-            torch.set_default_dtype(self.config.hf_config.dtype)
+            device_name = getattr(self, "device", "cuda")
+            torch.set_default_device(device_name)
+            torch.set_default_dtype(torch.float32 if device_name == "cpu" else self.config.hf_config.dtype)
 
             def quiesce():
                 if empty() is not True:
@@ -252,7 +269,7 @@ class ModelRunner:
                          selected=target, alternatives=self.providers)
         impact = change_plan(self.platform_atoms.plan, target)
         affected = set(impact["affected_atoms"])
-        restart = bool(affected & {"cuda_platform", "cuda_device", "collective", "model_weights", "tp_channel"}
+        restart = bool(affected & {"cuda_platform", "cuda_device", "cpu_device", "collective", "model_weights", "tp_channel"}
                        or "physical_kv" in impact["changed_atoms"]
                        or (self.world_size > 1 and affected - {"step"}))
         return {**impact, "action": "restart_group" if restart else ("empty_apply" if affected else "no_change")}
