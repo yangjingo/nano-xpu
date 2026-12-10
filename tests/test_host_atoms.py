@@ -80,8 +80,10 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         assert config["epoch"] == 2 and llm.scheduler.max_num_seqs == 1
         with pytest.raises(ValueError, match="stale config epoch"):
             llm.apply_config("max_num_seqs", 2, base_epoch=1)
-        with pytest.raises(ValueError, match="replacement worker"):
-            llm.apply_config("device", "cpu", base_epoch=2)
+        for key in ("device", "enforce_eager", "kvcache_block_size", "gpu_memory_utilization", "distributed_port"):
+            assert config["bindings"][key]["mode"] == "startup"
+            with pytest.raises(ValueError, match="replacement worker"):
+                llm.apply_config(key, 1, base_epoch=2)
         assert llm.inspect_config() == config
         with pytest.raises(RuntimeError, match="empty healthy host"):
             llm.apply_worker_atoms(selected, base_identity=selected.identity, verify=lambda _: True)
