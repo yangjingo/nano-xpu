@@ -26,7 +26,7 @@ $env:PYTHONPATH = Join-Path (Get-Location) '.cpu-deps'
 .\request-cpu.ps1 -Shutdown
 ```
 
-Linux 请求检查也先按[请求示例](../examples/server.md#qwen-请求检查)保存 `request-qwen.sh`。服务可执行 `python -m tests.helpers.cpu_server _worker . --served-model-name qwen3-0.6b`，再运行 `bash ./request-qwen.sh`。这些请求只验证 HTTP 行为；真实 Qwen 启动必须使用 [CUDA 示例](../examples/server.md#qwen-配置启动) 并另附设备证据。
+Linux 请求检查也先按[请求示例](../examples/server.md#qwen-请求检查)保存 `request-qwen.sh`。服务可执行 `python -m tests.helpers.cpu_server _worker . --served-model-name qwen3-0.6b`，再运行 `bash ./request-qwen.sh`。这些请求只验证 HTTP 行为；真实 CPU 模型的启动和请求见 [Qwen2.5 CPU 验收](#real-qwen25-cpu-acceptance)。CUDA 设备验收使用 [CUDA 示例](../examples/server.md#qwen-配置启动)。
 
 ## 历史 S0 记录
 
@@ -208,6 +208,15 @@ The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [s
 [9949d6f complete CI](https://github.com/yangjingo/nano-xpu/actions/runs/48342677216) passed: 393 CPU cases and repository verification gate. [51263ed CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48495705546/job/148977490611) succeeded with 398 cases and repository gate. [3130afd logs](https://github.com/yangjingo/nano-xpu/actions/runs/48496241509/job/148979301843) recorded 401 passing cases but job was canceled by superseding pushes. [5caeac1 static](https://github.com/yangjingo/nano-xpu/actions/runs/48496572773/job/148980417874) passed at 7,611 lines. Latest NodeAgent distribution and localhost SSH test require fresh CI. No actual production rollout or native device validation claimed.
 
 ## Real Qwen2.5 CPU acceptance
+
+The Linux integration job also tests the public deployment command. It uses
+the example CPU profile, verifies checkout and model provenance through
+localhost SSH, then runs `nano-xpu serve -f … --detach`. A `curl` request
+goes through the Router to the real model. The test checks the text and token
+count against the direct worker response already compared with HF, calls
+`serve down`, and verifies the stopped roles and closed Worker/Router ports.
+The run publishes `real-cpu-serve.xml` and `real-serve-report.json`.
+See the [serve and curl example](../examples/server.md#qwen25-cpu-启动与请求).
 
 Run Python 3.12 on a CPU host and install the versions in
 `tests/requirements-real-cpu.txt`, including the CPU PyTorch wheel shown in

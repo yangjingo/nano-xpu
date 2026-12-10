@@ -1,6 +1,6 @@
 # 部署控制与 CPU 验证边界
 
-状态：CPU 功能实现与集成准备中。配置规划、进程管理、角色协议和阶段控制已有本地测试；真实 Linux SSH/router 集成尚待 CI。**真实 CUDA 合部和 NIXL P/D 未验收，生产 P/D 引擎明确拒绝启动。** 本说明不将测试 worker 当作可部署的模型后端。
+Linux CI 已验证真实 SSH、固定版本 Router 和 Qwen2.5 CPU worker。真实 CUDA 合部和 NIXL P/D 有独立设备 Gate，当前生产 P/D worker 拒绝启动。
 
 ## 配置到启动
 
@@ -40,7 +40,7 @@ nano-xpu serve down --name qwen-colocated
 
 ## CPU 如何验收
 
-按照 [CPU CI 指南](ci.md)运行两套测试：`tests/` 验证共享生产控制代码；`tests/integration/` 使用真实 SSH、router、HTTP 和独立进程，worker 明确替换为测试专用实现。不会向生产 `serve` 增加模拟开关。
+基础 CPU 和测试 worker 的协议回归按 [CPU CI 指南](ci.md)运行。另有一条真实模型门禁，按 [CPU 配置](../examples/deploy.md#qwen25-cpu-合部部署)通过公开 `serve -f` 启动 localhost SSH、真实 Qwen2.5 Worker 和 Router，再用 `curl` 请求并检查 `serve down` 的状态和端口释放。复现步骤见 [CPU 启动与请求](../examples/server.md#qwen25-cpu-启动与请求)。
 
 CPU P/D 阶段测试使用真实 Scheduler/BlockManager 和 NumPy KV 数组，检查源块保留、目标块独立分配、复制可见后才计算、首 token/usage、错误与回收。它不能证明设备 DMA 已停止、CUDA stream 可见性、Qwen 数值正确或 NIXL 可用。完整 RFC 的设备 Gate 仍保留，详见 [RFC-0002](rfcs/0002-router-oneclick-pd.md) 和 [当前验证记录](testing.md)。
 

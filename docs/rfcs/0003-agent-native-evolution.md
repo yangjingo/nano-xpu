@@ -1,11 +1,11 @@
 # RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
 
 - 方案状态：草案，待评审。
-- 实施状态：原子组合、局部 Apply、多文件源码快照、独立 Unit 声明、整仓候选与节点源码分发、持久化部署切换及恢复已实现；完整 RSI 与设备验收开放。
-- 验证状态：9949d6f 完整 CI 通过；51263ed CPU 398 通过，5caeac1 Static 7,611 行通过；第七阶段最新验收见 §4.13。
+- 实施状态：Atom 组合、配置绑定、受限 Apply、源码快照、整仓候选和部署恢复已落地。真实 CPU 合部验收覆盖公开 `serve -f`。
+- 验证状态：`483573b` 基线通过 405 项基础 CPU、19 项 Router/SSH 和真实 Qwen2.5 CPU 专项。公开 `serve -f` 加 `curl` 的单独用例见 §7 TC-08，结果见 [PR #8 当前 CI](https://github.com/yangjingo/nano-xpu/pull/8/checks)。完整 A0 开放。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
 - 创建 / 更新日期：2026-12-07 / 2026-12-10。
-- 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
+- 历史问题分析基线：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
 - 关联：[Roadmap](../roadmap.md)、[RFC-0001](0001-serve-qwen-colocated.md)、[RFC-0002](0002-router-oneclick-pd.md)、[RFC-0004](0004-composable-kv-data-plane.md)、[RFC-0005](0005-composable-execution-plane.md)、[Synapse 图文调研 PR #26](https://github.com/yangjingo/Synapse/pull/26)。
 - 反馈对象：项目维护者；重点确认代码预算统计范围、插件边界、变更控制与设备验收顺序。
 
@@ -522,17 +522,17 @@ startup 字段、通用配置钩子及任意 Provider 配置重绑定仍未覆�
 
 ## 6. 实施拆分与依赖
 
-| 任务 | 交付 | 依赖 | 完成条件 |
-| --- | --- | --- | --- |
-| T3-01 | 实际 LoC 基线、清单及 CI Gate | 无 | 固定统计口径、超限失败；当前超限则列重构计划 |
-| T3-02 | AGENTS 入口、模块契约与 JSON inspect/doctor | T3-01 | 无设备可查架构，缺设备明确失败 |
-| T3-03 | Policy 与状态边界、Reference 回放 | T3-01 | 原调度回归通过；非法决策不改变状态 |
-| T3-04 | Platform/Vendor 最小接口与版本锁 | T3-01 | 原 CUDA 路径保持行为；独立插件可测 |
-| T3-05 | 完成现有 Qwen/PD 设备 Gate | RFC-0001/0002 | 原有验收通过 |
-| T3-06 | EPD 合部基线、Feature 契约及 E/P/D | T3-04/05 | CPU 协议 + 真实多模态设备对照 |
-| T3-07 | Dense AFD 与独立权重加载 | T3-03/04；CUDA 合部通过 | 逐层及端到端数值对照 |
-| T3-08 | 实验 Identity、独立评测与优化记录 | T3-01/02 | 固定基线、候选、结果和失败记录 |
-| T3-09 | 受限热更新 spike | T3-08；实测重启瓶颈 | 资源与 Graph 失效验证；不满足则继续冷启动 |
+| 任务 | 交付 | 依赖 | 完成条件 | 当前进度 |
+| --- | --- | --- | --- | --- |
+| T3-01 | 实际 LoC 基线、清单及 CI Gate | 无 | 固定统计口径、超限失败；当前超限则列重构计划 | 已落地。计数和超限校验进入 static CI。 |
+| T3-02 | AGENTS 入口、模块契约与 JSON inspect/doctor | T3-01 | 无设备可查架构，缺设备明确失败 | `inspect atoms / inventory / manifest` 已在无设备环境验收，独立 `doctor` 命令仍开放。 |
+| T3-03 | Policy 与状态边界、Reference 回放 | T3-01 | 原调度回归通过；非法决策不改变状态 | CPU 调度、抢占、非法策略、状态保持与 KV 回收已验收。 |
+| T3-04 | Platform/Vendor 最小接口与版本锁 | T3-01 | 原 CUDA 路径保持行为；独立插件可测 | CPU Provider 与 Router 原生版本锁已验收。CUDA 设备回归和其它 Vendor 版本矩阵开放。 |
+| T3-05 | 完成现有 Qwen/PD 设备 Gate | RFC-0001/0002 | 原有验收通过 | Qwen2.5 CPU 合部已验证。CUDA Qwen、真实 TP 和 NIXL P/D 设备 Gate 开放。 |
+| T3-06 | EPD 合部基线、Feature 契约及 E/P/D | T3-04/05 | CPU 协议 + 真实多模态设备对照 | EPD 及真实多模态对照未执行。 |
+| T3-07 | Dense AFD 与独立权重加载 | T3-03/04；CUDA 合部通过 | 逐层及端到端数值对照 | 本地 FFN 已原子化。远端 Dense FFN、独立权重与逐层对照未执行。 |
+| T3-08 | 实验 Identity、独立评测与优化记录 | T3-01/02 | 固定基线、候选、结果和失败记录 | 候选构建、独立 CPU 回归、产物指纹已验收。固定任务的多轮 Agent 对照开放。 |
+| T3-09 | 受限热更新 spike | T3-08；实测重启瓶颈 | 资源与 Graph 失效验证；不满足则继续冷启动 | 空载 CPU Apply、回滚、权重与 KV 保留已验收。设备 Graph 在线重录和多机切换开放。 |
 
 T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE 和跨厂商快速路径另行 RFC。
 
@@ -540,13 +540,14 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 | 用例 | 前置 / 操作 | 判定 | 状态 |
 | --- | --- | --- | --- |
-| TC-01 LoC | 固定工具、统计基线与候选；注入超限变更 | 计数可复现、超限拒绝 | 未执行 |
-| TC-02 Policy | CPU replay、非法决定、preemption | 合法行为一致；非法无状态副作用 | 未执行 |
+| TC-01 LoC | 固定工具、统计基线与候选；注入超限输入 | 计数可复现、超限拒绝 | 基线 7,994 行。static CI 校验统计口径和超限退出。 |
+| TC-02 Policy | CPU 调度、非法策略、抢占 | 合法行为一致；非法决定无状态副作用 | CPU 回归通过，覆盖请求抢占恢复、分块、前缀和引用回收。 |
 | TC-03 EPD | 固定多模态模型、媒体和 tokenizer；合部对比分离 | embedding/logits/output 按预设容差；取消不泄漏 | 未执行 |
 | TC-04 AFD | 固定 Qwen3 Dense；本地 FFN 对比远端 | 层输出和 residual 正确；错代/错层拒绝 | 未执行 |
-| TC-05 Vendor | 固定设备及依赖；对照 Reference | 能力预检、数值正确和真实设备运行 | 未执行 |
-| TC-06 Evolution | 固定 Agent/预算/任务/验收；多轮候选 | 记录 tokens、文件数、LoC、时间、GPU hours、独立通过率 | 未执行 |
-| TC-07 Failure | 注入传输超时、迟到完成、重启 | 不提前释放；候选失败不污染基线 | 未执行 |
+| TC-05 Vendor | 固定设备及依赖；对照 Reference | 能力预检、数值正确和真实设备运行 | CPU Qwen2.5 的 FP32 greedy token 对照通过。CUDA/NPU Vendor 设备对照开放。 |
+| TC-06 Evolution | 固定 Agent、预算、任务、验收；多轮候选 | 记录 tokens、文件数、LoC、时间、GPU hours、独立通过率 | 仓库候选与独立回归已验收。多轮 Agent 对照实验未执行。 |
+| TC-07 Failure | 注入传输超时、迟到完成、重启 | 不提前释放；候选失败不污染基线 | CPU 故障夹具和真实 GQA 候选回滚通过。真实设备传输故障验证开放。 |
+| TC-08 真实 CPU 合部 | 固定 Qwen2.5 权重、localhost SSH 与 Router。公开 `serve -f` 启动后用 `curl` 请求 | ready 后请求与 HF 对照一致，`serve down` 返回 STOPPED，Worker 与 Router 端口关闭 | 见当前 CI 的 `real-cpu-serve.xml` 和 `real-serve-report.json`。 |
 
 性能实验固定模型、设备、输入、并发、预热、重复次数和统计口径；独立验收同时观察 TTFT、TPOT、goodput 与正确性。先分别测首次开发和重复优化，再判断热更新是否值得；无数据不宣称优于 vLLM/DeepInfer/RSInfer。
 
@@ -560,7 +561,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审。组件改造与验收边界见 §4.7–4.11；真实 GPU/TP/PD、跨 Rank 事务与完整 A0 未通过，原设备门槛不变。
+方案待评审。组件改造与验收边界见 §4.7–4.14，任务和实测记录见 §6–7。完整 A0、真实 GPU/NPU/TP/P/D、真实多机变更、EPD、远端 AFD 和多轮 Agent 对照实验仍开放。
 
 ## 10. 参考资料
 
