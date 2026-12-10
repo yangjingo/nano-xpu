@@ -17,6 +17,16 @@
 
 新增独立 Unit 声明、真实依赖实例指纹与失效句柄、可撤销算子绑定、多文件 Provider 版本及节点 Git bundle 物化。详见 [RFC-0003 §4.13](rfcs/0003-agent-native-evolution.md)。上一轮 9949d6f 完整 CI 通过；51263ed 398 CPU 通过，5caeac1 Static 7,611 行通过；最新节点与设备验收仍开放。
 
+### Atom Core 第八阶段（真实模型 CPU 与配置绑定）
+
+Qwen2.5-0.5B-Instruct 已在 FP32 CPU 上完成 CLI、HTTP、greedy token
+对照、分页 KV、长 prompt 分块和前缀复用。真实 GQA 候选通过核验后提交，
+失败候选恢复前一实现，兼容权重和物理 KV 缓冲区保持原实例。
+配置按 live、plan、startup 三种读取时机处理。CI 增加固定模型与依赖的
+CPU 验收，既有 Router 集成接入真实模型。见 [RFC-0003 §4.14](rfcs/0003-agent-native-evolution.md)
+及 [运行方法](testing.md#real-qwen25-cpu-acceptance)。
+CUDA/NPU、实际多 rank TP 和设备 P/D 仍有独立验收门槛。
+
 ### 原子化底座之后的两项组合验证（设计草案）
 
 共同前置条件为 [RFC-0003 §4.5](rfcs/0003-agent-native-evolution.md#45-最小-atom-contract数据面和执行面共用的前置抽象) 的 Atom Gate A0：共享契约、显式状态所有权、组合计划、身份、独立验收和 10K 预算均需可执行证据。

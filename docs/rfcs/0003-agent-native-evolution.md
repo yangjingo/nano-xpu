@@ -481,6 +481,36 @@ helper 与 worker 启动器，再执行 evolve rollout。分发不会启动角�
 TP collective 原地 Graph/KV 重建、真实 CUDA/NPU/PD。现有两条演进路径保守保持
 边界；不将 CPU fixture 或源码归属计数等同完整 A0。
 
+### 4.14 第八阶段：真实模型 CPU、配置绑定与构建身份
+
+**CPU Worker 复用现有请求路径。** 单 rank eager plan 使用 CPU GQA、本地
+collective、Torch Dense 和 eager pointwise。Host、Scheduler、BatchBuilder、
+ModelExecution、Step 和 PagedKVPool 保持原有职责。Qwen2.5 适配 QKV bias、
+完整因果注意力、默认 RoPE 和共享 embedding 权重。
+
+**空载换 GQA 时保留权重和 KV 页。** CPU 的物理 KV 只在首启依赖 Warmup。
+换 GQA 前 Host 清除空闲前缀索引。独立验证通过真实 model step 确认首 token，
+再记录 Commit。候选执行报错时恢复已提交实现，重新执行请求核对 token。
+同一 Worker 的 epoch 只在完成提交时前进。查询 rank 组时核对实例代号、
+plan identity 与 epoch。已保留的旧 Step 句柄按依赖实例编号判定失效。
+
+**配置在声明的读取时机生效。** `LLM.inspect_config()` 返回配置值、读取方和
+epoch。`LLM.apply_config(..., base_epoch=...)` 让 `max_num_seqs` 在原启动
+容量内于下一步生效，`scheduler_policy` 使用原有空载 Apply 重编组合。
+设备、模型、TP、KV 容量和启动预算需要核验后切换 Worker。在进程内修改
+startup 字段、通用配置钩子及任意 Provider 配置重绑定仍未覆盖。
+
+**整仓候选可核验 Cargo 产物。** 受信提交可声明根目录 `native-build.json`，
+包含 `toolchain`、`binary`、`lock_sha256` 和可选 `features`。
+候选在一次性 checkout 以固定 Rust 版本运行 `cargo build --locked`，
+构建前后验证 Cargo.lock，并记录二进制 SHA-256。Router CI 复用同一构建
+入口。Native 库安装、设备 ABI 和多机运行验收仍需单独进行。
+
+验收使用 [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct)
+固定 revision `7ae557604adf67be50417f59c2c2f167def9a775`。接口、复现命令和
+实际结果见 [CPU 验收记录](../testing.md#real-qwen25-cpu-acceptance)。
+通用进程内共享模块重载、真实 CUDA/NPU/TP/P/D 和 A0 保持开放。
+
 ## 5. 备选方案与取舍
 
 | 方案 | 收益 | 代价与决定 |

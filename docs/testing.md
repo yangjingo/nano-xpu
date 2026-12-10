@@ -206,3 +206,38 @@ The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [s
 ## 2026-12-10 第七阶段 Unit Runtime / NodeAgent
 
 [9949d6f complete CI](https://github.com/yangjingo/nano-xpu/actions/runs/48342677216) passed: 393 CPU cases and repository verification gate. [51263ed CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48495705546/job/148977490611) succeeded with 398 cases and repository gate. [3130afd logs](https://github.com/yangjingo/nano-xpu/actions/runs/48496241509/job/148979301843) recorded 401 passing cases but job was canceled by superseding pushes. [5caeac1 static](https://github.com/yangjingo/nano-xpu/actions/runs/48496572773/job/148980417874) passed at 7,611 lines. Latest NodeAgent distribution and localhost SSH test require fresh CI. No actual production rollout or native device validation claimed.
+
+## Real Qwen2.5 CPU acceptance
+
+Run Python 3.12 on a CPU host and install the versions in
+`tests/requirements-real-cpu.txt`, including the CPU PyTorch wheel shown in
+the README. Download the fixed checkpoint from the same quick start, then run:
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m tests.manual.real_cpu ./qwen-cpu --report real-cpu.json
+```
+
+The test uses three prompts: a short completion, a 332-token completion, and
+a chat message. Hugging Face and Nano-XPU use FP32 argmax, repetition penalty
+1.0 and the same EOS. The comparison checks every emitted token, then validates
+batched and repeated-prefix execution, an independent candidate forward before
+Apply, rejection of a candidate that throws during forward, durable decisions,
+and reference counts after requests finish. The same script launches the CLI
+and a real HTTP worker. Pass `--router PATH` to test the pinned vLLM Router
+against that worker. CI builds the Router from its reviewed Cargo.lock and
+runs the extended check on Linux.
+
+Local result on 2026-12-10, Windows x64, i7-1260P, Python 3.12.13,
+PyTorch 2.7.1+cpu, Transformers 4.57.6 and four Torch threads:
+
+| Long prompt | Prefill tokens per step | TTFT | TPOT | Output tokens/s |
+| --- | --- | --- | --- | --- |
+| Cold | 128, 128, 76 | 2,086 ms | 117 ms | 2.75 |
+| Same prefix | 76 | 540 ms | 112 ms | 6.04 |
+
+Single-request timings, one measured run per row after model warmup.
+Sampled peak RSS was 2,626 MiB. GQA Apply took 142 ms and failed-candidate
+rollback took 26 ms on those inputs. Both preserved the model and KV buffer
+objects. CLI and HTTP produced the expected text, including the chat response
+“The capital of France is Paris.” Router and native build run in the Linux
+CI job, and device acceptance remains separate.

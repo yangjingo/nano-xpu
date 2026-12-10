@@ -48,6 +48,6 @@ CPU P/D 阶段测试使用真实 Scheduler/BlockManager 和 NumPy KV 数组，�
 
 当前源码包为 `nanoxpu`，发行包为 `nano-xpu`，CLI 仍为 `nano-xpu`。Python 用户将 `from nanovllm ...` 更新为 `from nanoxpu ...`，模块命令改成 `python -m nanoxpu ...`；不提供旧导入别名。
 
-升级前用旧版本的停止命令关闭已有服务。然后在每个受控 Python 环境中卸载旧包（`python -m pip uninstall nano-vllm`），进入新提交的 checkout，执行 `python -m pip install -e '.[server,deploy]'`，并更新 profile 的预期提交。用 `python -m nanoxpu runtime-info` 核对每个节点的实际包路径和提交，再 plan/启动。不要混用新旧节点、从旧 wheel 或旧 build 目录继续启动；升级回退也必须整组停止并统一提交。旧 Python pickle 中的模块名不保证兼容，活动进程和旧部署 ledger 不做原地迁移。
+升级前用旧版本的停止命令关闭已有服务。然后在每个受控 Python 环境中卸载旧包（`python -m pip uninstall nano-vllm`），进入新提交的 checkout，执行 `python -m pip install -e '.[server,deploy,cuda]'`，并更新 profile 的预期提交。用 `python -m nanoxpu runtime-info` 核对每个节点的实际包路径和提交，再 plan/启动。不要混用新旧节点、从旧 wheel 或旧 build 目录继续启动；升级回退也必须整组停止并统一提交。旧 Python pickle 中的模块名不保证兼容，活动进程和旧部署 ledger 不做原地迁移。
 
 发行包改名不表示已发布到 PyPI；本仓安装仍使用 checkout 或明确构建的 wheel。作者、许可证与上游来源不变。
