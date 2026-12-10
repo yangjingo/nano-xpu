@@ -207,6 +207,34 @@ The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [s
 
 [9949d6f complete CI](https://github.com/yangjingo/nano-xpu/actions/runs/48342677216) passed: 393 CPU cases and repository verification gate. [51263ed CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48495705546/job/148977490611) succeeded with 398 cases and repository gate. [3130afd logs](https://github.com/yangjingo/nano-xpu/actions/runs/48496241509/job/148979301843) recorded 401 passing cases but job was canceled by superseding pushes. [5caeac1 static](https://github.com/yangjingo/nano-xpu/actions/runs/48496572773/job/148980417874) passed at 7,611 lines. Latest NodeAgent distribution and localhost SSH test require fresh CI. No actual production rollout or native device validation claimed.
 
+## NVIDIA Qwen3 验收
+
+在 Linux NVIDIA 主机的干净 checkout 运行脚本。先准备与驱动匹配的 CUDA
+PyTorch、NCCL、Triton、FlashAttention，以及本地
+[Qwen3-0.6B safetensors](https://huggingface.co/Qwen/Qwen3-0.6B) 快照。
+安装仓库的 `server` 和 `deploy` extra，确保 `curl` 和 `nvidia-smi` 可用。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m tests.manual.nvidia_acceptance /models/Qwen3-0.6B \
+  --output artifacts/nvidia-tp1-eager
+```
+
+这是单卡 eager 验收。脚本先计算 Hugging Face CUDA greedy 参考，再用
+Nano-XPU 的实际 `LLM` 对比短、长输入的生成 token。随后通过真实 CUDA
+worker 和 `curl` 检查模型注册、HTTP 输出与 token 计数、单 rank SSE、
+进程停止及同端口重启。结果和失败原因都写入 `report.json`，同时保存 worker 日志。
+
+单卡 CUDA Graph 用 `--graph --output artifacts/nvidia-tp1-graph` 重跑。
+双卡 NCCL 用 `CUDA_VISIBLE_DEVICES=0,1` 和 `--tp 2 --output artifacts/nvidia-tp2-eager`。
+要把公开 `nano-xpu serve -f` 和 Router 也纳入验收，再传入
+`--cluster-config ./cluster-colocated.yaml`，并按 [部署配置](../examples/deploy.md)
+准备同一台主机上的 localhost SSH、同一权重与提交、匹配的 TP/Graph 设置
+及带来源记录的 Router。每次使用新的输出目录。
+
+合部脚本用于采集 CUDA S1 的部分证据。忙碌及故障注入、真实设备 P/D、
+跨机和其它 A0 项按各自的 RFC 条目验收。脚本在没有 NVIDIA 的开发机只做
+语法和接口检查，设备结果待 NVIDIA 主机回填。
+
 ## Real Qwen2.5 CPU acceptance
 
 The Linux integration job also tests the public deployment command. It uses

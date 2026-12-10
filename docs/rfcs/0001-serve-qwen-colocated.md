@@ -274,6 +274,8 @@ bash ./request-qwen.sh
 | TC-07 执行故障 | 在引擎执行边界注入异常，补真实设备 OOM 场景 | 当前 500、后续 503，非零退出，重新启动后恢复 | 未执行，待回填 |
 | TC-08 连续请求与回归 | 连续 100 次合法请求，再运行原 example.py | 活动序列/块引用归零，无逐请求显存增长；原离线 API 正常 | 未执行，待回填 |
 
+[NVIDIA 验收脚本](../testing.md#nvidia-qwen3-验收)覆盖 TP=1/2、eager 或 CUDA Graph、真实 token 对照、HTTP、单 rank SSE 与停止重启；公开 Router 部署通过 `--cluster-config` 单独执行。脚本交付后仍需回填各运行方式的设备实测结果。
+
 验收记录包含实现 commit、GPU/显存、驱动、CUDA、Python、torch、transformers、triton、flash-attn 版本，模型与 tokenizer 快照标识、完整命令、响应与日志路径。首版无吞吐/延迟硬目标，可记录单请求端到端耗时（ms）作为后续基线，不声称性能收益。
 
 ## 9. 服务化 Roadmap
