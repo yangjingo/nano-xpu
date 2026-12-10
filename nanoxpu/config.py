@@ -2,11 +2,25 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from nanoxpu.engine.identity import new_identity, shared_memory_name
 
 if TYPE_CHECKING:
     from transformers import AutoConfig
+
+
+# A configured max_num_seqs bounds warmup and serves as the live limit ceiling.
+CONFIG_BINDINGS = MappingProxyType({
+    "max_num_seqs": ("live", "scheduler"),
+    "scheduler_policy": ("plan", "scheduler"),
+    "max_num_batched_tokens": ("startup", "worker.warmup", "scheduler"),
+    "max_model_len": ("startup", "worker", "service"),
+    "cpu_kv_blocks": ("startup", "worker.physical_kv", "scheduler"),
+    "device": ("startup", "worker"),
+    "model": ("startup", "worker.model_weights", "host.tokenizer"),
+    "tensor_parallel_size": ("startup", "host.workers", "worker"),
+})
 
 
 @dataclass(slots=True)
@@ -45,4 +59,6 @@ class Config:
         assert 1 <= self.tensor_parallel_size <= 8
         shared_memory_name(self.instance_id, self.engine_generation)
         self.hf_config = AutoConfig.from_pretrained(self.model)
+        if self.device == "cpu" and self.hf_config.model_type not in ("qwen2", "qwen3"):
+            raise ValueError("CPU supports full-attention Qwen2 and Qwen3 models")
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)

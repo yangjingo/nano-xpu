@@ -160,6 +160,9 @@ class LLMEngine:
         self._applying = False
         self._in_step = False
         self._execution_failed = False
+        self._config_epoch = 0
+        self._launch_config = config
+        self._scheduler_profile = getattr(config, "scheduler_policy", "fcfs")
         atexit.register(self.exit)
 
     def exit(self):
@@ -211,13 +214,17 @@ class LLMEngine:
         self._require_serving()
         return self.model_runner.stage_source(atom_id, path, entry=entry)
 
-    def apply_worker_atoms(self, target, *, base_identity, verify):
+    def apply_worker_atoms(self, target, *, base_identity, verify, base_epoch=None):
         """Trusted local control entry; no HTTP code upload or arbitrary import."""
         self._require_serving()
         if not self._empty_for_change():
             raise RuntimeError("worker change requires empty healthy host")
         if not isinstance(target, Plan):
             target = parse_manifest(target)
+        if base_epoch is not None:
+            epoch = self.model_runner.platform_atoms.epoch
+            if type(base_epoch) is not int or base_epoch != epoch:
+                raise ValueError("stale worker epoch")
         impact = self.model_runner.plan_change(target, base_identity)
         if impact.get("action") == "restart_group":
             raise ValueError("use prepare_worker_restart for this change")
@@ -294,6 +301,39 @@ class LLMEngine:
                 self._execution_failed = True
                 self.host_step = None
 
+    def inspect_config(self):
+        from nanoxpu.config import CONFIG_BINDINGS
+        self.host_atoms._check_owner()
+        values = {"max_num_seqs": self.scheduler.max_num_seqs,
+                  "scheduler_policy": self._scheduler_profile}
+        return {"epoch": self._config_epoch, "bindings": {
+            key: {"mode": binding[0], "readers": binding[1:],
+                  "value": values[key] if key in values else getattr(self._launch_config, key)}
+            for key, binding in CONFIG_BINDINGS.items()
+        }}
+
+    def apply_config(self, key, value, *, base_epoch):
+        from nanoxpu.config import CONFIG_BINDINGS
+        self._require_serving()
+        if type(base_epoch) is not int or base_epoch != self._config_epoch:
+            raise ValueError("stale config epoch")
+        if key not in CONFIG_BINDINGS:
+            raise ValueError("unknown runtime config key")
+        mode, *_ = CONFIG_BINDINGS[key]
+        if mode == "startup":
+            raise ValueError(f"{key} requires starting a verified replacement worker")
+        if mode == "plan":
+            if not isinstance(value, str):
+                raise ValueError("scheduler_policy must be a profile name")
+            self.apply_scheduler_profile(value, base_identity=self.scheduler.atom_plan.identity)
+        else:
+            if type(value) is not int or not 1 <= value <= self._launch_config.max_num_seqs:
+                raise ValueError("max_num_seqs must be within the startup capacity")
+            if value != self.scheduler.max_num_seqs:
+                self.scheduler.max_num_seqs = value
+                self._config_epoch += 1
+        return self.inspect_config()
+
     def apply_scheduler_profile(self, profile, *, base_identity):
         """Select an installed pure policy and verify against fixed admission cases."""
         self._require_serving()
@@ -316,10 +356,14 @@ class LLMEngine:
 
         self._applying = True
         try:
-            return self.scheduler.apply_policies(
+            result = self.scheduler.apply_policies(
                 base_identity=base_identity, prefill=policy, prefill_atom=atom,
                 decode=self.scheduler.decode_policy, decode_atom=decode_atom,
                 quiesce=self._empty_for_change, verify=verify)
+            if result["action"] != "no_change":
+                self._scheduler_profile = profile
+                self._config_epoch += 1
+            return result
         finally:
             self._applying = False
             if self.scheduler.policy_failed or not self.scheduler.atoms.ready:

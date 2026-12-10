@@ -206,6 +206,7 @@ class Bindings:
         self.plan = plan
         self.owner = get_ident()
         self.instance_id = uuid4().hex
+        self.epoch = 0
         self._active = set()
         self._instances = {}
         self._dependency_instances = {}
@@ -269,7 +270,7 @@ class Bindings:
             return
 
     def apply(self, target: Plan, *, base_identity: str, replacements, quiesce,
-              verify, rebuild_empty_state=(), before_commit=lambda: None):
+              verify, rebuild_empty_state=(), before_commit=lambda: None, base_epoch=None):
         """Owner-local transaction with explicit quiescence and trusted factories.
 
         Only unaffected atoms are retained. Affected state is rejected unless
@@ -284,6 +285,8 @@ class Bindings:
         old, old_factories = self.plan, self.factories
         if base_identity != old.identity:
             raise ValueError("stale atom plan identity")
+        if base_epoch is not None and (type(base_epoch) is not int or base_epoch != self.epoch):
+            raise ValueError("stale atom epoch")
         if resolve(target.atoms, target.capabilities) != target:
             raise ValueError("apply requires a resolved plan")
         impact = change_plan(old, target)
@@ -330,7 +333,8 @@ class Bindings:
                 self.ready = True
                 raise
             self.ready = True
-            return {**impact, "action": "empty_apply",
+            self.epoch += 1
+            return {**impact, "action": "empty_apply", "epoch": self.epoch,
                     "retained_state": sorted(a.id for a in target.atoms if a.kind == "state" and a.id not in affected)}
         finally:
             self._changing = False
@@ -359,7 +363,7 @@ class Bindings:
                          "provides": atom.provides, "requires": atom.requires, "status": status,
                          "instance_id": self._instances.get(atom.id),
                          "dependency_instances": dict(self._dependency_instances.get(atom.id, {}))})
-        return {"instance_id": self.instance_id, "plan_identity": self.plan.identity,
+        return {"instance_id": self.instance_id, "plan_identity": self.plan.identity, "epoch": self.epoch,
                 "ready": self.ready, "closed": self.closed, "atoms": rows}
 
     def close(self):

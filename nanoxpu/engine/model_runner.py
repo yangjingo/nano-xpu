@@ -348,7 +348,8 @@ class ModelRunner:
                     raise ChangeUncertain("invalid rank snapshot acknowledgement")
                 snapshot = reply[2]
                 if (snapshot["rank"] != rank or snapshot["generation"] != local["generation"]
-                    or snapshot["plan_identity"] != local["plan_identity"] or not snapshot["ready"]
+                    or snapshot["plan_identity"] != local["plan_identity"] or snapshot["epoch"] != local["epoch"]
+                    or not snapshot["ready"]
                     or snapshot["change_failed"]):
                     raise ChangeUncertain("rank identities or health do not match")
                 snapshots.append(snapshot)
