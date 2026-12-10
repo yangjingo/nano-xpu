@@ -275,7 +275,7 @@ class ModelRunner:
                        or (self.world_size > 1 and affected - {"step"}))
         return {**impact, "action": "restart_group" if restart else ("empty_apply" if affected else "no_change")}
 
-    def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30):
+    def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30, trials=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("positive finite change timeout required")
         if not callable(verify):
@@ -304,7 +304,7 @@ class ModelRunner:
                                   target, base_identity=base_identity, verify=verify, empty=empty,
                                   before_commit=barrier),
                               healthy=self.apply_healthy, timeout=timeout, journal=self.change_journal,
-                              generation=self.config.engine_generation,
+                              generation=self.config.engine_generation, trials=trials,
                               plans=(self.platform_atoms.plan.public_dict(), target.public_dict()), processes=processes)
         except ChangeUncertain:
             self.change_failed = True

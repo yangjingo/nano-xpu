@@ -24,6 +24,10 @@ def startup_inputs(config):
 
     package = Path(__file__).resolve().parent
     sources = {p.relative_to(package).as_posix(): sha256_file(p) for p in sorted(package.rglob("*.py"))}
+    root = package.parent
+    locks = {name: sha256_file(root / name) for name in (
+        "pyproject.toml", "Cargo.lock", "native-build.json", "tests/requirements-real-cpu.txt",
+        "tests/requirements-cpu.txt") if (root / name).is_file()}
     packages = {}
     for name in ("torch", "transformers", "tokenizers", "safetensors", "xxhash", "numpy",
                  "triton", "flash-attn"):
@@ -41,7 +45,7 @@ def startup_inputs(config):
             text=True, timeout=10).splitlines()
         hardware["devices"] = [str(torch.cuda.get_device_properties(i)) for i in range(config.tensor_parallel_size)]
     return {"source": digest(sources), "model": model_fingerprints(config.model),
-            "packages": packages, "python": sys.version, "hardware": hardware}
+            "packages": packages, "locks": locks, "python": sys.version, "hardware": hardware}
 
 
 def trial_record(llm):

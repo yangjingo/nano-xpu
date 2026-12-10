@@ -115,7 +115,10 @@ def exercise_runtime(root, model, short, long, outputs):
             return values["exec.step@1"]([seq], True) == outputs[0][:1]
 
         at = perf_counter()
-        result = llm.apply_worker_atoms(target, base_identity=base, base_epoch=0, verify=verify)
+        original_trial = llm.trial_record()["identity"]
+        result = llm.apply_worker_atoms(target, base_identity=base, base_epoch=0, base_trial=original_trial, verify=verify)
+        candidate_trial = llm.trial_record()["identity"]
+        assert runner.change_journal.read()["trials"] == {"base": original_trial, "target": candidate_trial}
         assert result["epoch"] == runtime.epoch == 1
         apply_ms = (perf_counter() - at) * 1000
         assert {"model_weights", "physical_kv"} <= set(result["retained_state"])
@@ -154,6 +157,12 @@ def exercise_runtime(root, model, short, long, outputs):
         config = llm.apply_config("max_num_seqs", 1, base_epoch=0)
         assert llm.trial_record()["identity"] != prior_trial
         assert config["bindings"]["max_num_seqs"]["value"] == 1 and llm.scheduler.max_num_seqs == 1
+        try:
+            llm.apply_worker_atoms(rejected, base_identity=target.identity, base_trial=prior_trial, verify=verify)
+        except ValueError as exc:
+            assert "stale trial" in str(exc)
+        else:
+            raise AssertionError("accepted a trial prepared against a different configuration")
         config = llm.apply_config("scheduler_policy", "greedy", base_epoch=1)
         assert config["epoch"] == 2 and config["bindings"]["scheduler_policy"]["value"] == "greedy"
         run_steps(llm, short, outputs[0])

@@ -49,7 +49,7 @@ class ChangeJournal:
             finally:
                 os.close(fd)
 
-    def begin(self, txid, base, target, *, generation="", plans=None, mode="apply", processes=()):
+    def begin(self, txid, base, target, *, generation="", plans=None, mode="apply", processes=(), trials=None):
         if mode not in ("apply", "restart"):
             raise ValueError("unknown change mode")
         with file_lock(self.lock):
@@ -66,7 +66,7 @@ class ChangeJournal:
                     raise ValueError("journal manifests do not match change identities")
             self._write({"txid": txid, "base": base, "target": target,
                         "generation": generation, "phase": "pending", "decision": None,
-                        "identity": base, "plans": plans, "mode": mode, "processes": list(processes)})
+                        "identity": base, "plans": plans, "mode": mode, "processes": list(processes), "trials": trials})
 
     def decide(self, txid, decision):
         if decision not in ("commit", "abort"):

@@ -218,7 +218,7 @@ class LLMEngine:
         self._require_serving()
         return self.model_runner.stage_source(atom_id, path, entry=entry)
 
-    def apply_worker_atoms(self, target, *, base_identity, verify, base_epoch=None):
+    def apply_worker_atoms(self, target, *, base_identity, verify, base_epoch=None, base_trial=None):
         """Trusted local control entry; no HTTP code upload or arbitrary import."""
         self._require_serving()
         if not self._empty_for_change():
@@ -232,6 +232,14 @@ class LLMEngine:
         impact = self.model_runner.plan_change(target, base_identity)
         if impact.get("action") == "restart_group":
             raise ValueError("use prepare_worker_restart for this change")
+        options = {}
+        if self._trial_inputs is not None or base_trial is not None:
+            from nanoxpu.trial import digest
+            record = self.trial_record()
+            if base_trial is not None and record["identity"] != base_trial:
+                raise ValueError("stale trial identity")
+            candidate = {**record["inputs"], "worker": target.public_dict()}
+            options["trials"] = {"base": record["identity"], "target": digest(candidate)}
         if not impact["affected_atoms"]:
             return impact
         self._applying = True
@@ -240,7 +248,7 @@ class LLMEngine:
             # computed prefixes, including after a failed candidate.
             self.scheduler.block_manager.invalidate_idle_prefixes()
             return self.model_runner.apply_atoms(target, base_identity=base_identity,
-                                                 verify=verify, empty=self._empty_for_change)
+                                                 verify=verify, empty=self._empty_for_change, **options)
         finally:
             self._applying = False
             if not self.apply_healthy():
