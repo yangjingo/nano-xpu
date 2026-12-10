@@ -13,6 +13,12 @@
 
 核心演进主线：建立代码预算与可观测入口 → 明确组件与状态边界 → 独立评测与优化记录 → 按实测收益引入局部在线变更。架构验证主线保留原有合部 → PD → EPD → AFD 以及同代 → 跨代 → 跨厂商路径；两条主线并行，不改变既有设备 Gate。第三方算子通过固定版本 Vendor 库引入，第一方适配胶水仍计入预算。
 
+### 当前 RSI 验收与下一步
+
+真实 CPU 路径覆盖运行中替换 GQA、回滚、保留模型与 KV、按试验身份归档及独立冷启动数值验证。CPU CI 还用两种调度策略和两个并发上限生成性能样本、独立参考及冷验收据。详见 [RFC-0003 §4.15](rfcs/0003-agent-native-evolution.md#415-第九阶段运行身份冷验证和设备变更)。
+
+下一步依次运行单卡 eager、单卡 Graph、双卡 eager 和双卡 Graph，保存 HF 对照、Apply/rollback 日志及设备元数据，最后用公开部署入口复验。真实多机恢复、GPU/NPU P/D 和完整 A0 继续单独验收。[CUDA 测试矩阵](testing.md#cuda-rsi-验收顺序)
+
 ### Atom Core 第七阶段（Unit Runtime 与 NodeAgent）
 
 新增独立 Unit 声明、真实依赖实例指纹与失效句柄、可撤销算子绑定、多文件 Provider 版本及节点 Git bundle 物化。详见 [RFC-0003 §4.13](rfcs/0003-agent-native-evolution.md)。上一轮 9949d6f 完整 CI 通过；51263ed 398 CPU 通过，5caeac1 Static 7,611 行通过；最新节点与设备验收仍开放。

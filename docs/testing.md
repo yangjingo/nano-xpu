@@ -301,4 +301,22 @@ CUDA_VISIBLE_DEVICES=0,1 python -m tests.manual.nvidia_acceptance "$MODEL" --tp 
 | 双卡 eager / Graph | 两个 rank 启动成功，直接推理使用 512-token KV 页，对照 HF 检查超过 256 token 的输入。HTTP Worker 使用其默认页大小。 |
 | 公开部署 | 追加 `--cluster-config ./cluster-colocated.yaml`，配置匹配卡数及 Graph 模式，保存 Router curl、down 及日志。 |
 
+部署 profile 可用 `runtime.expected_packages` 指定需要核对的版本，例如 `{torch: "2.7.1+cu128", transformers: "4.57.6"}`。
+
 每次归档 `report.json`、Worker 日志、GPU 型号、驱动、依赖版本和提交。TP collective 内故障、设备挂死恢复、P/D 传输和多机恢复需要专门的设备故障测试；以上四项分别判定。
+
+
+### 复现 CPU RSI 冷验和配置实验
+
+```bash
+export MODEL=/models/Qwen2.5-0.5B-Instruct
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+python -m tests.manual.real_cpu "$MODEL" --report real-cpu.json --reference-output hf-reference.json
+nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output trials
+```
+
+`trials/trials.json` 保存每轮耗时与正确性；`selection.json` 引用首个冷验通过的候选。
+用 `LLM(..., track_trial=True).export_trial(path)` 归档运行中的候选后，也可单独运行
+`nano-xpu evolve verify-trial path/trial.json --model "$MODEL" --reference hf-reference.json --receipt cold.json`。
+收据要求新路径，运行环境和模型须与归档匹配。公开部署可在 profile 的 `engine` 下配置
+`track_trial: true`，在带凭据的 `GET /internal/atoms` 中读取 `runtime.trial`。
