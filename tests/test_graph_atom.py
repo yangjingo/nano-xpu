@@ -23,6 +23,8 @@ def test_graph_is_optional_and_invalidated_by_operator_change():
                               for a in captured.atoms), captured.capabilities)
     impact = change_plan(captured, candidate)
     assert impact["invalidate_artifacts"] == ["cuda_graph"]
+    assert impact["capture_changes"]["cuda_graph"] == {
+        "by_address": ["kv.physical@1"], "by_value": ["model.exec@1"]}
     assert impact["retained_state"] == []
 
 

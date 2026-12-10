@@ -144,7 +144,7 @@ def test_tp_collective_bearing_change_plans_restart_instead_of_unsafe_apply(monk
     runner.world_size = 2
     base = runner.platform_atoms.plan.identity
     report = runner.plan_change(target, base)
-    assert report["action"] == "restart_group"
+    assert report["action"] == "restart_group" and report["operations"] == ["restart_group"]
     assert "physical_kv" in report["affected_atoms"] and "cuda_graph" in report["affected_atoms"]
     with pytest.raises(ValueError, match="group restart"):
         runner.apply_atoms(target, base_identity=base, verify=lambda _: True, empty=lambda: True)

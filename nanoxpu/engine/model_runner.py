@@ -273,7 +273,18 @@ class ModelRunner:
         restart = bool(affected & {"cuda_platform", "cuda_device", "cpu_device", "collective", "model_weights", "tp_channel"}
                        or "physical_kv" in impact["changed_atoms"]
                        or (self.world_size > 1 and affected - {"step"}))
-        return {**impact, "action": "restart_group" if restart else ("empty_apply" if affected else "no_change")}
+        operations = []
+        if restart:
+            operations.append("restart_group")
+        else:
+            if affected:
+                operations.append("reload_logic")
+            if "physical_kv" in affected:
+                operations.append("rebuild_empty_kv")
+            if impact["invalidate_artifacts"]:
+                operations.append("rebuild_artifacts")
+        return {**impact, "operations": operations,
+                "action": "restart_group" if restart else ("empty_apply" if affected else "no_change")}
 
     def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30, trials=None):
         if not math.isfinite(timeout) or timeout <= 0:

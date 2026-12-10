@@ -124,6 +124,11 @@ def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_file
         "changed_atoms": sorted(changed),
         "unmapped_files": sorted(unmapped),
         "affected_atoms": sorted(affected),
+        "capture_changes": {
+            a.id: {"by_address": sorted(contracts.intersection(a.by_address)),
+                   "by_value": sorted(contracts.intersection(a.by_value))}
+            for a in new.atoms if a.id in affected and (a.by_address or a.by_value)
+        },
         "retained_state": [],
         "unchanged_state_candidates": sorted(a.id for a in new.atoms if a.kind == "state" and a.id not in affected),
         "invalidate_artifacts": sorted({a.id for a in all_atoms if a.kind == "artifact" and a.id in affected}),
