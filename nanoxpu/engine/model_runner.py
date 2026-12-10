@@ -151,7 +151,7 @@ class ModelRunner:
         try:
             self.platform_atoms.start()
             self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
-            self.step_executor = self.platform_atoms.get("exec.step@1")
+            self.step_executor = self.platform_atoms.reference("exec.step@1")
             if self.world_size > 1:
                 self.channel = self.platform_atoms.get("worker.tp_channel@1")
         finally:
@@ -214,7 +214,7 @@ class ModelRunner:
             torch.set_default_device("cpu")
             torch.set_default_dtype(old_dtype)
             self._change_capacity = None
-            self.step_executor = runtime.get("exec.step@1") if self.apply_healthy() else None
+            self.step_executor = runtime.reference("exec.step@1") if self.apply_healthy() else None
 
     def apply_healthy(self, identity=None):
         runtime = self.platform_atoms

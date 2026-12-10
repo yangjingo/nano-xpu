@@ -130,7 +130,7 @@ class LLMEngine:
             self.model_runner = self.host_atoms.get("host.runner@1")
             self.tokenizer = self.host_atoms.get("host.tokenizer@1")
             self.scheduler = self.host_atoms.get("host.scheduler@1")
-            self.host_step = self.host_atoms.get("host.step@1")
+            self.host_step = self.host_atoms.reference("host.step@1")
             self._host_started = True
             if recovering:
                 identity = worker_options["selected_plan"].identity
@@ -289,7 +289,7 @@ class LLMEngine:
         finally:
             self._applying = False
             if self.host_atoms.ready:
-                self.host_step = self.host_atoms.get("host.step@1")
+                self.host_step = self.host_atoms.reference("host.step@1")
             else:
                 self._execution_failed = True
                 self.host_step = None
@@ -340,7 +340,7 @@ class LLMEngine:
         self._require_serving()
         self._in_step = True
         try:
-            return self.host_step.run()
+            return self.host_step.get().run()
         except BaseException:
             self._execution_failed = True
             raise

@@ -73,7 +73,7 @@ def fixture(monkeypatch, reject_fence=False):
     runner.default_factories = {a.id: factory(a) for a in runner.default_plan.atoms}
     runner.providers = (Provider(target_atom, lambda _: Bound("new")),)
     runner.platform_atoms = Bindings(runner.default_plan, runner.default_factories).start()
-    runner.step_executor = runner.platform_atoms.get("exec.step@1")
+    runner.step_executor = runner.platform_atoms.reference("exec.step@1")
     events.clear()
     return runner, target, weight, events
 
@@ -81,10 +81,13 @@ def fixture(monkeypatch, reject_fence=False):
 def test_worker_apply_rebuilds_graph_preserves_weights_and_refreshes_step(monkeypatch):
     runner, target, weight, events = fixture(monkeypatch)
     old = runner.platform_atoms.plan.identity
+    previous_step = runner.step_executor
     assert runner.run([], False) == ["old"]
     report = runner.apply_atoms(target, base_identity=old,
                                 verify=lambda values: values["exec.graph@1"] == "new", empty=lambda: True)
     assert runner.run([], False) == ["new"]
+    with pytest.raises(RuntimeError, match="stale service reference"):
+        previous_step([], False)
     assert runner.platform_atoms.get("model.weights@1") is weight
     assert "model_weights" in report["retained_state"]
     assert report["invalidate_artifacts"] == ["cuda_graph"]

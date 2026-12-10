@@ -132,6 +132,26 @@ class Bound:
     start: Callable[[], None] | None = None
 
 
+@dataclass(frozen=True)
+class ServiceRef:
+    """Generation-checked handle at an execution boundary; no tensor proxy."""
+    runtime: "Bindings"
+    contract: str
+    provider_id: str
+    instance_id: str
+
+    def get(self):
+        runtime = self.runtime
+        runtime._check_owner()
+        if (runtime._instances.get(self.provider_id) != self.instance_id
+                or self.provider_id not in runtime._active):
+            raise RuntimeError(f"stale service reference: {self.contract}")
+        return runtime.get(self.contract)
+
+    def __call__(self, *args, **kwargs):
+        return self.get()(*args, **kwargs)
+
+
 class Bindings:
     """Owner-thread lifecycle. Factories own any partial initialization on error.
     Bound.start runs only after ownership is recorded. Its close must be safe
@@ -145,6 +165,7 @@ class Bindings:
         self.instance_id = uuid4().hex
         self._active = set()
         self._instances = {}
+        self._dependency_instances = {}
         self._changing = False
         self._disposed = set()
         self._owned = []
@@ -174,12 +195,15 @@ class Bindings:
 
     def _load(self, atom):
         deps = MappingProxyType({c: self._values[c] for c in atom.requires})
+        providers = {c: a.id for a in self.plan.atoms for c in a.provides}
+        captured = {c: self._instances[providers[c]] for c in atom.requires if c not in atom.startup_only}
         resource = self.factories[atom.id](deps)
         if not isinstance(resource, Bound):
             raise TypeError(f"{atom.id}: factory must return Bound")
         self._owned.append((atom, resource))
         self._disposed.discard(atom.id)
         self._instances[atom.id] = uuid4().hex
+        self._dependency_instances[atom.id] = captured
         if resource.start is not None:
             resource.start()
         self._values.update({c: resource.value for c in atom.provides})
@@ -196,6 +220,7 @@ class Bindings:
             self._active.discard(atom.id)
             self._disposed.add(atom.id)
             self._instances.pop(atom.id, None)
+            self._dependency_instances.pop(atom.id, None)
             for contract in atom.provides:
                 self._values.pop(contract, None)
             return
@@ -273,6 +298,11 @@ class Bindings:
             raise RuntimeError("bindings not ready")
         return self._values[contract]
 
+    def reference(self, contract):
+        self.get(contract)  # Requires an active, owner-local scope.
+        provider = next(a for a in self.plan.atoms if contract in a.provides)
+        return ServiceRef(self, contract, provider.id, self._instances[provider.id])
+
     def snapshot(self):
         """Owner-thread introspection, without exposing resources or request data."""
         self._check_owner()
@@ -284,7 +314,8 @@ class Bindings:
                       "DISPOSED" if atom.id in self._disposed else "PENDING")
             rows.append({"id": atom.id, "kind": atom.kind, "impl": atom.impl,
                          "provides": atom.provides, "requires": atom.requires, "status": status,
-                         "instance_id": self._instances.get(atom.id)})
+                         "instance_id": self._instances.get(atom.id),
+                         "dependency_instances": dict(self._dependency_instances.get(atom.id, {}))})
         return {"instance_id": self.instance_id, "plan_identity": self.plan.identity,
                 "ready": self.ready, "closed": self.closed, "atoms": rows}
 
