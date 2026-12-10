@@ -56,6 +56,8 @@ class LaunchPlan:
 
 def _build_plan(config: ClusterConfig, profile: RuntimeProfile, router_adapter) -> LaunchPlan:
     profile_data = profile.model_dump()
+    if not profile.runtime.expected_packages:
+        profile_data["runtime"].pop("expected_packages")
     cpu = profile.engine.device == "cpu"
     if any(bool(node.gpus) == cpu for node in config.workers) or (cpu and config.mode != "colocated"):
         raise ValueError("CPU requires colocated workers with gpus: []; CUDA requires assigned GPUs")

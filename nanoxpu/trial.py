@@ -1,7 +1,7 @@
 """Capture reproducible trials and verify them in a fresh Nano-XPU process."""
 from copy import deepcopy
 import hashlib
-from importlib.metadata import PackageNotFoundError, version
+from nanoxpu.runtime_identity import package_versions
 import json
 import os
 from pathlib import Path
@@ -28,13 +28,6 @@ def startup_inputs(config):
     locks = {name: sha256_file(root / name) for name in (
         "pyproject.toml", "Cargo.lock", "native-build.json", "tests/requirements-real-cpu.txt",
         "tests/requirements-cpu.txt") if (root / name).is_file()}
-    packages = {}
-    for name in ("torch", "transformers", "tokenizers", "safetensors", "xxhash", "numpy",
-                 "triton", "flash-attn"):
-        try:
-            packages[name] = version(name)
-        except PackageNotFoundError:
-            packages[name] = None
     hardware = {"machine": platform.machine(), "processor": platform.processor(),
                 "system": platform.platform(), "threads": torch.get_num_threads(),
                 "cpu_capability": torch.backends.cpu.get_cpu_capability()}
@@ -45,7 +38,7 @@ def startup_inputs(config):
             text=True, timeout=10).splitlines()
         hardware["devices"] = [str(torch.cuda.get_device_properties(i)) for i in range(config.tensor_parallel_size)]
     return {"source": digest(sources), "model": model_fingerprints(config.model),
-            "packages": packages, "locks": locks, "python": sys.version, "hardware": hardware}
+            "packages": package_versions(), "locks": locks, "python": sys.version, "hardware": hardware}
 
 
 def trial_record(llm, atoms=None):

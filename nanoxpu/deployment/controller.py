@@ -143,6 +143,10 @@ class Controller:
             if spec.role != "router":
                 if expected_snapshot and evidence.get("snapshot") != expected_snapshot:
                     raise DeploymentError("remote node did not attest expected repository snapshot")
+                packages = evidence.get("runtime", {}).get("worker", {}).get("packages", {})
+                for name, expected in self.plan.profile.runtime.expected_packages.items():
+                    if packages.get(name) != expected:
+                        raise DeploymentError(f"{spec.id} worker requires {name}=={expected}, found {packages.get(name)}")
                 fingerprints[spec.id] = Fingerprints.model_validate(evidence["model"]).model_dump()
         if any(value != next(iter(fingerprints.values())) for value in fingerprints.values()):
             raise DeploymentError("workers have different model/tokenizer/template/RoPE contents")

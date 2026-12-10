@@ -47,7 +47,9 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
     cluster = cluster.model_copy(update={"workers": [worker]})
     profile = profile.model_copy(update={
         "model_path": str(model), "ssh": ssh_profile.ssh,
-        "runtime": ssh_profile.runtime.model_copy(update={"nano_xpu_bin": nano_xpu}),
+        "runtime": ssh_profile.runtime.model_copy(update={"nano_xpu_bin": nano_xpu,
+            "expected_packages": {"torch": "2.7.1+cpu", "transformers": "4.57.6"}}),
+        "engine": profile.engine.model_copy(update={"track_trial": True}),
         "router": profile.router.model_copy(update={"executable": str(router_binary), "port": router_port}),
     })
     config_path = ssh_root / "cluster-cpu.yaml"

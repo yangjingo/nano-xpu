@@ -212,3 +212,11 @@ def test_control_atom_plan_owns_ledger_and_binds_injected_transports(tmp_path):
         controller.close()
     assert controller.control_atoms.closed and not controller.http.is_closed
     controller.http.close()
+
+
+def test_required_worker_package_is_checked_before_any_role_starts(tmp_path):
+    controller, fixture = setup_controller(tmp_path)
+    controller.plan.profile.runtime.expected_packages["torch"] = "2.7.1+cpu"
+    with pytest.raises(DeploymentError, match="requires torch"):
+        controller.up()
+    assert not fixture.records and not controller.path.exists()

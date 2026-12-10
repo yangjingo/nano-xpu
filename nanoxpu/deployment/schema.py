@@ -39,6 +39,14 @@ class Runtime(StrictModel):
     nano_xpu_bin: str
     workdir: str
     expected_nano_xpu_revision: str = Field(min_length=1)
+    expected_packages: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("expected_packages")
+    @classmethod
+    def pinned_packages(cls, value):
+        if any(not name.strip() or not ver.strip() for name, ver in value.items()):
+            raise ValueError("package names and versions must be nonempty")
+        return value
     # This is the only variable remote command token; it cannot contain shell syntax.
     helper_python: str = Field(default="/usr/bin/python3", pattern=r"^/[A-Za-z0-9_./-]+$")
 
