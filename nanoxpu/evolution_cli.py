@@ -43,6 +43,13 @@ def main(argv=None):
     verify.add_argument("--baseline", required=True)
     verify.add_argument("--receipt", required=True)
     verify.add_argument("--timeout", type=int, default=300)
+    campaign = commands.add_parser("campaign", help="Measure CPU scheduler trials and cold-verify the selection")
+    campaign.add_argument("model")
+    campaign.add_argument("--reference", required=True)
+    campaign.add_argument("--output", required=True)
+    campaign.add_argument("--repeats", type=int, default=3)
+    campaign.add_argument("--max-seqs", type=int, default=2)
+    campaign.add_argument("--chunk", type=int, default=128)
     trial = commands.add_parser("verify-trial", help="Cold-start a recorded trial and compare independent greedy IDs")
     trial.add_argument("record")
     trial.add_argument("--model", required=True)
@@ -71,6 +78,10 @@ def main(argv=None):
             result = {"snapshot_path": str(stage_repository(args.repository, args.revision, args.store))}
         elif args.action == "plan":
             result = repository_impact(args.base, args.candidate)
+        elif args.action == "campaign":
+            from nanoxpu.campaign import run_campaign
+            result = run_campaign(args.model, args.reference, args.output, repeats=args.repeats,
+                                  max_seqs=args.max_seqs, chunk=args.chunk)
         elif args.action == "verify-trial":
             from nanoxpu.trial import verify_trial
             result = verify_trial(args.record, args.model, args.reference, args.receipt)

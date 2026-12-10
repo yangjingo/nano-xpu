@@ -61,6 +61,18 @@ def trial_record(llm):
     return {"identity": digest(payload), "inputs": payload}
 
 
+def read_reference(path):
+    reference_bytes = Path(path).read_bytes()
+    cases = json.loads(reference_bytes)
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("at least one independent reference case required")
+    for case in cases:
+        for key in ("input_ids", "expected_ids"):
+            if not isinstance(case[key], list) or not case[key] or any(type(t) is not int or t < 0 for t in case[key]):
+                raise ValueError("expected nonempty lists of token IDs")
+    return cases, hashlib.sha256(reference_bytes).hexdigest()
+
+
 def verify_trial(record_path, model, reference_path, receipt_path):
     """The caller supplies a trusted, independently generated greedy token reference."""
     from nanoxpu import LLM, SamplingParams
@@ -72,14 +84,8 @@ def verify_trial(record_path, model, reference_path, receipt_path):
     inputs = record["inputs"]
     if digest(inputs) != record["identity"] or inputs["schema_version"] != 1:
         raise ValueError("trial identity mismatch")
-    reference_bytes = paths[1].read_bytes()
-    cases = json.loads(reference_bytes)
-    if not isinstance(cases, list) or not cases:
-        raise ValueError("at least one independent reference case required")
+    cases, reference_hash = read_reference(paths[1])
     for case in cases:
-        for key in ("input_ids", "expected_ids"):
-            if not isinstance(case[key], list) or not case[key] or any(type(t) is not int or t < 0 for t in case[key]):
-                raise ValueError("expected nonempty lists of token IDs")
         if len(case["input_ids"]) + len(case["expected_ids"]) > inputs["launch"]["max_model_len"]:
             raise ValueError("reference exceeds trial context")
     if paths[2].exists():
@@ -98,7 +104,7 @@ def verify_trial(record_path, model, reference_path, receipt_path):
                 raise ValueError("cold greedy token IDs differ from independent reference")
     finally:
         llm.exit()
-    receipt = {"identity": record["identity"], "reference_sha256": hashlib.sha256(reference_bytes).hexdigest(),
+    receipt = {"identity": record["identity"], "reference_sha256": reference_hash,
                "cases": len(cases), "pid": os.getpid(), "status": "cold_verified"}
     atomic_json(paths[2], receipt)
     return receipt

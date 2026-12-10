@@ -22,7 +22,10 @@ print(snapshot_download("Qwen/Qwen2.5-0.5B-Instruct",
                         allow_patterns=["*.json", "model.safetensors"]))
 PYMODEL
 )
-python -m tests.manual.real_cpu "$model" --report artifacts/real-cpu.json "$@"
+python -m tests.manual.real_cpu "$model" --report artifacts/real-cpu.json --reference-output artifacts/real-cpu-reference.json "$@"
+if ! "$serve"; then
+  python -m nanoxpu evolve campaign "$model" --reference artifacts/real-cpu-reference.json --output artifacts/real-cpu-campaign
+fi
 if "$serve"; then
   NANO_XPU_REAL_CPU_MODEL="$model" NANO_XPU_REAL_CPU_REPORT=artifacts/real-cpu.json \
     python -m pytest -q tests/integration/real_cpu_serve.py --strict-markers \

@@ -228,6 +228,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model", type=Path)
     parser.add_argument("--router")
+    parser.add_argument("--reference-output", type=Path)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4")))
@@ -246,6 +247,8 @@ def main():
         refs = [{"input_ids": ids, "expected_ids": result} for ids, result in zip((short, long), expected)]
         reference_path = root / "reference.json"
         reference_path.write_text(json.dumps(refs), encoding="utf-8")
+        if args.reference_output:
+            args.reference_output.write_bytes(reference_path.read_bytes())
         cold = subprocess.check_output([sys.executable, "-m", "nanoxpu", "evolve", "verify-trial",
             str(root / "trial.json"), "--model", model, "--reference", str(reference_path),
             "--receipt", str(root / "cold.json")], timeout=180, text=True)
