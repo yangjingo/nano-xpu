@@ -109,6 +109,31 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  cpu-model:
+    name: CPU Qwen2.5-0.5B acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Run real model correctness, deployment and empty apply
+        run: |
+          mkdir -p artifacts
+          python -m pip install -r .github/ci/requirements.txt
+          bash .github/ci/real_cpu.sh
+      - name: Upload real CPU evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cpu-model-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/real-cpu*
+          if-no-files-found: warn
+          retention-days: 7
+
   cpu-integration:
     name: cpu integration (real router and SSH)
     runs-on: ubuntu-24.04
@@ -142,6 +167,8 @@ jobs:
         timeout-minutes: 15
         run: |
           python -m pytest -q tests/integration --strict-markers --junitxml=artifacts/cpu-integration.xml --basetemp=artifacts/integration-pytest
+      - name: Route real Qwen2.5-0.5B inference through the pinned router
+        run: bash .github/ci/real_cpu.sh --router "$NANO_XPU_ROUTER_BIN"
       - name: Reject empty or skipped integration results
         if: ${{ always() }}
         run: python .github/ci/check_junit.py artifacts/cpu-integration.xml
@@ -154,6 +181,7 @@ jobs:
             artifacts/cpu-integration.xml
             artifacts/integration-installed.txt
             artifacts/router-build.log
+            artifacts/real-cpu*
             artifacts/vllm-router.source.json
             artifacts/vllm-router.help.txt
             artifacts/integration-pytest/**/*.log
@@ -164,7 +192,7 @@ jobs:
   ci-gate:
     name: ci-gate
     if: ${{ always() }}
-    needs: [static, cpu, cpu-integration]
+    needs: [static, cpu, cpu-integration, cpu-model]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -173,6 +201,7 @@ jobs:
           STATIC_RESULT: ${{ needs.static.result }}
           CPU_RESULT: ${{ needs.cpu.result }}
           INTEGRATION_RESULT: ${{ needs.cpu-integration.result }}
+          MODEL_RESULT: ${{ needs.cpu-model.result }}
         run: |
-          printf 'static=%s cpu=%s integration=%s\n' "$STATIC_RESULT" "$CPU_RESULT" "$INTEGRATION_RESULT"
-          test "$STATIC_RESULT" = success && test "$CPU_RESULT" = success && test "$INTEGRATION_RESULT" = success
+          printf 'static=%s cpu=%s integration=%s model=%s\n' "$STATIC_RESULT" "$CPU_RESULT" "$INTEGRATION_RESULT" "$MODEL_RESULT"
+          test "$STATIC_RESULT" = success && test "$CPU_RESULT" = success && test "$INTEGRATION_RESULT" = success && test "$MODEL_RESULT" = success

@@ -1,0 +1,232 @@
+"""CPU acceptance with the pinned public Qwen2.5 checkpoint."""
+import argparse
+from contextlib import ExitStack
+import gc
+import json
+import os
+from pathlib import Path
+import sys
+import subprocess
+from tempfile import TemporaryDirectory
+from time import perf_counter, sleep
+
+import httpx
+import psutil
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from nanoxpu import LLM, SamplingParams
+from nanoxpu.engine.rank_change import ChangeRejected
+from nanoxpu.utils.hashing import sha256_file
+from tests.helpers.process import free_port
+from tests.integration.test_router import process, wait_http
+
+
+REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
+WEIGHTS = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
+MAX_TOKENS = 8
+PROMPT = "The capital of France is"
+MESSAGES = [{"role": "user", "content": "What is the capital of France?"}]
+PROVIDER = """from nanoxpu.atoms import Bound
+from nanoxpu.vendor.cpu import CPUAttentionOps
+
+class GQA(CPUAttentionOps):
+    calls = 0
+    def decode(self, *args, **kwargs):
+        self.calls += 1
+        return super().decode(*args, **kwargs)
+
+def build(deps):
+    return Bound(GQA())
+"""
+
+
+def reference(model, inputs):
+    hf = AutoModelForCausalLM.from_pretrained(
+        model, dtype=torch.float32, attn_implementation="eager", local_files_only=True,
+    ).eval()
+    with torch.inference_mode():
+        outputs = []
+        for tokens in inputs:
+            ids = torch.tensor([tokens])
+            generated = hf.generate(ids, attention_mask=torch.ones_like(ids), do_sample=False,
+                                    temperature=1.0, top_p=1.0, top_k=50, repetition_penalty=1.0,
+                                    eos_token_id=hf.config.eos_token_id, max_new_tokens=MAX_TOKENS,
+                                    pad_token_id=hf.config.eos_token_id)
+            outputs.append(generated[0, len(tokens):].tolist())
+    del hf
+    gc.collect()
+    return outputs
+
+
+def run_steps(llm, tokens, expected):
+    llm.add_request(tokens, SamplingParams(temperature=0, max_tokens=MAX_TOKENS))
+    seq = llm.scheduler.waiting[0]
+    start = perf_counter()
+    first = None
+    prefill = []
+    rss = psutil.Process().memory_info().rss
+    while not llm.is_finished():
+        _, count = llm.step()
+        if count > 0:
+            prefill.append(count)
+        if first is None and seq.num_completion_tokens:
+            first = perf_counter()
+        rss = max(rss, psutil.Process().memory_info().rss)
+    elapsed = perf_counter() - start
+    assert seq.completion_token_ids == expected, (seq.completion_token_ids, expected)
+    assert not llm.scheduler.block_manager.used_block_ids
+    assert not any(block.ref_count for block in llm.scheduler.block_manager.blocks)
+    return {"prefill_batches": prefill, "ttft_ms": (first - start) * 1000,
+            "tpot_ms": (elapsed - (first - start)) * 1000 / max(1, len(expected) - 1),
+            "output_tokens_per_s": len(expected) / elapsed, "sampled_peak_rss_mib": rss / 2**20}
+
+
+def exercise_runtime(root, model, short, long, outputs):
+    llm = LLM(model, device="cpu", max_num_batched_tokens=128, max_model_len=512,
+              max_num_seqs=2, cpu_kv_blocks=8)
+    try:
+        cold = run_steps(llm, long, outputs[1])
+        warm = run_steps(llm, long, outputs[1])
+        assert len(cold["prefill_batches"]) >= 3
+        assert sum(cold["prefill_batches"]) == len(long)
+        assert sum(warm["prefill_batches"]) == len(long) - 256
+        batched = llm.generate([short, long], SamplingParams(temperature=0, max_tokens=MAX_TOKENS), use_tqdm=False)
+        assert [result["token_ids"] for result in batched] == outputs[:2]
+
+        runner = llm.model_runner
+        runtime = runner.platform_atoms
+        weights = runtime.get("model.weights@1").model
+        pool = runtime.get("kv.physical@1").cache
+        body = root / "candidate.py"
+        body.write_text(PROVIDER, encoding="utf-8")
+        target = llm.stage_worker_source("cpu_gqa", body)
+        base = runtime.plan.identity
+        before = runtime.reference("exec.step@1")
+
+        def verify(values):
+            from nanoxpu.engine.sequence import Sequence
+            seq = Sequence(short, SamplingParams(temperature=0))
+            seq.num_scheduled_tokens = len(short)
+            # Check the new model using a real forward before the commit barrier.
+            # The scheduler is empty and idle prefix metadata has been invalidated.
+            slots = (len(short) + seq.block_size - 1) // seq.block_size
+            seq.block_table = list(range(slots))
+            return values["exec.step@1"]([seq], True) == outputs[0][:1]
+
+        at = perf_counter()
+        result = llm.apply_worker_atoms(target, base_identity=base, base_epoch=0, verify=verify)
+        assert result["epoch"] == runtime.epoch == 1
+        apply_ms = (perf_counter() - at) * 1000
+        assert {"model_weights", "physical_kv"} <= set(result["retained_state"])
+        assert runtime.get("model.weights@1").model is weights
+        assert runtime.get("kv.physical@1").cache is pool
+        assert runner.change_journal.read()["decision"] == "commit"
+        try:
+            before.get()
+        except RuntimeError as exc:
+            assert "stale service reference" in str(exc)
+        else:
+            raise AssertionError("old step was accepted")
+        run_steps(llm, short, outputs[0])
+        assert runtime.get("attention.gqa@1").calls > 0
+
+        bad = root / "bad.py"
+        bad.write_text(PROVIDER.replace(
+            "    calls = 0", "    def prefill(self, *args, **kwargs):\n        raise ValueError('candidate forward failed')\n    calls = 0"),
+            encoding="utf-8")
+        rejected = llm.stage_worker_source("cpu_gqa", bad)
+        at = perf_counter()
+        try:
+            llm.apply_worker_atoms(rejected, base_identity=target.identity, verify=verify)
+        except ChangeRejected as exc:
+            assert "candidate forward failed" in str(exc.__cause__)
+        else:
+            raise AssertionError("broken candidate was accepted")
+        rollback_ms = (perf_counter() - at) * 1000
+        assert runtime.plan.identity == target.identity and llm.apply_healthy()
+        assert runtime.epoch == 1
+        assert runner.change_journal.read()["decision"] == "abort"
+        assert runtime.get("model.weights@1").model is weights
+        assert runtime.get("kv.physical@1").cache is pool
+        run_steps(llm, short, outputs[0])
+        config = llm.apply_config("max_num_seqs", 1, base_epoch=0)
+        assert config["bindings"]["max_num_seqs"]["value"] == 1 and llm.scheduler.max_num_seqs == 1
+        config = llm.apply_config("scheduler_policy", "greedy", base_epoch=1)
+        assert config["epoch"] == 2 and config["bindings"]["scheduler_policy"]["value"] == "greedy"
+        run_steps(llm, short, outputs[0])
+        return {"cold": cold, "prefix_hit": warm, "apply_ms": apply_ms, "rollback_ms": rollback_ms,
+                "retained": result["retained_state"], "selected_plan": target.identity}
+    finally:
+        llm.exit()
+
+
+def check_response(client, url, expected, tokenizer):
+    payload = {"model": "qwen-cpu", "messages": MESSAGES, "max_tokens": MAX_TOKENS, "temperature": 0}
+    response = client.post(url + "/v1/chat/completions", json=payload)
+    response.raise_for_status()
+    output = response.json()
+    assert output["choices"][0]["message"]["content"] == tokenizer.decode(expected, skip_special_tokens=True)
+    assert output["usage"]["completion_tokens"] == len(expected)
+    return output["choices"][0]["message"]["content"]
+
+
+def exercise_http(root, model, expected, tokenizer, router):
+    worker_port, router_port, dist_port = free_port(), free_port(), free_port()
+    worker_url = f"http://127.0.0.1:{worker_port}"
+    command = [sys.executable, "-m", "nanoxpu", "_worker", model, "--device", "cpu",
+               "--served-model-name", "qwen-cpu", "--port", str(worker_port),
+               "--distributed-port", str(dist_port), "--max-model-len", "512",
+               "--max-num-batched-tokens", "128", "--max-num-seqs", "1", "--cpu-kv-blocks", "8"]
+    with ExitStack() as stack, httpx.Client(timeout=60, trust_env=False) as client:
+        log = root / "real-worker.log"
+        worker = stack.enter_context(process(command, log))
+        wait_http(worker_url, worker, log)
+        output = {"http": check_response(client, worker_url, expected, tokenizer)}
+        if router:
+            url = f"http://127.0.0.1:{router_port}"
+            command = [router, "--host", "127.0.0.1", "--port", str(router_port), "--policy", "round_robin",
+                       "--health-check-endpoint", "/ready", "--disable-retries", "--worker-urls", worker_url]
+            log = root / "real-router.log"
+            child = stack.enter_context(process(command, log))
+            wait_http(url, child, log, "/health")
+            for _ in range(100):
+                workers = client.get(url + "/workers").json().get("workers", [])
+                if any(entry.get("is_healthy") for entry in workers):
+                    break
+                sleep(0.1)
+            output["router"] = check_response(client, url, expected, tokenizer)
+        return output
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("model", type=Path)
+    parser.add_argument("--router")
+    parser.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args()
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4")))
+    model = str(args.model.resolve())
+    assert sha256_file(args.model / "model.safetensors") == WEIGHTS
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+    short = tokenizer.encode(PROMPT)
+    long = tokenizer.encode("Explain what follows. " + " orange" * 320 + "\nThe capital of France is")
+    chat = tokenizer.apply_chat_template(MESSAGES, tokenize=True, add_generation_prompt=True)
+    expected = reference(model, (short, long, chat))
+    with TemporaryDirectory(prefix="nano-real-cpu-") as folder:
+        root = Path(folder)
+        os.environ["NANO_XPU_STATE_DIR"] = str(root / "state")
+        report = exercise_runtime(root, model, short, long, expected)
+        gc.collect()
+        cli = subprocess.check_output([sys.executable, "-m", "nanoxpu", "generate", model, PROMPT],
+                                      text=True, timeout=90)
+        assert json.loads(cli)["token_ids"] == expected[0]
+        report.update(exercise_http(root, model, expected[2], tokenizer, args.router))
+    report.update(revision=REVISION, weights_sha256=WEIGHTS, torch=torch.__version__,
+                  threads=torch.get_num_threads(), hf_token_ids=expected, cli=json.loads(cli))
+    args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    main()
