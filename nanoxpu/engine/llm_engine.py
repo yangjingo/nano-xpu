@@ -379,6 +379,12 @@ class LLMEngine:
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
+        return seq
+
+    def abort_request(self, seq: Sequence):
+        self._require_serving()
+        self.model_runner.platform_atoms.get("platform.device@1").synchronize()
+        self.scheduler.cancel(seq)
 
     def step(self):
         self._require_serving()

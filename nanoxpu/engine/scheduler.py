@@ -199,6 +199,15 @@ class Scheduler:
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
+    def cancel(self, seq: Sequence):
+        self.atoms._check_owner()
+        if seq.is_finished:
+            return
+        queue = self.waiting if seq.status == SequenceStatus.WAITING else self.running
+        queue.remove(seq)
+        self.block_manager.deallocate(seq)
+        seq.status = SequenceStatus.FINISHED
+
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         self.atoms._check_owner()
         if self._changing_policy:
