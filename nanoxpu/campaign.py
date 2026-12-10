@@ -38,8 +38,7 @@ def run_campaign(model, reference, output, *, repeats, max_seqs, chunk):
                 llm.apply_config("max_num_seqs", limit, base_epoch=llm.inspect_config()["epoch"])
                 record = llm.trial_record()
                 directory = root / record["identity"]
-                directory.mkdir()
-                atomic_json(directory / "trial.json", record)
+                llm.export_trial(directory)
                 row = {"identity": record["identity"], "profile": profile, "limit": limit,
                        "elapsed_s": [], "correct": True}
                 for iteration in range(repeats + 1):

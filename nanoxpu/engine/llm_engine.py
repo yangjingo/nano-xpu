@@ -26,7 +26,7 @@ from nanoxpu.deployment.state import state_root
 class LLMEngine:
 
     def __init__(self, model, *, worker_manifest=None, worker_providers=(),
-                 host_manifest=None, host_providers=(), recovery_stopped=None,
+                 host_manifest=None, host_providers=(), worker_snapshot_store=None, recovery_stopped=None,
                  recovery_verify=None, restart_candidate=False, track_trial=False, **kwargs):
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
@@ -51,7 +51,8 @@ class LLMEngine:
             default = worker_execution_plan(config)
             selected = worker_manifest if isinstance(worker_manifest, Plan) else (
                 parse_manifest(worker_manifest) if worker_manifest is not None else default)
-            providers = add_snapshots(tuple(worker_providers), restore_snapshots(selected, state_root() / "provider-snapshots"))
+            store = worker_snapshot_store or state_root() / "provider-snapshots"
+            providers = add_snapshots(tuple(worker_providers), restore_snapshots(selected, store))
             # Validate before starting any rank. Real factories are bound inside
             # ModelRunner; this preflight imports no manifest-selected code.
             select_factories(default, {a.id: lambda _: Bound(None) for a in default.atoms},
@@ -316,6 +317,10 @@ class LLMEngine:
     def trial_record(self):
         from nanoxpu.trial import trial_record
         return trial_record(self)
+
+    def export_trial(self, directory):
+        from nanoxpu.trial import export_trial
+        return export_trial(self, directory)
 
     def inspect_config(self):
         from nanoxpu.config import CONFIG_BINDINGS

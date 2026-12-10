@@ -167,7 +167,7 @@ def exercise_runtime(root, model, short, long, outputs):
         assert config["epoch"] == 2 and config["bindings"]["scheduler_policy"]["value"] == "greedy"
         run_steps(llm, short, outputs[0])
         record = llm.trial_record()
-        (root / "trial.json").write_text(json.dumps(record), encoding="utf-8")
+        llm.export_trial(root / "archive")
         return {"trial_identity": record["identity"], "cold": cold, "prefix_hit": warm, "apply_ms": apply_ms, "rollback_ms": rollback_ms,
                 "retained": result["retained_state"], "selected_plan": target.identity}
     finally:
@@ -259,8 +259,9 @@ def main():
         if args.reference_output:
             args.reference_output.write_bytes(reference_path.read_bytes())
         cold = subprocess.check_output([sys.executable, "-m", "nanoxpu", "evolve", "verify-trial",
-            str(root / "trial.json"), "--model", model, "--reference", str(reference_path),
-            "--receipt", str(root / "cold.json")], timeout=180, text=True)
+            str(root / "archive" / "trial.json"), "--model", model, "--reference", str(reference_path),
+            "--receipt", str(root / "cold.json")], timeout=180, text=True,
+            env={**os.environ, "NANO_XPU_STATE_DIR": str(root / "independent-state")})
         report["cold_verification"] = json.loads(cold)
         assert report["cold_verification"]["identity"] == report["trial_identity"]
         assert report["cold_verification"]["pid"] != os.getpid()

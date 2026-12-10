@@ -65,6 +65,41 @@ def trial_record(llm):
     return {"identity": digest(payload), "inputs": payload}
 
 
+def export_trial(llm, directory):
+    """Archive selected providers and publish the manifest only after verifying the copies."""
+    import shutil
+    from tempfile import TemporaryDirectory
+    from nanoxpu.source_snapshot import restore_snapshots, SnapshotFactory
+
+    record = llm.trial_record()
+    plan = llm.model_runner.platform_atoms.plan
+    directory = Path(directory).resolve()
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    if directory.exists():
+        raise FileExistsError(directory)
+    with TemporaryDirectory(dir=directory.parent) as temporary:
+        staged = Path(temporary) / "trial"
+        store = staged / "providers"
+        store.mkdir(parents=True)
+        selected = {(a.id, a.impl) for a in plan.atoms}
+        for provider in llm.model_runner.providers:
+            if (provider.atom.id, provider.atom.impl) not in selected:
+                continue
+            if not isinstance(provider.factory, SnapshotFactory):
+                raise ValueError("archive requires built-in or content-addressed providers")
+            source = Path(provider.factory.path)
+            destination = store / source.name
+            if not destination.exists():
+                if source.is_dir():
+                    shutil.copytree(source, destination)
+                else:
+                    shutil.copyfile(source, destination)
+        restore_snapshots(plan, store)
+        atomic_json(staged / "trial.json", record)
+        staged.rename(directory)
+    return directory / "trial.json"
+
+
 def read_reference(path):
     reference_bytes = Path(path).read_bytes()
     cases = json.loads(reference_bytes)
@@ -96,7 +131,9 @@ def verify_trial(record_path, model, reference_path, receipt_path):
         raise ValueError("use a new receipt path for this verification")
     import torch
     torch.set_num_threads(inputs["hardware"]["threads"])
-    llm = LLM(str(model), worker_manifest=inputs["worker"], track_trial=True, **inputs["launch"])
+    store = paths[0].parent / "providers"
+    llm = LLM(str(model), worker_manifest=inputs["worker"], worker_snapshot_store=store,
+              track_trial=True, **inputs["launch"])
     try:
         llm.apply_config("max_num_seqs", inputs["max_num_seqs"], base_epoch=0)
         if llm.trial_record()["identity"] != record["identity"]:
