@@ -29,6 +29,7 @@ class ServerConfig:
     scheduler_policy: str = "fcfs"
     device: str = "cuda"
     cpu_kv_blocks: int = 16
+    track_trial: bool = False
 
     def __post_init__(self):
         if self.scheduler_policy not in ("fcfs", "greedy"):

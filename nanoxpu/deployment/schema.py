@@ -77,6 +77,7 @@ class EngineProfile(StrictModel):
     scheduler_policy: Literal["fcfs", "greedy"] = "fcfs"
     device: Literal["cuda", "cpu"] = "cuda"
     cpu_kv_blocks: int = Field(default=16, gt=0)
+    track_trial: bool = False
 
 
 class KVProfile(StrictModel):

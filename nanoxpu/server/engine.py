@@ -71,10 +71,11 @@ class NanoEngine:
             enforce_eager=config.enforce_eager,
             scheduler_policy=config.scheduler_policy,
             device=config.device,
-            cpu_kv_blocks=config.cpu_kv_blocks,
+            cpu_kv_blocks=config.cpu_kv_blocks, track_trial=config.track_trial,
         )
         from nanoxpu.server.metadata import Capabilities, Fingerprints, model_fingerprints
-        self.capabilities = Capabilities(fingerprints=Fingerprints(**model_fingerprints(config.model)))
+        fingerprints = self.llm.trial_record()["inputs"]["model"] if config.track_trial else model_fingerprints(config.model)
+        self.capabilities = Capabilities(fingerprints=Fingerprints(**fingerprints))
 
     def prepare_request(self, request):
         from nanoxpu import SamplingParams
@@ -149,7 +150,11 @@ class NanoEngine:
         return self.llm.apply_scheduler_profile(profile, base_identity=base_identity)
 
     def inspect_atoms(self):
-        return self.llm.inspect_atoms()
+        snapshot = self.llm.inspect_atoms()
+        if self.config.track_trial:
+            from nanoxpu.trial import trial_record
+            snapshot["trial"] = trial_record(self.llm, snapshot)
+        return snapshot
 
     def apply_healthy(self):
         return self.llm is not None and self.llm.apply_healthy()

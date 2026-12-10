@@ -48,7 +48,7 @@ def startup_inputs(config):
             "packages": packages, "locks": locks, "python": sys.version, "hardware": hardware}
 
 
-def trial_record(llm):
+def trial_record(llm, atoms=None):
     llm._require_serving()
     if llm._trial_inputs is None:
         raise ValueError("start the engine with track_trial=True")
@@ -57,7 +57,8 @@ def trial_record(llm):
         "device", "tensor_parallel_size", "enforce_eager", "gpu_memory_utilization", "kvcache_block_size",
         "max_num_seqs", "max_model_len", "max_num_batched_tokens", "cpu_kv_blocks")}
     launch["scheduler_policy"] = llm._scheduler_profile
-    atoms = llm.inspect_atoms()
+    if atoms is None:
+        atoms = llm.inspect_atoms()
     payload = {"schema_version": 1, **deepcopy(llm._trial_inputs), "launch": launch,
                "max_num_seqs": llm.scheduler.max_num_seqs, "physical_blocks": config.num_kvcache_blocks,
                "host": atoms["host"]["plan_identity"], "scheduler": atoms["scheduler"]["plan_identity"],

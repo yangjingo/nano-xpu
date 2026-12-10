@@ -204,3 +204,12 @@ def test_launch_planner_is_a_bound_provider(inputs, monkeypatch):
     monkeypatch.setattr(LaunchPlanner, "build", trace)
     assert make_plan(inputs).mode == "colocated"
     assert seen == ["colocated"]
+
+
+def test_served_worker_tracking_reaches_cli_and_changes_cluster_identity(inputs, tmp_path):
+    from nanoxpu.server.cli import parse_config
+    default = make_plan(inputs)
+    inputs[1]["engine"]["track_trial"] = True
+    tracked = make_plan(inputs)
+    assert tracked.config_hash != default.config_hash
+    assert parse_config([str(tmp_path), *tracked.workers[0].argv[3:]]).track_trial is True

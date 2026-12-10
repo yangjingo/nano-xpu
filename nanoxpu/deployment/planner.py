@@ -59,6 +59,8 @@ def _build_plan(config: ClusterConfig, profile: RuntimeProfile, router_adapter) 
     cpu = profile.engine.device == "cpu"
     if any(bool(node.gpus) == cpu for node in config.workers) or (cpu and config.mode != "colocated"):
         raise ValueError("CPU requires colocated workers with gpus: []; CUDA requires assigned GPUs")
+    if not profile.engine.track_trial:
+        profile_data["engine"].pop("track_trial")  # Preserve historical config hashes.
     if not cpu:
         profile_data["engine"].pop("device")
         profile_data["engine"].pop("cpu_kv_blocks")
