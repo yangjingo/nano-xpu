@@ -15,6 +15,7 @@ import time
 
 from nanoxpu.deployment.state import atomic_json
 from nanoxpu.repository_snapshot import verify_snapshot
+from nanoxpu.native_build import build_locked_cargo
 
 
 def environment_identity():
@@ -36,6 +37,7 @@ def verify_candidate(snapshot, receipt, *, timeout=300, baseline=None):
         raise ValueError("receipt must live outside immutable snapshot")
     receipt.unlink(missing_ok=True)  # A failed rerun cannot reuse an old receipt.
     started = time.monotonic()
+    native = None
     with tempfile.TemporaryDirectory(prefix="nano-candidate-") as tmp:
         work = Path(tmp) / "checkout"
         shutil.copytree(source, work)
@@ -94,6 +96,12 @@ def verify_candidate(snapshot, receipt, *, timeout=300, baseline=None):
                              "output_sha256": sha256((result.stdout + result.stderr).encode()).hexdigest()})
             if result.returncode:
                 raise RuntimeError(f"candidate {name} failed: {result.stdout[-2000:]} {result.stderr[-1000:]}")
+        if "native-build.json" in record["files"]:
+            spec = json.loads((work / "native-build.json").read_text(encoding="utf-8"))
+            remaining = timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                raise TimeoutError("candidate verification exceeded deadline")
+            native = build_locked_cargo(work, Path(tmp) / "native-binary", timeout=remaining, **spec)
         # compileall creates bytecode; compare original tracked files explicitly.
         for path, expected in record["files"].items():
             file = work / path
@@ -114,6 +122,8 @@ def verify_candidate(snapshot, receipt, *, timeout=300, baseline=None):
                     "baseline_revision": base["revision"] if base else None,
                     "wheel_sha256": wheel_hash,
                     "checks": evidence, "status": "cpu_verified"}
+    if native is not None:
+        receipt_data["native"] = native
     atomic_json(receipt, receipt_data)
     return receipt_data
 
@@ -126,6 +136,14 @@ def read_receipt(snapshot, receipt):
         expected_checks.append("wheel")
         if not isinstance(result.get("wheel_sha256"), str) or len(result["wheel_sha256"]) != 64:
             raise ValueError("candidate wheel evidence missing")
+    if "native-build.json" in record["files"]:
+        spec = json.loads((Path(snapshot) / "native-build.json").read_text(encoding="utf-8"))
+        native = result.get("native") or {}
+        if (native.get("cargo_lock_sha256") != spec["lock_sha256"]
+                or any(native.get(key) != spec[key] for key in ("binary", "toolchain"))
+                or native.get("features") != spec.get("features", "")
+                or len(native.get("sha256", "")) != 64):
+            raise ValueError("candidate native build evidence missing or mismatched")
     if result.get("baseline") is not None:
         expected_checks += ["baseline_budget", "baseline_cpu", "baseline_report"]
     if (result.get("schema_version") != 1 or result.get("snapshot") != record["identity"]

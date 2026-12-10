@@ -27,6 +27,7 @@ STABLE_SOURCES = {
     "nanoxpu/repository_snapshot.py": "immutable Git repository snapshot loader",
     "nanoxpu/repository_impact.py": "cross-scope source impact analysis",
     "nanoxpu/repository_candidate.py": "independent repository CPU validation",
+    "nanoxpu/native_build.py": "locked native build boundary",
     "nanoxpu/evolution_cli.py": "trusted repository evolution command entry",
     "nanoxpu/deployment/evolution.py": "stable repository rollout and recovery coordinator",
     "nanoxpu/config.py": "configuration contract",
