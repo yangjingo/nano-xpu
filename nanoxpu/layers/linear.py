@@ -18,11 +18,12 @@ class LinearBase(nn.Module):
         output_size: int,
         bias: bool = False,
         tp_dim: int | None = None,
+        collective=None,
     ):
         super().__init__()
         self.tp_dim = tp_dim
         self.dense_ops = TorchDense(F)
-        self.collective = TorchCollective(dist)
+        self.collective = TorchCollective(dist) if collective is None else collective
         self.tp_rank = self.collective.rank()
         self.tp_size = self.collective.size()
         self.weight = nn.Parameter(torch.empty(output_size, input_size))
@@ -44,8 +45,9 @@ class ReplicatedLinear(LinearBase):
         input_size: int,
         output_size: int,
         bias: bool = False,
+        *, collective=None,
     ):
-        super().__init__(input_size, output_size, bias)
+        super().__init__(input_size, output_size, bias, collective=collective)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param.data.copy_(loaded_weight)
@@ -61,9 +63,11 @@ class ColumnParallelLinear(LinearBase):
         input_size: int,
         output_size: int,
         bias: bool = False,
+        *, collective=None,
     ):
-        tp_size = TorchCollective(dist).size()
-        super().__init__(input_size, divide(output_size, tp_size), bias, 0)
+        collective = TorchCollective(dist) if collective is None else collective
+        tp_size = collective.size()
+        super().__init__(input_size, divide(output_size, tp_size), bias, 0, collective)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data
@@ -83,9 +87,10 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         input_size: int,
         output_sizes: list[int],
         bias: bool = False,
+        *, collective=None,
     ):
         self.output_sizes = output_sizes
-        super().__init__(input_size, sum(output_sizes), bias)
+        super().__init__(input_size, sum(output_sizes), bias, collective=collective)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: int):
         param_data = param.data
@@ -105,14 +110,16 @@ class QKVParallelLinear(ColumnParallelLinear):
         total_num_heads: int,
         total_num_kv_heads: int | None = None,
         bias: bool = False,
+        *, collective=None,
     ):
-        tp_size = TorchCollective(dist).size()
+        collective = TorchCollective(dist) if collective is None else collective
+        tp_size = collective.size()
         total_num_kv_heads = total_num_kv_heads or total_num_heads
         self.head_size = head_size
         self.num_heads = divide(total_num_heads, tp_size)
         self.num_kv_heads = divide(total_num_kv_heads, tp_size)
         output_size = (total_num_heads + 2 * total_num_kv_heads) * self.head_size
-        super().__init__(hidden_size, output_size, bias)
+        super().__init__(hidden_size, output_size, bias, collective=collective)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str):
         param_data = param.data
@@ -138,9 +145,11 @@ class RowParallelLinear(LinearBase):
         input_size: int,
         output_size: int,
         bias: bool = False,
+        *, collective=None,
     ):
-        tp_size = TorchCollective(dist).size()
-        super().__init__(divide(input_size, tp_size), output_size, bias, 1)
+        collective = TorchCollective(dist) if collective is None else collective
+        tp_size = collective.size()
+        super().__init__(divide(input_size, tp_size), output_size, bias, 1, collective)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data

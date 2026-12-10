@@ -44,6 +44,9 @@ def test_qwen3_binds_selected_attention_and_ffn_in_every_layer(monkeypatch):
     other = qwen["Qwen3ForCausalLM"](config, attention, ffn)
     rope = model.model.layers[0].self_attn.rotary_emb
     assert other.model.layers[0].self_attn.rotary_emb is not rope
+    config.model_type = "qwen2"
+    legacy = qwen["Qwen3ForCausalLM"](config, attention, ffn)
+    assert all(not layer.self_attn.qk_norm for layer in legacy.model.layers)
     for index, layer in enumerate(model.model.layers):
         assert layer.layer_id == index
         assert layer.self_attn.attn.ops is attention

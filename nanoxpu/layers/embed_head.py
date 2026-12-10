@@ -13,10 +13,11 @@ class VocabParallelEmbedding(nn.Module):
         self,
         num_embeddings: int,
         embedding_dim: int,
+        *, collective=None,
     ):
         super().__init__()
         self.dense_ops = TorchDense(F)
-        self.collective = TorchCollective(dist)
+        self.collective = TorchCollective(dist) if collective is None else collective
         self.tp_rank = self.collective.rank()
         self.tp_size = self.collective.size()
         assert num_embeddings % self.tp_size == 0
@@ -52,9 +53,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         num_embeddings: int,
         embedding_dim: int,
         bias: bool = False,
+        *, collective=None,
     ):
         assert not bias
-        super().__init__(num_embeddings, embedding_dim)
+        super().__init__(num_embeddings, embedding_dim, collective=collective)
 
     def forward(self, x: torch.Tensor):
         context = get_context()
