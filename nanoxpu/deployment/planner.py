@@ -55,7 +55,14 @@ class LaunchPlan:
 
 
 def _build_plan(config: ClusterConfig, profile: RuntimeProfile, router_adapter) -> LaunchPlan:
-    config_hash = digest({"cluster": config.model_dump(), "profile": profile.model_dump()})
+    profile_data = profile.model_dump()
+    cpu = profile.engine.device == "cpu"
+    if any(bool(node.gpus) == cpu for node in config.workers) or (cpu and config.mode != "colocated"):
+        raise ValueError("CPU requires colocated workers with gpus: []; CUDA requires assigned GPUs")
+    if not cpu:
+        profile_data["engine"].pop("device")
+        profile_data["engine"].pop("cpu_kv_blocks")
+    config_hash = digest({"cluster": config.model_dump(), "profile": profile_data})
     cluster_id = f"{config.name}-{config_hash[:12]}"
     ports = set()
 
@@ -79,9 +86,9 @@ def _build_plan(config: ClusterConfig, profile: RuntimeProfile, router_adapter) 
                 "--role", node.role, "--instance-id", instance_id,
                 "--host", "0.0.0.0", "--advertise-ip", node.advertise_ip or node.ip,
                 "--port", str(http_port), "--distributed-port", str(distributed_port),
-                "--tensor-parallel-size", str(len(node.gpus))]
+                "--tensor-parallel-size", str(max(1, len(node.gpus)))]
         for key, value in profile.engine.model_dump().items():
-            if key == "scheduler_policy" and value == "fcfs":
+            if (key == "scheduler_policy" and value == "fcfs") or (not cpu and key in ("device", "cpu_kv_blocks")):
                 continue  # Preserve the default worker command for older profiles.
             if isinstance(value, bool):
                 if value:

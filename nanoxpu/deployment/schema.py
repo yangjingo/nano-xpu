@@ -75,6 +75,8 @@ class EngineProfile(StrictModel):
     gpu_memory_utilization: float = Field(default=0.9, gt=0, lt=1, allow_inf_nan=False)
     enforce_eager: bool = True
     scheduler_policy: Literal["fcfs", "greedy"] = "fcfs"
+    device: Literal["cuda", "cpu"] = "cuda"
+    cpu_kv_blocks: int = Field(default=16, gt=0)
 
 
 class KVProfile(StrictModel):
@@ -131,7 +133,7 @@ class RouterNode(StrictModel):
 class WorkerNode(RouterNode):
     id: Name
     role: Literal["colocated", "prefill", "decode"]
-    gpus: list[Annotated[int, Field(ge=0)]] = Field(min_length=1, max_length=8)
+    gpus: list[Annotated[int, Field(ge=0)]] = Field(max_length=8)
     tensor_parallel_size: int | None = Field(default=None, ge=1, le=8)
     model_path: str | None = None
     http_port: Port | None = None
@@ -147,8 +149,8 @@ class WorkerNode(RouterNode):
     def gpu_mapping(self):
         if len(set(self.gpus)) != len(self.gpus):
             raise ValueError("duplicate GPU within worker")
-        if self.tensor_parallel_size is not None and self.tensor_parallel_size != len(self.gpus):
-            raise ValueError("tensor_parallel_size must equal number of assigned GPUs")
+        if self.tensor_parallel_size is not None and self.tensor_parallel_size != max(1, len(self.gpus)):
+            raise ValueError("tensor_parallel_size must match the device mapping")
         if self.role != "colocated" and len(self.gpus) != 1:
             raise ValueError("P/D workers require TP=1 in protocol v1")
         if self.role == "colocated" and self.kv_port is not None:

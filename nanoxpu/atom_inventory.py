@@ -16,6 +16,7 @@ STABLE_SOURCES = {
     "nanoxpu/__main__.py": "package entry",
     "nanoxpu/llm.py": "public API facade",
     "nanoxpu/cli.py": "command entry",
+    "nanoxpu/generate_cli.py": "local generation command entry",
     "nanoxpu/atom_catalog.py": "contract catalog",
     "nanoxpu/atom_inventory.py": "source audit",
     "nanoxpu/atom_manifest.py": "manifest validation",

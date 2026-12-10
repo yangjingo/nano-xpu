@@ -49,6 +49,19 @@ def test_one_worker_still_has_router(inputs):
     assert result.router.argv[-2:] == ["--worker-urls", result.workers[0].url]
 
 
+def test_cpu_plan_routes_colocated_worker_without_gpu_preflight(inputs):
+    inputs[0]["workers"] = inputs[0]["workers"][:1]
+    inputs[0]["workers"][0].update(gpus=[], tensor_parallel_size=1)
+    inputs[1]["engine"].update(device="cpu", cpu_kv_blocks=8)
+    result = make_plan(inputs)
+    worker, = result.workers
+    assert worker.gpus == []
+    assert worker.argv[worker.argv.index("--device") + 1] == "cpu"
+    assert worker.argv[worker.argv.index("--cpu-kv-blocks") + 1] == "8"
+    assert worker.argv[worker.argv.index("--tensor-parallel-size") + 1] == "1"
+    assert result.router.argv[-2:] == ["--worker-urls", worker.url]
+
+
 def test_argv_owns_each_value_and_maps_physical_gpus(inputs):
     node = inputs[0]["workers"][0]
     node.update(gpus=[3, 7], tensor_parallel_size=2, model_path="/models/a b;$(touch nope)")

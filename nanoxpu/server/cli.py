@@ -16,6 +16,8 @@ def parse_config(argv=None):
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384)
     parser.add_argument("--max-num-seqs", type=int, default=512)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--cpu-kv-blocks", type=int, default=16)
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--scheduler-policy", choices=("fcfs", "greedy"), default="fcfs")
     parser.add_argument("--role", choices=("colocated", "prefill", "decode"), default="colocated")

@@ -25,7 +25,7 @@ class Engine(Protocol):
 
 
 class NanoEngine:
-    """Thin CUDA adapter. CPU tests inject their own Engine, never a fallback."""
+    """Serve a colocated Nano-XPU CPU or CUDA engine."""
 
     def __init__(self, config: ServerConfig):
         self.config = config
@@ -36,18 +36,18 @@ class NanoEngine:
         if self.config.role != "colocated":
             raise RuntimeError("Production P/D requires a validated device connector; no simulated fallback is provided")
         import torch
-        if not torch.cuda.is_available():
-            raise RuntimeError("nano-xpu inference requires CUDA; no CPU inference backend is available")
+        if self.config.device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("selected device requires CUDA, which is unavailable")
         from transformers import AutoConfig
         from nanoxpu import LLM
 
         config = self.config
         hf_config = AutoConfig.from_pretrained(config.model, local_files_only=True)
-        if hf_config.model_type != "qwen3":
-            raise ValueError("serve currently supports Qwen3 models only")
+        if hf_config.model_type not in (("qwen2", "qwen3") if config.device == "cpu" else ("qwen3",)):
+            raise ValueError("unsupported model for selected device")
         if config.max_model_len > hf_config.max_position_embeddings:
             raise ValueError("max_model_len exceeds the model context limit")
-        if torch.cuda.device_count() < config.tensor_parallel_size:
+        if config.device == "cuda" and torch.cuda.device_count() < config.tensor_parallel_size:
             raise ValueError("not enough visible CUDA devices for tensor_parallel_size")
         for name in ("num_attention_heads", "num_key_value_heads", "hidden_size", "intermediate_size", "vocab_size"):
             if getattr(hf_config, name) % config.tensor_parallel_size:
@@ -64,6 +64,8 @@ class NanoEngine:
             gpu_memory_utilization=config.gpu_memory_utilization,
             enforce_eager=config.enforce_eager,
             scheduler_policy=config.scheduler_policy,
+            device=config.device,
+            cpu_kv_blocks=config.cpu_kv_blocks,
         )
         from nanoxpu.server.metadata import Capabilities, Fingerprints, model_fingerprints
         self.capabilities = Capabilities(fingerprints=Fingerprints(**model_fingerprints(config.model)))
