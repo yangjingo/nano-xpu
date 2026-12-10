@@ -95,8 +95,9 @@ disposable source trees, and activate a prepared deployment with a durable
 commit/abort decision. Run `nano-xpu evolve --help` for commands and see
 [RFC-0003 §4.12](docs/rfcs/0003-agent-native-evolution.md) for prerequisites and
 recovery. Whole-repository changes use a verified cold rollout, not arbitrary
-in-process module reload. Every node must already have the matching trusted
-checkout and runtime environment. Device gates remain independent.
+in-process module reload. Use `nano-xpu evolve distribute` to materialize the verified Git bundle on
+nodes with the updated helper; configure the matching trusted runtime environment
+and launcher before rollout. See [RFC-0003 §4.13](docs/rfcs/0003-agent-native-evolution.md). Device gates remain independent.
 
 ## Inspect implemented atoms
 

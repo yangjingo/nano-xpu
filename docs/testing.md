@@ -202,3 +202,7 @@ The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [s
 ## 2026-12-09 第六阶段 Repository Evolution
 
 上一轮 [f301588 完整 CI](https://github.com/yangjingo/nano-xpu/actions/runs/48315450354) 通过。第六阶段 [28bf324 static](https://github.com/yangjingo/nano-xpu/actions/runs/48342006263/job/148439023192) 通过、7,235 行；CPU 389 passed/4 failed，旧 Process 桩缺少 create_time，00f256b 修正桩后重新验收。新增整仓 evolution stage/verify CI 步骤、真实子进程基线测试以及 Controller 故障注入测试。尚未核实最新完整 CI；未执行真实生产多节点 rollout 或 GPU/TP/PD。详见 RFC-0003 §4.12。
+
+## 2026-12-10 第七阶段 Unit Runtime / NodeAgent
+
+[9949d6f complete CI](https://github.com/yangjingo/nano-xpu/actions/runs/48342677216) passed: 393 CPU cases and repository verification gate. [51263ed CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48495705546/job/148977490611) succeeded with 398 cases and repository gate. [3130afd logs](https://github.com/yangjingo/nano-xpu/actions/runs/48496241509/job/148979301843) recorded 401 passing cases but job was canceled by superseding pushes. [5caeac1 static](https://github.com/yangjingo/nano-xpu/actions/runs/48496572773/job/148980417874) passed at 7,611 lines. Latest NodeAgent distribution and localhost SSH test require fresh CI. No actual production rollout or native device validation claimed.

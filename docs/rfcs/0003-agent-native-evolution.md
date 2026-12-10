@@ -1,10 +1,10 @@
 # RFC-0003：以 Agent 友好和持续演进为 Nano-XPU 的首要设计目标
 
 - 方案状态：草案，待评审。
-- 实施状态：现有组件组合、局部 Apply、整仓 Git 快照与候选验证、持久化多节点部署切换及恢复路径已实现；完整设备/通用 RSI 验收开放。
-- 验证状态：上一轮 f301588 完整 CI 通过；第六阶段最新 CPU/整仓 CI 待核实，见 §4.12。
+- 实施状态：原子组合、局部 Apply、多文件源码快照、独立 Unit 声明、整仓候选与节点源码分发、持久化部署切换及恢复已实现；完整 RSI 与设备验收开放。
+- 验证状态：9949d6f 完整 CI 通过；51263ed CPU 398 通过，5caeac1 Static 7,611 行通过；第七阶段最新验收见 §4.13。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
-- 创建 / 更新日期：2026-12-07 / 2026-12-09。
+- 创建 / 更新日期：2026-12-07 / 2026-12-10。
 - 历史问题基线 / 当前核查版本：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
 - 关联：[Roadmap](../roadmap.md)、[RFC-0001](0001-serve-qwen-colocated.md)、[RFC-0002](0002-router-oneclick-pd.md)、[RFC-0004](0004-composable-kv-data-plane.md)、[RFC-0005](0005-composable-execution-plane.md)、[Synapse 图文调研 PR #26](https://github.com/yangjingo/Synapse/pull/26)。
 - 反馈对象：项目维护者；重点确认代码预算统计范围、插件边界、变更控制与设备验收顺序。
@@ -429,6 +429,57 @@ create_time，00f256b 补齐桩，最新回归待核实。CI 新增真实整仓 
 TP collective Graph/KV 原地在线重建、整仓共享模块的在线 reload、native 构建和跨节点
 分发自动化。整仓切换目前采用冷重启，且只支持同一集群账本及拓扑模式。
 完整 A0 不签署，RFC-0004/0005 仍有独立设备门禁。
+
+### 4.13 第七阶段：独立 Unit 声明、实例依赖、可撤销绑定与节点物化（2026-12-10）
+
+参考 RSInfer 固定版本 `b7872204b21d1497feb34b098b604cdcff8a0dad` 的
+[Unit Runtime](https://github.com/open-agent-infra/RSInfer/blob/b7872204b21d1497feb34b098b604cdcff8a0dad/doc/specs/unit-runtime.md)、
+[Context](https://github.com/open-agent-infra/RSInfer/blob/b7872204b21d1497feb34b098b604cdcff8a0dad/doc/specs/context.md)、
+[NodeAgent](https://github.com/open-agent-infra/RSInfer/blob/b7872204b21d1497feb34b098b604cdcff8a0dad/doc/specs/nodeagent.md)、
+[Change](https://github.com/open-agent-infra/RSInfer/blob/b7872204b21d1497feb34b098b604cdcff8a0dad/doc/specs/change.md) 与
+[Empty Apply](https://github.com/open-agent-infra/RSInfer/blob/b7872204b21d1497feb34b098b604cdcff8a0dad/doc/specs/empty-apply.md)。
+
+| 组件 | 已实现 | 取舍 |
+| --- | --- | --- |
+| Unit Manifest | 55 份独立声明（含变体和 node_snapshot），内置实际 Plan 从声明装载 | 使用可被 Python 3.10 标准库解析的纯字面量 `nanoxpu/units/*.py`，通过 ast.literal_eval 读取，不执行。声明归稳定框架输入；变更默认整仓重启，非 RSInfer TOML 格式。 |
+| Runtime | 每个实例记录捕获的 Provider InstanceId；ServiceRef 拒绝已卸载/替换的服务 | HostStep 和 Worker Step 实际使用 generation-checked handle；其它内部 provider 可直接传递，未实现透明代理全集。 |
+| EffectScope | 逆序可撤销登记；ModelExecution 绑定 attention/ffn/dense/collective/pointwise 并恢复原对象；SourceSnapshot 装载/关闭模块注册 | 安全 fence/undo 失败阻断上游释放，保留重试资源；未引入 RSInfer 通用 ctx.register/config hook 全集。 |
+| Source package | Python 目录快照、包内相对 import、私有模块命名空间；完整内容哈希，旧版本回滚及 journal 恢复 | 仅明确提供的纯 Python logic 包，外部绝对 import 仍使用已安装环境；native/framework 变化走 restart，非整仓在线 sys.modules 清理。 |
+| Node snapshot | 固定 Git revision 的 bundle 分块上传、digest、续传、原子物化到本地 checkout、再次核对完整 tracked tree | 通过既有 SSH Helper；bundle 包含该提交可达历史，必须经操作员授权且限制 128 MiB。不能自动安装依赖、分配 GPU 或覆盖旧运行 checkout。 |
+| SSH distribution test | 新增真实 localhost SSH 分发、远端 checkout 与实际 import 来源测试 | 尚需最新 Integration CI 证据，非真实多机 rollout/GPU 验收。 |
+
+使用入口：
+
+```python
+# provider/__init__.py 声明 build(deps) -> Bound，
+# 包内依赖通过相对 import，stage_source 也兼容单文件。
+target = llm.stage_worker_source("step", "/trusted/provider")
+llm.apply_worker_atoms(target, base_identity=base, verify=verify_candidate)
+```
+
+```bash
+nano-xpu evolve distribute /trusted/repository --snapshot /snapshots/TARGET_ID --receipt /evidence/receipt.json -f cluster.yaml
+```
+
+分发在候选验收后执行。结果返回各节点的 checkout 路径；调用方须配置对应可信运行环境、
+helper 与 worker 启动器，再执行 evolve rollout。分发不会启动角色、停止旧版本或写入
+部署决定。节点必须先更新到支持 snapshot RPC 的 Helper。相同 bundle 摘要可复用，
+同一 Git revision 重新打包不保证跨 Git 版本字节相同；不同摘要仍以完整 checkout 校验为准。
+
+本轮提交：4683943、22b5e39、51263ed、beea0c3、3130afd、5caeac1、c9493d6。
+上一轮 [9949d6f 完整 CI](https://github.com/yangjingo/nano-xpu/actions/runs/48342677216)
+已通过，393 CPU tests，7,235 行且整仓 stage/verify gate 通过。
+[51263ed CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48495705546/job/148977490611)
+完成成功，398 tests，无失败/错误/跳过，含整仓 gate。
+[3130afd CPU 日志](https://github.com/yangjingo/nano-xpu/actions/runs/48496241509/job/148979301843)
+记录 401 tests 与报告通过，但该 Job 最终因后续推送被取消，不能称完整 CI。
+[5caeac1 Static](https://github.com/yangjingo/nano-xpu/actions/runs/48496572773/job/148980417874)
+通过，7,611 非空第一方行。最新 node 与 SSH 验收需要独立核实。
+
+**剩余：** RSInfer 通用 config live/plan/startup 绑定、全组件透明依赖代理、完整仓库
+共享模块在线重载与 native build hook/锁、节点原生依赖环境一致性、生产多机恢复与
+TP collective 原地 Graph/KV 重建、真实 CUDA/NPU/PD。现有两条演进路径保守保持
+边界；不将 CPU fixture 或源码归属计数等同完整 A0。
 
 ## 5. 备选方案与取舍
 

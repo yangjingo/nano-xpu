@@ -13,9 +13,9 @@
 
 核心演进主线：建立代码预算与可观测入口 → 明确组件与状态边界 → 独立评测与优化记录 → 按实测收益引入局部在线变更。架构验证主线保留原有合部 → PD → EPD → AFD 以及同代 → 跨代 → 跨厂商路径；两条主线并行，不改变既有设备 Gate。第三方算子通过固定版本 Vendor 库引入，第一方适配胶水仍计入预算。
 
-### Atom Core 第六阶段（整仓版本演进）
+### Atom Core 第七阶段（Unit Runtime 与 NodeAgent）
 
-局部 Atom Apply 与整仓 Git revision 演进并行。新增内容快照、跨作用域依赖分析、候选构建/基线回归、各节点内容预检和持久化部署切换/恢复。详见 [RFC-0003 §4.12](rfcs/0003-agent-native-evolution.md)。28bf324 Static 通过、7,235 行；最新 CI 和实际设备/完整 A0 待验收。
+新增独立 Unit 声明、真实依赖实例指纹与失效句柄、可撤销算子绑定、多文件 Provider 版本及节点 Git bundle 物化。详见 [RFC-0003 §4.13](rfcs/0003-agent-native-evolution.md)。上一轮 9949d6f 完整 CI 通过；51263ed 398 CPU 通过，5caeac1 Static 7,611 行通过；最新节点与设备验收仍开放。
 
 ### 原子化底座之后的两项组合验证（设计草案）
 
