@@ -5,7 +5,6 @@ No active checkout, process, dependency installation or deployment is modified.
 """
 import base64
 import binascii
-from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +14,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from nanoxpu.utils.hashing import sha256_file
 from nanoxpu.deployment.schema import StrictModel
 from nanoxpu.deployment.state import file_lock, private_dir
 from nanoxpu.repository_snapshot import MAX_BYTES, verify_checkout, verify_snapshot
@@ -46,14 +46,6 @@ def git(*args):
                                    env=env, stderr=subprocess.PIPE, timeout=120)
 
 
-def file_digest(path):
-    result = sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(CHUNK), b""):
-            result.update(chunk)
-    return result.hexdigest()
-
-
 def create_bundle(repository, revision, output):
     if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
         raise ValueError("exact Git commit required")
@@ -77,7 +69,7 @@ def snapshot_rpc(request, state):
     partial = root / (spec.digest + ".part")
     with file_lock(root / (spec.digest + ".lock")):
         if bundle.exists():
-            if bundle.stat().st_size != spec.size or file_digest(bundle) != spec.digest:
+            if bundle.stat().st_size != spec.size or sha256_file(bundle) != spec.digest:
                 raise ValueError("stored bundle digest mismatch")
             offset = spec.size
         else:
@@ -111,7 +103,7 @@ def snapshot_rpc(request, state):
         if offset != spec.size:
             raise ValueError("bundle is incomplete")
         if not bundle.exists():
-            if file_digest(partial) != spec.digest:
+            if sha256_file(partial) != spec.digest:
                 raise ValueError("uploaded bundle digest mismatch")
             os.replace(partial, bundle)
         checkouts = private_dir(Path(state) / "repository-checkouts")
@@ -139,7 +131,7 @@ def distribute(repository, snapshot, plan, executor):
     with tempfile.TemporaryDirectory(prefix="nano-distribute-") as directory:
         bundle = Path(directory) / "candidate.bundle"
         create_bundle(repository, record["revision"], bundle)
-        fields = {"digest": file_digest(bundle), "size": bundle.stat().st_size,
+        fields = {"digest": sha256_file(bundle), "size": bundle.stat().st_size,
                   "revision": record["revision"], "snapshot": record["identity"]}
         results = {}
         for ip in sorted({spec.ip for spec in [*plan.workers, plan.router]}):

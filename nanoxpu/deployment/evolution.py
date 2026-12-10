@@ -4,11 +4,10 @@ All nodes must already have the exact reviewed checkout and dependencies.
 The stable helper verifies those before launch; no live checkout is overwritten.
 The public router is started only after candidate worker verification and decision.
 """
-import os
 from uuid import uuid4
 
 from nanoxpu.deployment.controller import Controller, DeploymentError
-from nanoxpu.deployment.state import atomic_json, read_json
+from nanoxpu.deployment.state import durable_json, read_json
 from nanoxpu.repository_candidate import read_receipt
 
 
@@ -25,13 +24,7 @@ class RepositoryEvolution:
         return read_json(self.path)
 
     def write(self, record):
-        atomic_json(self.path, record)
-        if os.name != "nt":
-            fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+        durable_json(self.path, record)
 
     def _stop(self, controller):
         current = controller.ledger.read()

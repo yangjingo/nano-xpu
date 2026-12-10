@@ -1,9 +1,7 @@
 """Durable change decisions; uncertain outcomes require a fresh execution group."""
-import json
-import os
 import psutil
 from pathlib import Path
-from nanoxpu.deployment.state import atomic_json, file_lock, safe_name, state_root
+from nanoxpu.deployment.state import durable_json, read_json, file_lock, safe_name, state_root
 from nanoxpu.atom_manifest import parse_manifest
 
 
@@ -34,20 +32,10 @@ class ChangeJournal:
         return cls(state_root() / "changes" / (safe_name(instance_id) + ".json"))
 
     def read(self):
-        try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
+        return read_json(self.path)
 
     def _write(self, record):
-        atomic_json(self.path, record)
-        # Persist the rename as well as file contents on POSIX filesystems.
-        if os.name != "nt":
-            fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+        durable_json(self.path, record)
 
     def begin(self, txid, base, target, *, generation="", plans=None, mode="apply", processes=(), trials=None):
         if mode not in ("apply", "restart"):

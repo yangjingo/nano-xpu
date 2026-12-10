@@ -56,6 +56,16 @@ def atomic_json(path, data):
         temporary.unlink(missing_ok=True)
 
 
+def durable_json(path, data):
+    atomic_json(path, data)
+    if os.name != "nt":
+        fd = os.open(Path(path).parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def read_json(path):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
