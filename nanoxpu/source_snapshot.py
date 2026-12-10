@@ -6,6 +6,12 @@ use the installed environment; shared/framework/native changes need restart.
 """
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from importlib.abc import MetaPathFinder, Loader
+from importlib.util import spec_from_loader
+from importlib import import_module
+import json
+import shutil
+import tempfile
 from pathlib import Path
 from types import ModuleType
 import os
@@ -32,6 +38,10 @@ class SnapshotFactory:
     path: str
     digest: str
     entry: str
+
+    @property
+    def implementation(self):
+        return f"snapshot:{self.digest}:{self.entry}"
 
     def verified_code(self):
         data = read_source(self.path)
@@ -62,10 +72,140 @@ class SnapshotFactory:
         return Bound(bound.value, effects.close, bound.start)
 
 
+def package_files(root):
+    root = Path(root)
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError("snapshot package must be a real directory")
+    files, size = {}, 0
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("snapshot package cannot contain symlinks")
+        if path.is_dir():
+            continue
+        rel = path.relative_to(root)
+        if (path.suffix != ".py" or not path.is_file() or
+                any(not part.isidentifier() for part in (*rel.parts[:-1], path.stem))):
+            raise ValueError("snapshot package contains unsupported path")
+        data = read_source(path)
+        size += len(data)
+        if size > 4 * MAX_SOURCE_BYTES or len(files) >= 256:
+            raise ValueError("snapshot package exceeds limits")
+        files[rel.as_posix()] = data
+    if "__init__.py" not in files:
+        raise ValueError("snapshot package requires __init__.py")
+    for name in files:
+        parent = Path(name).parent
+        while parent != Path("."):
+            if (parent / "__init__.py").as_posix() not in files:
+                raise ValueError("snapshot subpackage requires __init__.py")
+            parent = parent.parent
+    return files
+
+
+def package_digest(files):
+    hashes = {name: sha256(data).hexdigest() for name, data in files.items()}
+    return sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+class PackageLoader(MetaPathFinder, Loader):
+    """Resolve one private namespace from verified source bytes, not disk imports."""
+    def __init__(self, prefix, files):
+        self.prefix = prefix
+        self.modules = {}
+        for path, data in files.items():
+            package = path == "__init__.py" or path.endswith("/__init__.py")
+            suffix = path[:-3].replace("/", ".")
+            if package:
+                suffix = suffix.removesuffix(".__init__") if suffix != "__init__" else ""
+            name = prefix + ("." + suffix if suffix else "")
+            if name in self.modules:
+                raise ValueError("duplicate snapshot module")
+            self.modules[name] = (compile(data, path, "exec", dont_inherit=True), package)
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in self.modules:
+            return spec_from_loader(fullname, self, is_package=self.modules[fullname][1])
+        return None
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        exec(self.modules[module.__name__][0], module.__dict__)
+
+    def close(self):
+        if self in sys.meta_path:
+            sys.meta_path.remove(self)
+        for name in tuple(sys.modules):
+            if name == self.prefix or name.startswith(self.prefix + "."):
+                sys.modules.pop(name, None)
+
+
+@dataclass(frozen=True)
+class PackageSnapshotFactory(SnapshotFactory):
+    @property
+    def implementation(self):
+        return f"snapshot-package:{self.digest}:{self.entry}"
+
+    def verified_code(self):
+        files = package_files(self.path)
+        if package_digest(files) != self.digest:
+            raise ValueError("provider package digest mismatch")
+        PackageLoader("_nanoxpu_validation", files)
+        return files
+
+    def __call__(self, deps):
+        loader = PackageLoader("_nanoxpu_provider_" + self.digest + "_" + uuid4().hex, self.verified_code())
+        effects = EffectScope()
+        sys.meta_path.insert(0, loader)
+        effects.defer(loader.close)
+        try:
+            bound = getattr(import_module(loader.prefix), self.entry)(deps)
+            if not isinstance(bound, Bound):
+                raise TypeError("snapshot entry must return Bound")
+        except BaseException:
+            effects.close()
+            raise
+        if bound.close is not None:
+            effects.defer(bound.close)
+        return Bound(bound.value, effects.close, bound.start)
+
+
+def stage_package(atom, path, store, entry):
+    files = package_files(path)
+    digest = package_digest(files)
+    root = Path(store).resolve()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination = root / (digest + ".pkg")
+    temporary = Path(tempfile.mkdtemp(prefix=".package-", dir=root))
+    try:
+        for name, data in files.items():
+            file = temporary / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            with file.open("wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        PackageSnapshotFactory(str(temporary), digest, entry).verified_code()
+        if not destination.exists():
+            try:
+                temporary.rename(destination)
+            except FileExistsError:
+                pass
+        factory = PackageSnapshotFactory(str(destination), digest, entry)
+        factory.verified_code()
+        return Provider(replace(atom, impl=factory.implementation), factory)
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+
+
 def stage_provider(atom, path, store, *, entry="build"):
     """Copy approved bytes to a private content-addressed file; do not execute."""
     if atom.kind != "logic" or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", entry):
         raise ValueError("only trusted Python logic providers can be staged")
+    if Path(path).is_dir():
+        return stage_package(atom, path, store, entry)
     data = read_source(path)
     digest = sha256(data).hexdigest()
     root = Path(store).resolve()
@@ -85,14 +225,14 @@ def stage_provider(atom, path, store, *, entry="build"):
             temporary.unlink(missing_ok=True)
     factory = SnapshotFactory(str(blob), digest, entry)
     factory.verified_code()
-    return Provider(replace(atom, impl=f"snapshot:{digest}:{entry}"), factory)
+    return Provider(replace(atom, impl=factory.implementation), factory)
 
 
 def add_snapshots(existing, additions):
     """Append only verified, content-addressed providers; never overwrite a key."""
     result = {(p.atom.id, p.atom.impl): p for p in existing}
     for p in additions:
-        if not isinstance(p.factory, SnapshotFactory) or p.atom.impl != f"snapshot:{p.factory.digest}:{p.factory.entry}":
+        if not isinstance(p.factory, SnapshotFactory) or p.atom.impl != p.factory.implementation:
             raise ValueError("expected versioned source provider")
         p.factory.verified_code()
         key = (p.atom.id, p.atom.impl)
@@ -106,14 +246,15 @@ def restore_snapshots(plan, store):
     """Reconstruct only content-addressed providers explicitly selected by a plan."""
     providers = []
     for atom in plan.atoms:
-        if not atom.impl.startswith("snapshot:"):
+        if not atom.impl.startswith(("snapshot:", "snapshot-package:")):
             continue
         parts = atom.impl.split(":")
         if (len(parts) != 3 or not re.fullmatch(r"[a-f0-9]{64}", parts[1])
                 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", parts[2]) or atom.kind != "logic"):
             raise ValueError("invalid source snapshot identity")
-        _, digest, entry = parts
-        factory = SnapshotFactory(str(Path(store).resolve() / (digest + ".py")), digest, entry)
+        kind, digest, entry = parts
+        cls, extension = (PackageSnapshotFactory, ".pkg") if kind == "snapshot-package" else (SnapshotFactory, ".py")
+        factory = cls(str(Path(store).resolve() / (digest + extension)), digest, entry)
         factory.verified_code()
         providers.append(Provider(atom, factory))
     return tuple(providers)
