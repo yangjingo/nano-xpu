@@ -18,6 +18,12 @@ class Completion:
     kv_transfer_params: dict | None = None
 
 
+@dataclass(frozen=True)
+class CompletionDelta:
+    text: str = ""
+    finish_reason: str | None = None
+
+
 class Engine(Protocol):
     def start(self) -> None: ...
     def complete(self, request: ChatRequest) -> Completion: ...
@@ -70,7 +76,7 @@ class NanoEngine:
         from nanoxpu.server.metadata import Capabilities, Fingerprints, model_fingerprints
         self.capabilities = Capabilities(fingerprints=Fingerprints(**model_fingerprints(config.model)))
 
-    def complete(self, request):
+    def prepare_request(self, request):
         from nanoxpu import SamplingParams
 
         tokens = self.llm.tokenizer.apply_chat_template(
@@ -86,12 +92,50 @@ class NanoEngine:
         required_blocks = (total + blocks.block_size - 1) // blocks.block_size
         if required_blocks > len(blocks.blocks):
             raise InvalidRequest("request exceeds total KV cache block capacity")
-        params = SamplingParams(temperature=request.temperature, max_tokens=request.max_tokens)
+        return tokens, SamplingParams(temperature=request.temperature, max_tokens=request.max_tokens)
+
+    def finish_reason(self, token_id):
+        return "stop" if token_id == self.llm.tokenizer.eos_token_id else "length"
+
+    def complete(self, request):
+        tokens, params = self.prepare_request(request)
         output = self.llm.generate([tokens], params, use_tqdm=False)[0]
         generated = output["token_ids"]
-        reason = "stop" if generated[-1] == self.llm.tokenizer.eos_token_id else "length"
         text = self.llm.tokenizer.decode(generated, skip_special_tokens=True)
-        return Completion(text, len(tokens), len(generated), reason)
+        return Completion(text, len(tokens), len(generated), self.finish_reason(generated[-1]))
+
+    def stream(self, request):
+        from tokenizers.decoders import DecodeStream
+
+        tokens, params = self.prepare_request(request)
+        decoder = DecodeStream(skip_special_tokens=True)
+        return self._stream(tokens, params, decoder)
+
+    def _stream(self, tokens, params, decoder):
+        llm = self.llm
+        tokenizer = llm.tokenizer
+        seq = llm.add_request(tokens, params)
+        parts = []
+        try:
+            while not seq.is_finished:
+                previous = seq.num_completion_tokens
+                llm.step()
+                # Incomplete prefill chunks can advance KV without sampling a token.
+                text = (decoder.step(tokenizer.backend_tokenizer, seq.last_token)
+                        if seq.num_completion_tokens > previous else None)
+                if text:
+                    parts.append(text)
+                yield CompletionDelta(text or "")
+            # DecodeStream holds incomplete UTF-8 bytes. Flush using the full decode
+            # so cancellation aside, max_tokens truncation matches the JSON result.
+            text = tokenizer.decode(seq.completion_token_ids, skip_special_tokens=True)
+            sent = "".join(parts)
+            if not text.startswith(sent):
+                raise RuntimeError("streaming decoder returned a different text prefix")
+            yield CompletionDelta(text[len(sent):], self.finish_reason(seq.last_token))
+        finally:
+            if not seq.is_finished:
+                llm.abort_request(seq)
 
     def apply_worker_atoms(self, target, *, base_identity, verify):
         if self.llm is None:

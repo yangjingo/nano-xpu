@@ -9,7 +9,7 @@ import os
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from typing import Literal
 
@@ -32,6 +32,32 @@ def error(status, message, code):
         status_code=status, headers=headers,
         content={"error": {"message": message, "type": "server_error" if status >= 500 else "invalid_request_error", "code": code}},
     )
+
+
+class ChatStreamResponse(StreamingResponse):
+    def __init__(self, outgoing, task):
+        self.completed = False
+        self.task = task
+
+        async def frames():
+            while True:
+                frame, self.completed = await outgoing.get()
+                if self.completed:
+                    # Publish the terminal event only after the producer released admission.
+                    await asyncio.shield(self.task)
+                yield frame
+                if self.completed:
+                    break
+
+        super().__init__(frames(), media_type="text/event-stream",
+                         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if not self.completed and not self.task.done():
+                self.task.cancel()
 
 
 class SchedulerChange(BaseModel):
@@ -165,6 +191,59 @@ class EngineService:
             self.fail()
             return error(500, "Engine generation failed; restart the server", "engine_failed")
 
+    async def open_stream(self, request):
+        generate = getattr(self.engine, "stream", None)
+        if self.config.role != "colocated" or self.config.tensor_parallel_size != 1 or not callable(generate):
+            return error(400, "Streaming requires a colocated single-rank engine", "invalid_request")
+
+        started = asyncio.get_running_loop().create_future()
+        outgoing = asyncio.Queue(maxsize=1)
+
+        async def produce():
+            iterator = None
+            try:
+                iterator = await self.run(generate, request)
+                header = self.codec.completion_header("chat.completion.chunk")
+                started.set_result(None)
+                event = self.codec.stream_event
+                await outgoing.put((event(header, {"role": "assistant"}), False))
+                while (delta := await self.run(next, iterator, None)) is not None:
+                    if delta.text:
+                        await outgoing.put((event(header, {"content": delta.text}), False))
+                    if delta.finish_reason is not None:
+                        await outgoing.put((event(header, {}, delta.finish_reason), False))
+                await outgoing.put(("data: [DONE]\n\n", True))
+            except asyncio.CancelledError:
+                # The executor may still be inside next(). Closing on that same
+                # executor places scheduler cancellation after the native step.
+                pass
+            except Exception as exc:
+                if not started.done() and isinstance(exc, InvalidRequest):
+                    started.set_result(error(400, str(exc), "invalid_request"))
+                else:
+                    logger.error("Engine streaming failed; restart required")
+                    self.fail()
+                    failure = error(500, "Engine generation failed; restart the server", "engine_failed")
+                    if started.done():
+                        await outgoing.put(("data: " + failure.body.decode() + "\n\n", True))
+                    else:
+                        started.set_result(failure)
+            finally:
+                if iterator is not None:
+                    try:
+                        await self.run(iterator.close)
+                    except Exception:
+                        logger.error("Failed to release streaming request; restart required")
+                        self.fail()
+
+        task = self.gate.claim(produce)
+        try:
+            failure = await asyncio.shield(started)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        return failure if failure is not None else ChatStreamResponse(outgoing, task)
+
     async def apply_worker_atoms(self, target, *, base_identity, verify, wait_seconds=0):
         return await self._apply_engine_change("apply_worker_atoms", target, wait_seconds=wait_seconds,
                                                base_identity=base_identity, verify=verify)
@@ -274,8 +353,13 @@ class EngineService:
                 except asyncio.CancelledError:
                     pass
                 self.maintenance_task = None
-            if self.active is not None:
-                await asyncio.shield(self.active)
+            active = self.active
+            if active is not None:
+                try:
+                    await asyncio.shield(active)
+                except asyncio.CancelledError:
+                    if not active.cancelled():
+                        raise
             if self.engine is not None:
                 await self.run(self.close_engine)
         finally:
@@ -377,6 +461,8 @@ def create_app(config, engine_factory, *, internal_token=None, frontend_manifest
         if request.model != config.served_model_name:
             return error(404, "Unknown model", "model_not_found")
         try:
+            if request.stream:
+                return await service.open_stream(request)
             task = service.submit(request)
         except AdmissionClosed:
             return error(503, "Engine not ready", "engine_not_ready")

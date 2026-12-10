@@ -40,13 +40,6 @@ class ChatRequest(BaseModel):
             raise ValueError("router default flags must be booleans")
         return value
 
-    @field_validator("stream")
-    @classmethod
-    def non_streaming_only(cls, value):
-        if value:
-            raise ValueError("stream=true is not supported")
-        return value
-
 
 class PrefillKV(StrictMetadata):
     do_remote_decode: Literal[True]
@@ -100,6 +93,13 @@ class DecodeKV(StrictMetadata):
 
 
 class StageRequest(ChatRequest):
+    @field_validator("stream")
+    @classmethod
+    def non_streaming_only(cls, value):
+        if value:
+            raise ValueError("P/D workers require stream=false")
+        return value
+
     _request_id: str = PrivateAttr(default="")
 
     @property

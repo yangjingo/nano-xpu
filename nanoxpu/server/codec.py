@@ -1,4 +1,5 @@
 """Role-specific HTTP request/response semantics, independent of admission."""
+import json
 import time
 import uuid
 from nanoxpu.server.schema import ChatRequest, PrefillRequest, DecodeRequest, DecodeKV
@@ -25,12 +26,19 @@ class RequestCodec:
                 raise ValueError("KV lease expired")
         return request
 
+    def completion_header(self, kind):
+        return {"id": "chatcmpl-" + uuid.uuid4().hex, "object": kind,
+                "created": int(time.time()), "model": self.config.served_model_name}
+
+    @staticmethod
+    def stream_event(header, delta, finish_reason=None):
+        chunk = {**header, "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
+        return "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+
     def response(self, result):
         config = self.config
         response = {
-            "id": "chatcmpl-" + uuid.uuid4().hex,
-            "object": "chat.completion", "created": int(time.time()),
-            "model": config.served_model_name,
+            **self.completion_header("chat.completion"),
             "choices": [{"index": 0, "message": {"role": "assistant", "content": result.text},
                          "finish_reason": result.finish_reason}],
             "usage": {"prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens,

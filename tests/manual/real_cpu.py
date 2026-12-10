@@ -171,6 +171,26 @@ def check_response(client, url, expected, tokenizer):
     return output["choices"][0]["message"]["content"]
 
 
+def check_stream(client, base_url, expected):
+    payload = {"model": "qwen-cpu", "messages": MESSAGES, "max_tokens": MAX_TOKENS,
+               "temperature": 0, "stream": True}
+    chunks = []
+    with client.stream("POST", base_url + "/v1/chat/completions", json=payload) as response:
+        response.raise_for_status()
+        assert response.headers["content-type"].startswith("text/event-stream")
+        for line in response.iter_lines():
+            if line.startswith("data: "):
+                chunks.append(line[6:])
+    assert chunks[-1] == "[DONE]"
+    events = [json.loads(item) for item in chunks[:-1]]
+    choices = [event["choices"][0] for event in events]
+    pieces = [choice["delta"]["content"] for choice in choices if "content" in choice["delta"]]
+    assert len(pieces) > 1 and "".join(pieces) == expected
+    assert choices[-1]["finish_reason"] in ("stop", "length")
+    assert len({event["id"] for event in events}) == 1
+    return {"chunks": len(pieces), "text": "".join(pieces), "finish_reason": choices[-1]["finish_reason"]}
+
+
 def exercise_http(root, model, expected, tokenizer, router):
     worker_port, router_port, dist_port = free_port(), free_port(), free_port()
     worker_url = f"http://127.0.0.1:{worker_port}"
@@ -183,6 +203,7 @@ def exercise_http(root, model, expected, tokenizer, router):
         worker = stack.enter_context(process(command, log))
         wait_http(worker_url, worker, log)
         output = {"http": check_response(client, worker_url, expected, tokenizer)}
+        output["stream"] = check_stream(client, worker_url, output["http"])
         if router:
             url = f"http://127.0.0.1:{router_port}"
             command = [router, "--host", "127.0.0.1", "--port", str(router_port), "--policy", "round_robin",
