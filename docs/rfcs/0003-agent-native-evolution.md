@@ -525,7 +525,7 @@ startup 字段、通用配置钩子及任意 Provider 配置重绑定仍未覆�
 | 任务 | 交付 | 依赖 | 完成条件 | 当前进度 |
 | --- | --- | --- | --- | --- |
 | T3-01 | 实际 LoC 基线、清单及 CI Gate | 无 | 固定统计口径、超限失败；当前超限则列重构计划 | 已落地。计数和超限校验进入 static CI。 |
-| T3-02 | AGENTS 入口、模块契约与 JSON inspect/doctor | T3-01 | 无设备可查架构，缺设备明确失败 | `inspect atoms / inventory / manifest` 已在无设备环境验收，独立 `doctor` 命令仍开放。 |
+| T3-02 | AGENTS 入口、模块契约与 JSON inspect/doctor | T3-01 | 无设备可查架构，缺设备明确失败 | `inspect atoms / inventory / manifest` 已在无设备环境验收，`doctor --device cpu/cuda` 探测设备、库和每个 rank 的张量运算，失败以非零状态退出。 |
 | T3-03 | Policy 与状态边界、Reference 回放 | T3-01 | 原调度回归通过；非法决策不改变状态 | CPU 调度、抢占、非法策略、状态保持与 KV 回收已验收。 |
 | T3-04 | Platform/Vendor 最小接口与版本锁 | T3-01 | 原 CUDA 路径保持行为；独立插件可测 | CPU Provider 与 Router 原生版本锁已验收。CUDA 设备回归和其它 Vendor 版本矩阵开放。 |
 | T3-05 | 完成现有 Qwen/PD 设备 Gate | RFC-0001/0002 | 原有验收通过 | Qwen2.5 CPU 合部已验证。CUDA Qwen、真实 TP 和 NIXL P/D 设备 Gate 开放。 |

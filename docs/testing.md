@@ -287,6 +287,7 @@ CI job, and device acceptance remains separate.
 
 ```bash
 export MODEL=/models/Qwen3-0.6B
+CUDA_VISIBLE_DEVICES=0 python -m nanoxpu doctor --device cuda
 CUDA_VISIBLE_DEVICES=0 python -m tests.manual.nvidia_acceptance "$MODEL" --output artifacts/rsi-eager
 CUDA_VISIBLE_DEVICES=0 python -m tests.manual.nvidia_acceptance "$MODEL" --graph --output artifacts/rsi-graph
 CUDA_VISIBLE_DEVICES=0,1 python -m tests.manual.nvidia_acceptance "$MODEL" --tp 2 --block-size 512 --output artifacts/rsi-tp2

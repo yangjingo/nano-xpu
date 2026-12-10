@@ -110,3 +110,12 @@ def test_public_help_has_one_start_entry_and_no_model_imports():
         assert run.returncode == 0, run.stderr
         if args == ["--help"]:
             assert "serve" in run.stdout and "_worker" not in run.stdout and "deploy" not in run.stdout
+
+
+def test_doctor_rejects_impossible_profile_before_loading_torch(capsys):
+    import json
+    import pytest
+    from nanoxpu.cli import main
+    with pytest.raises(SystemExit) as rejected:
+        main(["doctor", "--device", "cpu", "--tp", "2"])
+    assert rejected.value.code == 1 and json.loads(capsys.readouterr().out)["ready"] is False

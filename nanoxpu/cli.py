@@ -85,6 +85,10 @@ def main(argv=None):
         return serve_main(argv[1:])
     parser = argparse.ArgumentParser(prog="nano-xpu")
     commands = parser.add_subparsers(dest="command", required=True)
+    doctor = commands.add_parser("doctor", help="Probe device libraries and run a tensor operation per rank")
+    doctor.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    doctor.add_argument("--tp", type=int, default=1)
+    doctor.add_argument("--graph", action="store_true")
     commands.add_parser("generate", help="Generate locally with the Nano-XPU engine")
     commands.add_parser("evolve", help="Stage, verify and activate repository versions")
     commands.add_parser("serve", help="Start from -f cluster.yaml, or plan/status/logs/down")
@@ -97,4 +101,10 @@ def main(argv=None):
     commands.add_parser("runtime-info", help="Report actual imported package provenance without loading a model")
     if argv and argv[0] == "deploy":
         parser.error("deploy was removed: use nano-xpu serve -f CONFIG to start, or nano-xpu serve plan/status/logs/down")
-    parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "doctor":
+        from nanoxpu.doctor import probe
+        report = probe(args.device, args.tp, args.graph)
+        print(json.dumps(report, sort_keys=True))
+        if not report["ready"]:
+            raise SystemExit(1)
