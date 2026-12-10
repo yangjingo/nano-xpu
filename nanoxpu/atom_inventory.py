@@ -7,10 +7,11 @@ from pathlib import Path
 
 from nanoxpu.atom_catalog import (
     control_plan, cuda_execution_plan, frontend_plan, host_plan, node_plan,
-    planning_plan, scheduler_profile_plan, service_engine_plan, stage_plan,
+    planning_plan, scheduler_profile_plan, service_engine_plan, stage_plan, UNIT_NAMES,
 )
 
 STABLE_SOURCES = {
+    **{f"nanoxpu/units/{name}.py": "declarative unit manifest" for name in UNIT_NAMES},
     "nanoxpu/__init__.py": "package entry",
     "nanoxpu/__main__.py": "package entry",
     "nanoxpu/llm.py": "public API facade",

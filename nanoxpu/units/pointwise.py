@@ -1,0 +1,2 @@
+# Declarative Unit manifest. Read as a literal, never imported.
+{"id":"pointwise","kind":"logic","impl":"nanoxpu.vendor.torch_ops.TorchPointwise","provides":["operator.pointwise@1"],"requires":["platform.cuda.lifecycle@1"],"capabilities":["cuda"],"tests":["tests/test_pointwise_atom.py"],"sources":["nanoxpu/vendor/torch_ops.py","nanoxpu/layers/pointwise_ops.py","nanoxpu/layers/activation.py","nanoxpu/layers/layernorm.py","nanoxpu/layers/rotary_embedding.py"]}
