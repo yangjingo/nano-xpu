@@ -51,7 +51,7 @@ class SnapshotFactory:
         return compile(data, self.path, "exec", dont_inherit=True)
 
     def check_boundary(self, atom):
-        check_source(atom, read_source(self.path), self.path)
+        check_source(atom, read_source(self.path), self.path, self.entry)
 
     def __call__(self, deps):
         code = self.verified_code()
@@ -160,7 +160,7 @@ class PackageSnapshotFactory(SnapshotFactory):
 
     def check_boundary(self, atom):
         for name, data in package_files(self.path).items():
-            check_source(atom, data, name)
+            check_source(atom, data, name, self.entry)
 
     def __call__(self, deps):
         loader = PackageLoader("_nanoxpu_provider_" + self.digest + "_" + uuid4().hex, self.verified_code())
@@ -179,11 +179,15 @@ class PackageSnapshotFactory(SnapshotFactory):
         return Bound(bound.value, effects.close, bound.start)
 
 
-def check_source(atom, data, name):
+def check_source(atom, data, name, entry):
     """Check statically visible provider boundary violations before changing the worker."""
     tree = ast.parse(data, filename=name)
     allowed = {"nanoxpu.atoms", *(p[:-3].replace("/", ".") for p in atom.sources if p.endswith(".py"))}
     for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == entry:
+            args = node.args.posonlyargs + node.args.args
+            if args:
+                check_dependency_reads(atom, node, args[0].arg, name)
         if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
             try:
                 value = ast.literal_eval(node.value)
@@ -201,15 +205,31 @@ def check_source(atom, data, name):
             raise ValueError(f"{name}:{node.lineno}: undeclared cross-unit import")
         if isinstance(node, ast.Global):
             raise ValueError(f"{name}:{node.lineno}: mutable global in logic provider")
-        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "deps":
-            if not isinstance(node.slice, ast.Constant) or node.slice.value not in atom.requires:
+        if isinstance(node, ast.ImportFrom) and node.module == "torch.cuda" and any(
+                alias.name in ("CUDAGraph", "graph") for alias in node.names):
+            raise ValueError(f"{name}:{node.lineno}: graph capture belongs to an artifact")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "CUDAGraph":
+            raise ValueError(f"{name}:{node.lineno}: graph capture belongs to an artifact")
+
+
+def check_dependency_reads(atom, function, argument, name):
+    for node in ast.walk(function):
+        if isinstance(node, ast.Subscript):
+            owner, key = node.value, node.slice
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr == "get" and node.args):
+            owner, key = node.func.value, node.args[0]
+        else:
+            continue
+        if isinstance(owner, ast.Name) and owner.id == argument:
+            if not isinstance(key, ast.Constant) or key.value not in atom.requires:
                 raise ValueError(f"{name}:{node.lineno}: undeclared provider dependency")
 
 
 def stage_package(atom, path, store, entry):
     files = package_files(path)
     for name, data in files.items():
-        check_source(atom, data, name)
+        check_source(atom, data, name, entry)
     digest = package_digest(files)
     root = Path(store).resolve()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -244,7 +264,7 @@ def stage_provider(atom, path, store, *, entry="build"):
     if Path(path).is_dir():
         return stage_package(atom, path, store, entry)
     data = read_source(path)
-    check_source(atom, data, str(path))
+    check_source(atom, data, str(path), entry)
     digest = sha256(data).hexdigest()
     root = Path(store).resolve()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)

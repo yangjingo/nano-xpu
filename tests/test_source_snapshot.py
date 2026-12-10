@@ -48,6 +48,8 @@ def test_staging_does_not_execute_and_tampering_is_rejected(tmp_path):
 
 @pytest.mark.parametrize("body,message", [
     ("cache = []", "immutable"),
+    ("def build(services): return services.get('unknown@1')", "undeclared provider dependency"),
+    ("from torch.cuda import CUDAGraph", "graph capture"),
     ("from nanoxpu.engine.scheduler import Scheduler", "cross-unit"),
     ("def build(deps): return deps['wrong@1']", "undeclared provider dependency"),
 ])
