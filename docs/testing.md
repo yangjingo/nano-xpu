@@ -332,3 +332,12 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 ### UnitRuntime registry revision
 
 `UnitRuntime.snapshot()` and `UnitRuntime.plan_snapshot()` expose `registry_epoch`, a process-local monotonic revision for Unit registration and lifecycle changes. Mutators accept optional `expected_epoch` and reject stale writes. Separately, a Worker `Bindings.epoch` is the generation-scoped execution epoch: TP Prepare/Commit/Abort/Resume messages carry `base_epoch` and `target_epoch=base_epoch+1`; every rank checks the same base before apply and the target before acknowledging commit/resume. `ChangeJournal` persists both epochs and `query_decision(txid)` returns the durable decision/phase/identity/epoch tuple. This is coordinated within one engine generation, not a permanent counter across process restarts. Regression coverage lives in `tests/test_unit_runtime.py`, `tests/test_rank_change.py` and `tests/test_change_journal.py`.
+
+
+### R5：TP epoch、KeepAlive 与 QueryDecision
+
+- `Bindings.epoch` 是 generation-scoped 执行 Epoch。TP Prepare / Commit / Abort / Resume 消息携带 `base_epoch` 与 `target_epoch=base_epoch+1`；参与者在准备前校验 base，提交后校验 target。任一 rank Epoch 不一致时拒绝候选，无法确认回到共同 base 则整组 fail-stop。
+- `coordinate()` 在慢速本地候选执行期间向参与者发送 KeepAlive；参与者在等待 Commit / Abort / Resume 时续租。确认阶段使用独立超时，避免候选准备耗时耗尽后续确认窗口。
+- `ChangeJournal.query_decision(txid)` 返回 `unknown / pending / commit / abort` 及阶段、身份和 Epoch 元数据。当前是本地 Journal 查询接口，尚未实现跨进程 QueryDecision RPC 或协调者崩溃接管。
+- Frontend `_apply_engine_change()` 在 Engine Apply 前关闭 admission，忙时可拒绝或等待当前请求完成。当前没有按单元 drain 策略、强制中止或完整 `drain_outcomes` 记录。
+- 回归覆盖：`tests/test_rank_change.py`（提交 / 撤回、慢执行心跳、Epoch 分歧 fail-closed、Commit ACK 丢失）与 `tests/test_change_journal.py`（QueryDecision 状态及 Epoch 校验）。
