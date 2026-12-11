@@ -1,6 +1,6 @@
 import pytest
 
-from nanoxpu.atoms import Atom, Bound
+from nanoxpu.atoms import Atom, Bound, resolve
 from nanoxpu.unit_runtime import UnitRuntime
 
 
