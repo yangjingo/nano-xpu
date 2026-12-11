@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
@@ -26,6 +27,8 @@ from nanoxpu.kv.storage import PagedKVPool
 from nanoxpu.engine.cuda_graph import CUDAGraphRunner
 
 from nanoxpu.config import Config, config_store
+from nanoxpu.kernel_catalog import KernelCatalog, KernelSpec, KernelRequest
+from nanoxpu.utils.hashing import sha256_file
 from nanoxpu.engine.sequence import Sequence
 from nanoxpu.models.qwen3 import Qwen3ForCausalLM
 from nanoxpu.layers.sampler import Sampler
@@ -38,6 +41,8 @@ class ModelRunner:
     def __init__(self, config: Config, rank: int, event: Event | list[Event], *, selected_plan=None, providers=(), change_conn=None, change_peers=()):
         self.config = config
         self.context_store = config_store(config)
+        self.kernel_catalog = KernelCatalog()
+        self.kernel_locks = {}
         hf_config = config.hf_config
         self.device = getattr(config, "device", "cuda")
         cpu = self.device == "cpu"
@@ -129,9 +134,30 @@ class ModelRunner:
             channel = TPChannel(config, rank, event, deps["collective.tp@1"].barrier)
             return Bound(channel, channel.close, channel.start)
 
-        def bind_attention(_):
-            from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
-            return Bound(CUDAAttentionOps())
+        cpu_source = Path(__file__).resolve().parents[1] / "vendor" / "cpu.py"
+        cuda_source = Path(__file__).resolve().parents[1] / "vendor" / "cuda" / "attention.py"
+        if cpu:
+            from nanoxpu.vendor.cpu import CPUAttentionOps
+            self.kernel_catalog.register(
+                KernelSpec("gqa", "cpu-reference", "cpu", "*", "paged",
+                           ("gqa", "causal", "paged-kv"), "builtin-1", sha256_file(cpu_source), 100),
+                CPUAttentionOps)
+        else:
+            def create_cuda_attention():
+                from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
+                return CUDAAttentionOps()
+            self.kernel_catalog.register(
+                KernelSpec("gqa", "cuda-flash", "cuda", "*", "paged",
+                           ("gqa", "causal", "paged-kv", "flash-attn", "triton"),
+                           "builtin-1", sha256_file(cuda_source), 100),
+                create_cuda_attention)
+
+        def bind_attention(deps):
+            device = deps.context.config("device")
+            selection = self.kernel_catalog.select(
+                KernelRequest("gqa", device, "*", "paged", ("gqa", "causal", "paged-kv")))
+            self.kernel_locks["gqa"] = selection.lock()
+            return Bound(selection.create())
 
         default_dtype = torch.get_default_dtype()
         factories = {
@@ -155,15 +181,14 @@ class ModelRunner:
         if self.world_size > 1:
             factories[TP_CHANNEL.id] = bind_channel
         if cpu:
-            from nanoxpu.vendor.cpu import CPUAttentionOps, CPUDeviceOps, LocalCollective
+            from nanoxpu.vendor.cpu import CPUDeviceOps, LocalCollective
             from nanoxpu.vendor.torch_ops import EagerTorchPointwise
             for atom in (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA):
                 del factories[atom.id]
             def bind_cpu_device(deps):
                 deps.context.config("device")
                 return Bound(CPUDeviceOps())
-            factories.update(cpu_device=bind_cpu_device,
-                             cpu_gqa=lambda _: Bound(CPUAttentionOps()))
+            factories.update(cpu_device=bind_cpu_device, cpu_gqa=bind_attention)
             factories[COLLECTIVE.id] = lambda _: Bound(LocalCollective())
             factories[POINTWISE.id] = lambda _: Bound(EagerTorchPointwise())
         self.default_plan = worker_execution_plan(config)
@@ -405,6 +430,7 @@ class ModelRunner:
         result["config_epoch"] = self.context_store.epoch
         result["config_reads"] = {atom.id: self.context_store.audit_reader(atom.id)
                                   for atom in self.platform_atoms.plan.atoms}
+        result["kernel_locks"] = {key: lock.identity for key, lock in self.kernel_locks.items()}
         return result
 
     def exit(self):
