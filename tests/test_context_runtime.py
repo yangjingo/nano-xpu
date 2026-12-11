@@ -35,6 +35,32 @@ def test_config_reads_binding_actions_and_instance_hooks():
     assert store.audit_reader("scheduler")["unused"] == []
 
 
+def test_disposed_unit_forgets_config_reads_hooks_and_staged_candidates():
+    store = ConfigStore(declarations())
+    atom = Atom("scheduler", "logic", "scheduler", ("scheduler@1",))
+    def make(deps):
+        context = deps.context
+        assert context.config("limit") == 8
+        context.on_config("limit", lambda value: None)
+        with context.plan_scope("plan-1"):
+            assert context.config("policy") == "fcfs"
+        return Bound("scheduler")
+
+    runtime = Bindings(resolve((atom,)), {"scheduler": make}, config_store=store).start()
+    candidate = store.stage({"limit": 4}, base_epoch=0)
+    assert candidate.hooks and "plan-1" in store.plan_reads
+    runtime.close()
+
+    assert store.reads_snapshot() == {"runtime": (), "startup": (), "plan_build": {}}
+    assert store.hooks == {}
+    assert store.audit_reader("scheduler")["unused"] == ["limit", "policy"]
+    with pytest.raises(ValueError, match="stale or foreign config candidate"):
+        store.commit(candidate)
+
+    plan = store.stage({"policy": "greedy"}, base_epoch=0)
+    assert plan.rebuild_plans == ("scheduler",)
+
+
 def test_config_hook_failure_rolls_back_prior_hooks_and_does_not_advance_epoch():
     store = ConfigStore(declarations())
     values = []
