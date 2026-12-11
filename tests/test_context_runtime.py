@@ -70,7 +70,7 @@ def test_context_factory_exposes_only_declared_dependencies_and_unwinds_effects(
     runtime.close()
     assert released == ["effect", "undo"]
     with pytest.raises(KeyError):
-        make(SimpleNamespace(context=SimpleNamespace(use=lambda _: None)))
+        runtime._contexts["logic"].use("missing@1")
 
 
 def test_flags_capture_values_and_resources_release_in_reverse():
@@ -93,8 +93,10 @@ def test_flags_capture_values_and_resources_release_in_reverse():
     release_a()
     assert not stream.closed
     release_b()
+    release_b()
     assert stream.closed == 1
     buf = SimpleNamespace(closed=False, close=lambda: setattr(buf, "closed", True))
     value, release = leases.lease_buffer("a", "scratch", lambda: buf)
+    release()
     release()
     assert value.closed

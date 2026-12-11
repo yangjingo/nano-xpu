@@ -338,6 +338,8 @@ class ResourceLeases:
         self.buffers[key] = factory()
         def release():
             self._check()
+            if key not in self.buffers:
+                return
             value = self.buffers[key]
             close = getattr(value, "close", None)
             if callable(close):
