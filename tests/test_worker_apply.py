@@ -81,6 +81,18 @@ def fixture(monkeypatch, reject_fence=False):
     return runner, target, weight, events
 
 
+def test_worker_apply_rejects_stale_base_epoch_before_mutation(monkeypatch):
+    runner, target, weight, _ = fixture(monkeypatch)
+    base = runner.platform_atoms.plan.identity
+    with pytest.raises(ValueError, match="stale worker epoch"):
+        runner.apply_atoms(target, base_identity=base, base_epoch=1,
+                           verify=lambda _: True, empty=lambda: True)
+    assert runner.platform_atoms.epoch == 0
+    assert runner.platform_atoms.plan.identity == base
+    assert runner.platform_atoms.get("model.weights@1") is weight
+    runner.platform_atoms.close()
+
+
 def test_worker_apply_rebuilds_graph_preserves_weights_and_refreshes_step(monkeypatch):
     runner, target, weight, events = fixture(monkeypatch)
     old = runner.platform_atoms.plan.identity
