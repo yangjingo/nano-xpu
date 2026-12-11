@@ -27,5 +27,7 @@ def test_unsupported_capabilities_and_stale_locks_fail_closed():
     lock = catalog.select(KernelRequest("gqa", "cpu", "fp32", "paged")).lock()
     catalog.register(KernelSpec("gqa", "reference", "cpu", "*", "paged",
         ("gqa", "causal", "paged-kv"), "2", "b" * 64), lambda: "new")
+    assert catalog.resolve(lock).lock() == lock  # Version 1 is still installed.
+    from dataclasses import replace
     with pytest.raises(ValueError, match="not present"):
-        catalog.resolve(lock)
+        catalog.resolve(replace(lock, identity="0" * 64))
