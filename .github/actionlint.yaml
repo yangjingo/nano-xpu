@@ -1,0 +1,8 @@
+# Custom labels used by the dedicated hardware runners.
+self-hosted-runner:
+  labels:
+    - nvidia
+    - rtx5090
+    - cuda
+    - ascend
+    - 910b
