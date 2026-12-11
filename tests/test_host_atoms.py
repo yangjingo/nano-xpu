@@ -17,7 +17,7 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             assert options["providers"][0].atom == alternate
             config.num_kvcache_blocks = 16
             calls.append(("start", rank))
-            self.platform_atoms = SimpleNamespace(ready=True)
+            self.platform_atoms = SimpleNamespace(ready=True, epoch=0)
 
         def call(self, name, *args):
             calls.append(name)
@@ -27,7 +27,8 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         def plan_change(self, target, base_identity):
             return {"affected_atoms": ["step"]}
 
-        def apply_atoms(self, target, *, base_identity, verify, empty):
+        def apply_atoms(self, target, *, base_identity, verify, empty, base_epoch=None):
+            assert base_epoch == 0
             assert empty() and verify({})
             calls.append("apply")
             return {"action": "empty_apply"}
