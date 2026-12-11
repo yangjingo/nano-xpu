@@ -298,8 +298,8 @@ CUDA_VISIBLE_DEVICES=0,1 python -m tests.manual.nvidia_acceptance "$MODEL" --tp 
 | --- | --- |
 | 单卡 eager | 空载换 GQA 前后保持同一个权重对象；独立 HF 参考验证 prefill 和 decode。人为拒绝第二个候选后，确认 plan、epoch、KV 容量恢复，重新验证短长文本及 SSE。 |
 | 单卡 Graph | 同上，并核对变更后 Graph 实例已重建，用候选和回滚后的实现重跑生成。 |
-| 双卡 eager / Graph | 两个 rank 启动成功，直接推理使用 512-token KV 页，对照 HF 检查超过 256 token 的输入。HTTP Worker 使用其默认页大小。 |
-| 公开部署 | 追加 `--cluster-config ./cluster-colocated.yaml`，配置匹配卡数及 Graph 模式，保存 Router curl、down 及日志。 |
+| 双卡 eager / Graph | 两个 rank 启动成功，直接推理使用 512-token KV 页，长输入跨过 512-token 页边界。核对 HF token、每个 prefill chunk 的实际长度、重复请求省去的完整页数。HTTP Worker 使用其默认页大小。 |
+| 公开部署 | 追加 `--cluster-config ./cluster-colocated.yaml`，配置匹配卡数及 Graph 模式，`max_model_len` 至少设为 768。保存 Router curl、down 及日志。 |
 
 部署 profile 可用 `runtime.expected_packages` 指定需要核对的版本，例如 `{torch: "2.7.1+cu128", transformers: "4.57.6"}`。
 

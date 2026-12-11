@@ -17,6 +17,8 @@
 
 真实 CPU 路径覆盖运行中替换 GQA、回滚、保留模型与 KV、按试验身份归档及独立冷启动数值验证。CPU CI 比较两种调度策略和两个并发上限，并在固定配置下比较内置 GQA 与两个不同的页读取实现，保留逐轮时间和独立冷验收据。详见 [RFC-0003 §4.15](rfcs/0003-agent-native-evolution.md#415-第九阶段运行身份冷验证和设备变更)。
 
+内置 GQA 的运行身份包含 KernelCatalog 锁；切换源码后，通过候选源码摘要重建。独立动态 Unit 注册表已支持依赖恢复和重试，将该注册表接入完整推理服务仍待验收。
+
 下一步依次运行单卡 eager、单卡 Graph、双卡 eager 和双卡 Graph，保存 HF 对照、Apply/rollback 日志及设备元数据，最后用公开部署入口复验。真实多机恢复、GPU/NPU P/D 和完整 A0 继续单独验收。[CUDA 测试矩阵](testing.md#cuda-rsi-验收顺序)
 
 ### Atom Core 第七阶段（Unit Runtime 与 NodeAgent）
