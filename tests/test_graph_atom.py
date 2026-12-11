@@ -85,6 +85,7 @@ def test_capture_requires_explicit_value_and_address_contracts():
     from nanoxpu.atoms import Bindings, Bound
     plan = cuda_execution_plan(False)
     resources = {a.id: (lambda _: Bound(object())) for a in plan.atoms}
+    resources["physical_kv"] = lambda _: Bound(SimpleNamespace(storage_token=lambda: (1, 4096)))
     runtime = Bindings(plan, resources).start()
     with pytest.raises(TypeError, match="capture_value"):
         runtime.capture_guard("cuda_graph")
