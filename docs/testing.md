@@ -341,3 +341,8 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 - `ChangeJournal.query_decision(txid)` 返回 `unknown / pending / commit / abort` 及阶段、身份和 Epoch 元数据。当前是本地 Journal 查询接口，尚未实现跨进程 QueryDecision RPC 或协调者崩溃接管。
 - Frontend `_apply_engine_change()` 在 Engine Apply 前关闭 admission，忙时可拒绝或等待当前请求完成。当前没有按单元 drain 策略、强制中止或完整 `drain_outcomes` 记录。
 - 回归覆盖：`tests/test_rank_change.py`（提交 / 撤回、慢执行心跳、Epoch 分歧 fail-closed、Commit ACK 丢失）与 `tests/test_change_journal.py`（QueryDecision 状态及 Epoch 校验）。
+
+
+### R5 QueryDecision RPC
+
+参与者在 KeepAlive lease 超时后通过 TP pipe 发送 `query_decision(txid)`；Coordinator reader thread 从持久化 ChangeJournal 返回 `unknown/pending/commit/abort`、identity 与 base/target Epoch。`pending` 续租，`commit/abort` 遵循持久化决策，`unknown` 或查询不可达时 fail-stop。协调者崩溃接管及 Resume 恢复编排仍未实现。覆盖测试位于 `tests/test_rank_change.py`。
