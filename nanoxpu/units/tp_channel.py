@@ -1,0 +1,2 @@
+# Declarative Unit manifest. Read as a literal, never imported.
+{"id":"tp_channel","kind":"state","impl":"nanoxpu.engine.tp_channel.TPChannel","provides":["worker.tp_channel@1"],"requires":["collective.tp@1","exec.step@1"],"owner":"model-runner","capabilities":["cuda","tp"],"tests":["tests/test_tp_channel_atom.py"],"sources":["nanoxpu/engine/tp_channel.py","nanoxpu/engine/identity.py","nanoxpu/engine/rank_change.py"],"startup_only":["exec.step@1"]}

@@ -13,10 +13,11 @@ description = "A lightweight LLM inference runtime derived from nano-vllm"
 requires-python = ">=3.10,<3.13"
 dependencies = [
     "torch>=2.4.0",
-    "triton>=3.0.0",
     "transformers>=4.51.0",
-    "flash-attn",
+    "tokenizers>=0.21.4",
+    "safetensors",
     "xxhash",
+    "psutil==7.0.0",
 ]
 
 [project.urls]
@@ -26,6 +27,7 @@ Homepage="https://github.com/yangjingo/nano-xpu"
 nano-xpu = "nanoxpu.cli:main"
 
 [project.optional-dependencies]
+cuda = ["triton>=3.0.0", "flash-attn"]
 server = ["fastapi==0.136.3", "uvicorn==0.48.0", "pydantic==2.13.4"]
 deploy = ["pydantic==2.13.4", "PyYAML==6.0.3", "httpx==0.28.1", "psutil==7.0.0"]
 test = ["pytest==9.0.3", "httpx==0.28.1", "numpy", "xxhash"]

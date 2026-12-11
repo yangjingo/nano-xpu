@@ -5,6 +5,10 @@ import re
 from dataclasses import asdict, dataclass
 
 from nanoxpu.deployment.schema import ClusterConfig, RuntimeProfile, load_config
+from nanoxpu.deployment.composition import topology_factories
+from nanoxpu.atom_catalog import planning_plan
+from nanoxpu.atom_registry import bind_registered
+from nanoxpu.atoms import Bound
 
 
 def digest(value) -> str:
@@ -50,8 +54,19 @@ class LaunchPlan:
                 "unresolved": self.unresolved}
 
 
-def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
-    config_hash = digest({"cluster": config.model_dump(), "profile": profile.model_dump()})
+def _build_plan(config: ClusterConfig, profile: RuntimeProfile, router_adapter) -> LaunchPlan:
+    profile_data = profile.model_dump()
+    if not profile.runtime.expected_packages:
+        profile_data["runtime"].pop("expected_packages")
+    cpu = profile.engine.device == "cpu"
+    if any(bool(node.gpus) == cpu for node in config.workers) or (cpu and config.mode != "colocated"):
+        raise ValueError("CPU requires colocated workers with gpus: []; CUDA requires assigned GPUs")
+    if not profile.engine.track_trial:
+        profile_data["engine"].pop("track_trial")  # Preserve historical config hashes.
+    if not cpu:
+        profile_data["engine"].pop("device")
+        profile_data["engine"].pop("cpu_kv_blocks")
+    config_hash = digest({"cluster": config.model_dump(), "profile": profile_data})
     cluster_id = f"{config.name}-{config_hash[:12]}"
     ports = set()
 
@@ -75,8 +90,10 @@ def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
                 "--role", node.role, "--instance-id", instance_id,
                 "--host", "0.0.0.0", "--advertise-ip", node.advertise_ip or node.ip,
                 "--port", str(http_port), "--distributed-port", str(distributed_port),
-                "--tensor-parallel-size", str(len(node.gpus))]
+                "--tensor-parallel-size", str(max(1, len(node.gpus)))]
         for key, value in profile.engine.model_dump().items():
+            if (key == "scheduler_policy" and value == "fcfs") or (not cpu and key in ("device", "cpu_kv_blocks")):
+                continue  # Preserve the default worker command for older profiles.
             if isinstance(value, bool):
                 if value:
                     argv.append("--" + key.replace("_", "-"))
@@ -88,17 +105,7 @@ def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
                                   argv, {"CUDA_VISIBLE_DEVICES": ",".join(map(str, node.gpus))},
                                   profile.runtime.workdir, http_port, distributed_port, kv_port,
                                   node.gpus, instance_id))
-    argv = [profile.router.executable, "--host", "0.0.0.0", "--port", str(profile.router.port),
-            "--policy", profile.router.policy, "--health-check-endpoint", "/ready", "--disable-retries",
-            "--request-timeout-secs", str(profile.timeouts.request_seconds),
-            "--worker-startup-timeout-secs", str(profile.timeouts.startup_seconds)]
-    if config.mode == "colocated":
-        argv += ["--worker-urls", *[worker.url for worker in workers]]
-    else:
-        argv += ["--vllm-pd-disaggregation", "--kv-connector", "nixl"]
-        # --prefill / --decode are repeatable in the upstream launcher contract.
-        for worker in workers:
-            argv += ["--" + worker.role, worker.url]
+    argv = router_adapter.argv(profile, workers)
     router = LaunchSpec("router", "router", config.router.ip, config.router.advertise_ip or config.router.ip,
                         argv, {}, profile.runtime.workdir, profile.router.port, None, None, [], cluster_id + "-router")
     unresolved = []
@@ -107,6 +114,25 @@ def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
     if config.mode == "disaggregated" and profile.kv.expected_version.startswith("<"):
         unresolved.append("pin kv.expected_version after the NIXL device spike before nano-xpu serve -f")
     return LaunchPlan(config.name, config.mode, config_hash, cluster_id, workers, router, profile, unresolved)
+
+
+class LaunchPlanner:
+    def __init__(self, router_adapter):
+        self.router_adapter = router_adapter
+
+    def build(self, config, profile):
+        return _build_plan(config, profile, self.router_adapter)
+
+
+def plan(config: ClusterConfig, profile: RuntimeProfile) -> LaunchPlan:
+    composition = bind_registered(planning_plan(config.mode), {
+        **topology_factories(config.mode),
+        "launch_planner": lambda deps: Bound(LaunchPlanner(deps["router.adapter@1"])),
+    }).start()
+    try:
+        return composition.get("control.plan@1").build(config, profile)
+    finally:
+        composition.close()
 
 
 def plan_file(path) -> LaunchPlan:

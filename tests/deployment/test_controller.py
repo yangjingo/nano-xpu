@@ -45,6 +45,8 @@ class ControlFixture:
             record = self.records.get(role_id)
             if record is None:
                 return {"phase": "ABSENT"}
+            if record["owner"] != payload["owner"] and record["phase"] == "STOPPED":
+                return {"phase": "ABSENT"}
             assert record["owner"] == payload["owner"]
             record["phase"] = "STOPPED"
             return record
@@ -195,3 +197,26 @@ def test_restart_generations_change(tmp_path):
     controller.up()
     assert all(fixture.records[key]["generation"] != generation for key, generation in first.items())
     controller.down()
+
+
+def test_control_atom_plan_owns_ledger_and_binds_injected_transports(tmp_path):
+    controller, fixture = setup_controller(tmp_path)
+    try:
+        assert controller.control_atoms.get("control.rpc@1") is fixture
+        assert controller.control_atoms.get("control.ledger@1") is controller.ledger
+        assert controller.control_atoms.get("control.http@1").client is controller.http
+        assert {a["status"] for a in controller.runtime_snapshot()["atoms"]} == {"ACTIVE"}
+        assert controller.up()["ready"]
+        assert controller.down()["phase"] == "STOPPED"
+    finally:
+        controller.close()
+    assert controller.control_atoms.closed and not controller.http.is_closed
+    controller.http.close()
+
+
+def test_required_worker_package_is_checked_before_any_role_starts(tmp_path):
+    controller, fixture = setup_controller(tmp_path)
+    controller.plan.profile.runtime.expected_packages["torch"] = "2.7.1+cpu"
+    with pytest.raises(DeploymentError, match="requires torch"):
+        controller.up()
+    assert not fixture.records and not controller.path.exists()
