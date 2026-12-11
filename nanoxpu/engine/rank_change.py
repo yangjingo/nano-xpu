@@ -40,18 +40,25 @@ def _receive_control(connection, txid, base, target, base_epoch, target_epoch,
             if not (isinstance(message, tuple) and len(message) >= 3
                     and message[0] == txid and message[1] == "decision"):
                 raise ChangeUncertain("coordinator did not answer QueryDecision")
-            decision = message[2]
-            if decision == "pending":
+            decision, identity, query_base, query_target = message[2:]
+            if decision == "unknown":
+                raise ChangeUncertain("coordinator decision is unknown; keep rank fenced")
+            if (query_base, query_target) != (base_epoch, target_epoch):
+                raise ChangeUncertain("QueryDecision epoch does not match transaction")
+            if decision == "pending" and identity == base:
                 deadline = monotonic() + timeout
                 continue
-            if decision == "commit" and awaiting_decision:
-                return (txid, "commit", target, target_epoch)
-            if decision == "abort" and awaiting_decision:
-                return (txid, "abort", base, base_epoch)
-            if decision in ("commit", "abort"):
+            if decision == "commit" and identity == target:
+                if awaiting_decision:
+                    return (txid, "commit", target, target_epoch)
                 deadline = monotonic() + timeout
                 continue
-            raise ChangeUncertain("coordinator decision is unknown; keep rank fenced")
+            if decision == "abort" and identity == base:
+                if awaiting_decision:
+                    return (txid, "abort", base, base_epoch)
+                deadline = monotonic() + timeout
+                continue
+            raise ChangeUncertain("QueryDecision identity or state is inconsistent")
         if message in ((txid, "heartbeat", base_epoch), (txid, "heartbeat", target_epoch)):
             deadline = monotonic() + timeout
             continue
@@ -147,7 +154,10 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
                 return
             if (isinstance(message, tuple) and len(message) == 3
                     and message[0] == txid and message[1] == "query_decision"):
-                state = journal.query_decision(txid) if journal is not None else {"decision": "unknown"}
+                try:
+                    state = journal.query_decision(txid) if journal is not None else {"decision": "unknown"}
+                except Exception:
+                    state = {"decision": "unknown"}
                 send_to(index, (txid, "decision", state["decision"], state.get("identity"),
                                 state.get("base_epoch"), state.get("target_epoch")))
             else:
