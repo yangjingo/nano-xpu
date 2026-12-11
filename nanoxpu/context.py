@@ -410,7 +410,9 @@ class UnitContext:
         self.flags = flags if flags is not None else RuntimeFlags()
         self.phase, self.plan_id = "startup", None
         if self.store is not None and self.effects is not None:
-            self.effects.defer(lambda: self.store.forget_instance(self.unit_id, self.instance))
+            def forget_config():
+                self.store.forget_instance(self.unit_id, self.instance)
+            self.effects.defer(forget_config)
 
     def activate(self):
         self.phase, self.plan_id = "runtime", None
