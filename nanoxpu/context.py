@@ -161,11 +161,10 @@ class ConfigStore:
             changed[key] = value
             if decl.binding == "live":
                 registered = self.hooks.get(key, {})
-                if registered:
-                    hooks.extend((key, reader, instance, fn)
-                                 for (reader, instance), fn in registered.items())
-                else:
-                    reload_units.update(decl.readers)
+                hooks.extend((key, reader, instance, fn)
+                             for (reader, instance), fn in registered.items())
+                hook_readers = {reader for reader, _ in registered}
+                reload_units.update(set(decl.readers) - hook_readers)
             elif decl.binding == "plan":
                 plans = {pid for pid, reads in self.plan_reads.items() if any(r.key == key for r in reads)}
                 rebuild_plans.update(plans or decl.readers)
@@ -201,6 +200,8 @@ class ConfigStore:
                     undo_actions = result
                 elif result is not True:
                     raise ContextError("config action plan rejected")
+                if candidate.hooks and not callable(result):
+                    raise ContextError("mixed config actions and hooks require an action rollback")
             for key, reader, instance, handler in candidate.hooks:
                 handler(candidate.changes[key])
                 called.append((key, reader, instance, handler))

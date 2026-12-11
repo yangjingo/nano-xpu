@@ -227,7 +227,10 @@ class Bindings:
         self._owned = []
         self._values = {}
         self._contexts = {}
-        self.config_store, self.flags, self.resources = config_store, flags, resources
+        from nanoxpu.context import RuntimeFlags, ResourceLeases
+        self.config_store = config_store
+        self.flags = flags if flags is not None else RuntimeFlags()
+        self.resources = resources if resources is not None else ResourceLeases()
         self.ready = False
         self.closed = False
         self.factories = MappingProxyType(dict(factories))

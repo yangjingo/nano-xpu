@@ -402,6 +402,9 @@ class ModelRunner:
         result["process"] = process_stamp()
         result["generation"] = self.config.engine_generation
         result["change_failed"] = self.change_failed
+        result["config_epoch"] = self.context_store.epoch
+        result["config_reads"] = {atom.id: self.context_store.audit_reader(atom.id)
+                                  for atom in self.platform_atoms.plan.atoms}
         return result
 
     def exit(self):

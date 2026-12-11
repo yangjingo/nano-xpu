@@ -100,3 +100,18 @@ def test_flags_capture_values_and_resources_release_in_reverse():
     release()
     release()
     assert value.closed
+
+
+def test_all_units_share_one_runtime_flag_namespace():
+    state = Atom("state", "state", "state", ("state@1",), owner="test")
+    logic = Atom("logic", "logic", "logic", ("logic@1",), ("state@1",))
+    plan = resolve((state, logic))
+    def bind_state(deps):
+        deps.context.flags.set("dispatch_mode", "cpu")
+        return Bound("state")
+    def bind_logic(deps):
+        assert deps.context.flags.get("dispatch_mode") == "cpu"
+        return Bound("logic")
+    runtime = Bindings(plan, {"state": bind_state, "logic": bind_logic}).start()
+    assert runtime.flags.snapshot()["dispatch_mode"] == "cpu"
+    runtime.close()
