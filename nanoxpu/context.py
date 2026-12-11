@@ -1,0 +1,429 @@
+"""Process-local Unit Context: config bindings, flags, leases and read provenance."""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from hashlib import sha256
+import json
+from math import isfinite
+from threading import get_ident
+from types import MappingProxyType
+from typing import Any, Literal
+from uuid import uuid4
+
+Binding = Literal["live", "plan", "startup"]
+Phase = Literal["runtime", "plan_build", "startup"]
+
+
+class ContextError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class ConfigDecl:
+    key: str
+    owner: str
+    value_type: type
+    default: Any
+    binding: Binding
+    readers: tuple[str, ...]
+    validator: Callable[[Any], bool] | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self):
+        if not self.key or not self.owner or self.binding not in ("live", "plan", "startup"):
+            raise ValueError("invalid config declaration")
+        if not self.readers or len(set(self.readers)) != len(self.readers):
+            raise ValueError("config readers must be nonempty and unique")
+        if not self.valid(self.default):
+            raise TypeError(f"invalid default for {self.key}")
+
+    def valid(self, value):
+        return (type(value) is self.value_type and
+                (not isinstance(value, float) or isfinite(value)) and
+                (self.validator is None or self.validator(value)))
+
+
+@dataclass(frozen=True)
+class ConfigRead:
+    key: str
+    reader: str
+    instance: str
+    phase: Phase
+    value_hash: str
+    plan_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ConfigCandidate:
+    token: str
+    store: str
+    epoch: int
+    changes: Mapping[str, Any]
+    reload_units: tuple[str, ...]
+    rebuild_plans: tuple[str, ...]
+    startup_units: tuple[str, ...]
+    hooks: tuple[tuple[str, str, str, Callable[[Any], None]], ...]
+
+
+@dataclass(frozen=True)
+class ConfigCommit:
+    epoch: int
+    changed: Mapping[str, Any]
+    hooks_called: tuple[tuple[str, str], ...]
+    reload_units: tuple[str, ...]
+    rebuild_plans: tuple[str, ...]
+    startup_units: tuple[str, ...]
+
+
+def _hash(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()[:16]
+
+
+class ConfigStore:
+    """Strict declarations and per-instance read records; changes commit at a safe point."""
+    def __init__(self, declarations, values=None):
+        self.owner = get_ident()
+        self.instance = uuid4().hex
+        self.epoch = 0
+        self.declarations = {d.key: d for d in declarations}
+        if len(self.declarations) != len(tuple(declarations)):
+            raise ValueError("duplicate config key")
+        values = {} if values is None else dict(values)
+        if set(values) - self.declarations.keys():
+            raise ValueError("values contain undeclared config keys")
+        self.values = {k: values.get(k, d.default) for k, d in self.declarations.items()}
+        for k, v in self.values.items():
+            if not self.declarations[k].valid(v):
+                raise TypeError(f"invalid initial value for {k}")
+        self.runtime_reads, self.startup_reads, self.plan_reads = {}, {}, {}
+        self.hooks, self.staged = {}, {}
+        self.failed = False
+
+    def _check(self):
+        if get_ident() != self.owner:
+            raise ContextError("config store belongs to its owner thread")
+        if self.failed:
+            raise ContextError("config store is poisoned; restart required")
+
+    def read(self, key, *, reader, instance, phase="runtime", plan_id=None):
+        self._check()
+        decl = self.declarations.get(key)
+        if decl is None or reader not in decl.readers:
+            raise KeyError(f"{reader} is not declared to read {key}")
+        if phase not in ("runtime", "plan_build", "startup") or (phase == "plan_build" and not plan_id):
+            raise ValueError("invalid config read phase")
+        value = self.values[key]
+        record = ConfigRead(key, reader, instance, phase, _hash(value), plan_id)
+        identity = (key, reader, instance)
+        if phase == "runtime":
+            self.runtime_reads.setdefault(identity, record)
+        elif phase == "startup":
+            self.startup_reads.setdefault(identity, record)
+        else:
+            self.plan_reads.setdefault(plan_id, []).append(record)
+        _report(ValueDep("config", key, value, lambda: self.values[key]))
+        return value
+
+    def on_config(self, key, *, reader, instance, handler):
+        self._check()
+        decl = self.declarations.get(key)
+        if decl is None or reader not in decl.readers or decl.binding != "live" or not callable(handler):
+            raise ValueError("config hook requires a declared reader and live key")
+        hooks = self.hooks.setdefault(key, {})
+        identity = (reader, instance)
+        if identity in hooks:
+            raise ValueError("duplicate config hook")
+        hooks[identity] = handler
+
+        def unregister():
+            current = self.hooks.get(key, {})
+            current.pop(identity, None)
+            if not current:
+                self.hooks.pop(key, None)
+        return unregister
+
+    def stage(self, changes, *, base_epoch):
+        self._check()
+        if type(base_epoch) is not int or base_epoch != self.epoch:
+            raise ValueError("stale config epoch")
+        if not isinstance(changes, Mapping) or not changes:
+            raise ValueError("config changes must be a nonempty mapping")
+        changed, reload_units, rebuild_plans, startup_units, hooks = {}, set(), set(), set(), []
+        for key, value in changes.items():
+            decl = self.declarations.get(key)
+            if decl is None or not decl.valid(value):
+                raise ValueError(f"undeclared or invalid config value: {key}")
+            if value == self.values[key]:
+                continue
+            changed[key] = value
+            if decl.binding == "live":
+                registered = self.hooks.get(key, {})
+                if registered:
+                    hooks.extend((key, reader, instance, fn)
+                                 for (reader, instance), fn in registered.items())
+                else:
+                    reload_units.update(decl.readers)
+            elif decl.binding == "plan":
+                plans = {pid for pid, reads in self.plan_reads.items() if any(r.key == key for r in reads)}
+                rebuild_plans.update(plans or decl.readers)
+            else:
+                startup_units.update(decl.readers)
+        token = uuid4().hex
+        candidate = ConfigCandidate(token, self.instance, self.epoch, MappingProxyType(changed),
+            tuple(sorted(reload_units)), tuple(sorted(rebuild_plans)), tuple(sorted(startup_units)), tuple(hooks))
+        self.staged[token] = candidate
+        return candidate
+
+    def abort(self, candidate):
+        self._check()
+        self.staged.pop(candidate.token, None)
+
+    def commit(self, candidate, *, apply=None):
+        self._check()
+        if (candidate.store != self.instance or self.staged.get(candidate.token) is not candidate
+                or candidate.epoch != self.epoch):
+            raise ValueError("stale or foreign config candidate")
+        del self.staged[candidate.token]
+        if not candidate.changes:
+            return ConfigCommit(self.epoch, MappingProxyType({}), (), (), (), ())
+        actions = candidate.reload_units or candidate.rebuild_plans or candidate.startup_units
+        if actions and apply is None:
+            raise ContextError("config change requires Unit/plan actions")
+        undo_actions, called = None, []
+        old = {k: self.values[k] for k in candidate.changes}
+        try:
+            if actions:
+                result = apply(candidate)
+                if callable(result):
+                    undo_actions = result
+                elif result is not True:
+                    raise ContextError("config action plan rejected")
+            for key, reader, instance, handler in candidate.hooks:
+                handler(candidate.changes[key])
+                called.append((key, reader, instance, handler))
+        except BaseException:
+            failures = []
+            for key, reader, instance, handler in reversed(called):
+                try:
+                    handler(old[key])
+                except BaseException as exc:
+                    failures.append(exc)
+            if undo_actions:
+                try:
+                    undo_actions()
+                except BaseException as exc:
+                    failures.append(exc)
+            if failures:
+                self.failed = True
+                raise ContextError("config rollback failed; restart required") from failures[0]
+            raise
+        self.values.update(candidate.changes)
+        self.epoch += 1
+        return ConfigCommit(self.epoch, candidate.changes,
+            tuple((k, r) for k, r, _, _ in called), candidate.reload_units,
+            candidate.rebuild_plans, candidate.startup_units)
+
+    def inspect(self):
+        self._check()
+        return {"epoch": self.epoch, "bindings": {
+            k: {"owner": d.owner, "mode": d.binding, "readers": d.readers, "value": self.values[k]}
+            for k, d in sorted(self.declarations.items())}}
+
+    def audit_reader(self, reader):
+        self._check()
+        declared = {k for k, d in self.declarations.items() if reader in d.readers}
+        observed = {r.key for r in (*self.runtime_reads.values(), *self.startup_reads.values()) if r.reader == reader}
+        observed.update(r.key for rs in self.plan_reads.values() for r in rs if r.reader == reader)
+        return {"reader": reader, "unused": sorted(declared - observed), "observed": sorted(observed)}
+
+
+@dataclass(frozen=True)
+class ValueDep:
+    source: str
+    name: str
+    value: Any
+    current: Callable[[], Any] | None = None
+
+
+_observers: ContextVar[tuple[Callable[[ValueDep], None], ...]] = ContextVar("nano_value_observers", default=())
+
+
+@contextmanager
+def observe_values(observer):
+    token = _observers.set((*_observers.get(), observer))
+    try:
+        yield
+    finally:
+        _observers.reset(token)
+
+
+def _report(dep):
+    for observer in _observers.get():
+        observer(dep)
+
+
+class RuntimeFlags:
+    def __init__(self):
+        self.owner = get_ident()
+        self.values = {}
+
+    def _check(self):
+        if get_ident() != self.owner:
+            raise ContextError("runtime flags belong to their owner thread")
+
+    def get(self, key, default=None):
+        self._check()
+        value = self.values.get(key, default)
+        _report(ValueDep("flag", key, value, lambda: self.values.get(key, default)))
+        return value
+
+    def set(self, key, value):
+        self._check()
+        if not isinstance(key, str) or not key:
+            raise ValueError("flag key must be nonempty")
+        self.values[key] = value
+
+    def snapshot(self):
+        self._check()
+        return MappingProxyType(dict(self.values))
+
+    def restore(self, values):
+        self._check()
+        self.values = dict(values)
+
+
+class ResourceLeases:
+    def __init__(self, stream_factory=None):
+        self.owner = get_ident()
+        self.stream_factory = stream_factory
+        self.streams, self.buffers = {}, {}
+
+    def _check(self):
+        if get_ident() != self.owner:
+            raise ContextError("resource leases belong to their owner thread")
+
+    def lease_stream(self, owner, name, device=0):
+        self._check()
+        if self.stream_factory is None:
+            raise ContextError("stream provider unavailable")
+        key = (name, device)
+        lease = self.streams.get(key)
+        if lease is None:
+            lease = self.streams[key] = {"value": self.stream_factory(device), "holders": set()}
+        if owner in lease["holders"]:
+            raise ValueError("duplicate stream lease")
+        lease["holders"].add(owner)
+        def release():
+            self._check()
+            current = self.streams.get(key)
+            if current is None or owner not in current["holders"]:
+                return
+            if len(current["holders"]) == 1:
+                close = getattr(current["value"], "close", None)
+                if callable(close):
+                    close()
+                del self.streams[key]
+            else:
+                current["holders"].remove(owner)
+        return lease["value"], release
+
+    def lease_buffer(self, owner, name, factory):
+        self._check()
+        key = (owner, name)
+        if key in self.buffers:
+            raise ValueError("duplicate buffer lease")
+        self.buffers[key] = factory()
+        def release():
+            self._check()
+            value = self.buffers[key]
+            close = getattr(value, "close", None)
+            if callable(close):
+                close()
+            del self.buffers[key]
+        return self.buffers[key], release
+
+    def held_by(self, owner):
+        self._check()
+        return sorted([f"stream:{n}@{d}" for (n, d), x in self.streams.items() if owner in x["holders"]] +
+                      [f"buffer:{n}" for (o, n) in self.buffers if o == owner])
+
+
+class UnitContext:
+    def __init__(self, unit_id, instance, dependencies, *, config_store=None, flags=None, resources=None, effects=None):
+        self.unit_id, self.instance = unit_id, instance
+        self.dependencies = MappingProxyType(dict(dependencies))
+        self.effects, self.store, self.resources = effects, config_store, resources
+        self.flags = flags if flags is not None else RuntimeFlags()
+        self.phase, self.plan_id = "startup", None
+
+    def activate(self):
+        self.phase, self.plan_id = "runtime", None
+
+    def config(self, key):
+        if self.store is None:
+            raise ContextError("config store unavailable")
+        return self.store.read(key, reader=self.unit_id, instance=self.instance,
+                               phase=self.phase, plan_id=self.plan_id)
+
+    def on_config(self, key, handler):
+        if self.store is None:
+            raise ContextError("config store unavailable")
+        undo = self.store.on_config(key, reader=self.unit_id, instance=self.instance, handler=handler)
+        self.effects.defer(undo)
+
+    @contextmanager
+    def plan_scope(self, plan_id):
+        previous = self.phase, self.plan_id
+        self.phase, self.plan_id = "plan_build", plan_id
+        try:
+            yield
+        finally:
+            self.phase, self.plan_id = previous
+
+    def use(self, contract):
+        return self.dependencies[contract]
+
+    def get(self, contract, default=None):
+        return self.dependencies.get(contract, default)
+
+    def effect(self, setup):
+        self.effects.effect(setup)
+
+    def register(self, registry, item):
+        def setup():
+            undo = registry.register(item)
+            if not callable(undo):
+                raise TypeError("registry must return an undo function")
+            return undo
+        self.effects.effect(setup)
+
+    def lease_stream(self, name, device=0):
+        if self.resources is None:
+            raise ContextError("resource leases unavailable")
+        value, undo = self.resources.lease_stream(self.instance, name, device)
+        self.effects.defer(undo)
+        return value
+
+    def lease_buffer(self, name, factory):
+        if self.resources is None:
+            raise ContextError("resource leases unavailable")
+        value, undo = self.resources.lease_buffer(self.instance, name, factory)
+        self.effects.defer(undo)
+        return value
+
+
+class UnitDependencies(Mapping):
+    def __init__(self, values, context):
+        self._values = MappingProxyType(dict(values))
+        self.context = context
+
+    def __getitem__(self, key):
+        return self._values[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
