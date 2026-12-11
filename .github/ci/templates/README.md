@@ -7,9 +7,9 @@
 | Backend | Runner | Image |
 |---|---|---|
 | NVIDIA RTX 5090 | Linux X64 + `nvidia` | `vllm/vllm-openai:v0.34.0` |
-| Ascend 910B | Linux ARM64 + `ascend` | `quay.io/ascend/vllm-ascend:v0.30.0.post2` |
+| Ascend 910B | Linux ARM64 + `ascend` | `quay.io/ascend/vllm-ascend:v0.30.0rc2` |
 
-Ascend 使用 0.30 系列官方 A2 Ubuntu 镜像的 post2 版本（[安装指南](https://docs.vllm.ai/projects/ascend/en/v0.30.0/getting_started/installation.html)）；NVIDIA 使用 [v0.34.0 官方镜像](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)。尚未核对宿主机驱动、预装镜像及 digest，首次启动前确认兼容性。后续正式固定镜像 digest。已缓存镜像直接复用，缺失时拉取；每次记录实际镜像 ID/digest 和框架版本。
+当前 Ascend 服务器提供的镜像为 `quay.io/ascend/vllm-ascend:v0.30.0rc2`，本轮模板按该实际镜像标签配置；它属于 rc 版本，需在 910B 真机上验证与宿主机 CANN、驱动及运行时的兼容性。NVIDIA 使用 [v0.34.0 官方镜像](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)。后续固定镜像 digest；每次记录实际镜像 ID/digest 和框架版本。
 
 ## 验收
 

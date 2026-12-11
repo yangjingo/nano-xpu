@@ -20,7 +20,7 @@ defaults:
 
 env:
   GPU_IMAGE: vllm/vllm-openai:v0.34.0
-  NPU_IMAGE: quay.io/ascend/vllm-ascend:v0.30.0.post2
+  NPU_IMAGE: quay.io/ascend/vllm-ascend:v0.30.0rc2
   # Reserved for the next phase; this template does not load a model.
   MODEL_ID: Qwen/Qwen3-0.6B
 
