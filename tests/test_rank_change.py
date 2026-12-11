@@ -118,6 +118,55 @@ def test_coordinator_keepalive_extends_prepared_rank_lease():
         parent.close()
 
 
+def peer_epoch_mismatch(conn):
+    runtime, old, new, _ = build()
+    runtime.epoch = 1
+    txid, timeout, base_epoch = conn.recv()
+    def apply(barrier):
+        return runtime.apply(new, base_identity=old.identity, base_epoch=base_epoch,
+                             replacements={"logic": lambda _: Bound("new")},
+                             quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
+    with pytest.raises(ChangeUncertain):
+        participate(conn, txid, old.identity, new.identity, apply,
+                    lambda identity: runtime.ready and runtime.plan.identity == identity,
+                    timeout, base_epoch=base_epoch, current_epoch=lambda: runtime.epoch)
+    runtime.close()
+    conn.close()
+
+
+def test_rank_epoch_divergence_fails_group_closed_before_commit():
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=peer_epoch_mismatch, args=(child,))
+    process.start()
+    child.close()
+    runtime, old, new, _ = build()
+
+    def apply(barrier):
+        return runtime.apply(new, base_identity=old.identity, base_epoch=0,
+                             replacements={"logic": lambda _: Bound("new")},
+                             quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
+
+    try:
+        with pytest.raises(ChangeUncertain, match="restart group|rollback uncertain"):
+            coordinate([parent], base=old.identity, target=new.identity, base_epoch=0,
+                       current_epoch=lambda: runtime.epoch,
+                       dispatch=lambda tx, timeout, epoch: parent.send((tx, timeout, epoch)),
+                       apply=apply, healthy=lambda identity: runtime.ready and runtime.plan.identity == identity,
+                       timeout=1)
+        assert runtime.epoch == 0
+        assert runtime.plan.identity == old.identity
+        assert runtime.get("logic@1") == "old"
+        process.join(5)
+        assert process.exitcode == 0
+    finally:
+        runtime.close()
+        if process.is_alive():
+            process.kill()
+            process.join(5)
+        parent.close()
+
+
 def test_stale_coordinator_epoch_rejects_before_dispatch():
     runtime, old, new, _ = build()
     dispatched = []
