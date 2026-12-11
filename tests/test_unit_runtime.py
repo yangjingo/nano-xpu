@@ -14,6 +14,7 @@ def test_pending_units_activate_when_missing_provider_arrives():
     assert runtime.register(provider, lambda _: Bound("provider", lambda: events.append("provider"))) == "ACTIVE"
     assert runtime.snapshot()["states"] == {"consumer": "ACTIVE", "provider": "ACTIVE"}
     ref = runtime.reference("consumer@1")
+    provider_ref = runtime.reference("provider@1")
     assert ref.get() == ("consumer", "provider")
     runtime.close()
     assert events == ["provider"]
@@ -32,6 +33,8 @@ def test_provider_removal_unloads_dependents_then_reactivates_them_on_reprovide(
     assert runtime.states["consumer"] == "PENDING"
     with pytest.raises(RuntimeError, match="stale Unit service"):
         stale.get()
+    with pytest.raises(RuntimeError, match="stale Unit service"):
+        provider_ref.get()
     runtime.register(provider, lambda _: Bound("v2"))
     assert runtime.use("consumer@1") == "v2"
     runtime.close()

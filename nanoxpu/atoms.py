@@ -265,7 +265,8 @@ class Bindings:
         self._dependency_instances[atom.id] = captured
         effects = EffectScope()
         context = UnitContext(atom.id, instance_id, deps_values, config_store=self.config_store,
-                              flags=self.flags, resources=self.resources, effects=effects)
+                              flags=self.flags, resources=self.resources, effects=effects,
+                              reference_factory=self.reference)
         self._contexts[atom.id] = context
         # Own the effect scope before executing factory code. If construction
         # raises after registering callbacks/leases, close() still sees them.

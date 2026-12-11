@@ -367,10 +367,11 @@ class ResourceLeases:
 
 
 class UnitContext:
-    def __init__(self, unit_id, instance, dependencies, *, config_store=None, flags=None, resources=None, effects=None):
+    def __init__(self, unit_id, instance, dependencies, *, config_store=None, flags=None, resources=None, effects=None, reference_factory=None):
         self.unit_id, self.instance = unit_id, instance
         self.dependencies = MappingProxyType(dict(dependencies))
         self.effects, self.store, self.resources = effects, config_store, resources
+        self.reference_factory = reference_factory
         self.flags = flags if flags is not None else RuntimeFlags()
         self.phase, self.plan_id = "startup", None
 
@@ -400,6 +401,11 @@ class UnitContext:
 
     def use(self, contract):
         return self.dependencies[contract]
+
+    def reference(self, contract):
+        if contract not in self.dependencies or self.reference_factory is None:
+            raise KeyError(f"no reference factory for declared dependency {contract}")
+        return self.reference_factory(contract)
 
     def get(self, contract, default=None):
         return self.dependencies.get(contract, default)

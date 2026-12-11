@@ -73,7 +73,8 @@ class UnitRuntime:
         deps = {contract: self.services[contract] for contract in atom.requires}
         effects = EffectScope()
         context = UnitContext(atom.id, instance, deps, config_store=self.config_store,
-                              flags=self.flags, resources=self.resources, effects=effects)
+                              flags=self.flags, resources=self.resources, effects=effects,
+                              reference_factory=self.reference)
         self.instances[unit_id] = instance
         self.contexts[unit_id] = context
         self.states[unit_id] = "LOADING"

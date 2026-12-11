@@ -62,6 +62,7 @@ def test_context_factory_exposes_only_declared_dependencies_and_unwinds_effects(
         deps.context.on_config("limit", values.append)
         deps.context.effect(lambda: (released.append("effect"), lambda: released.append("undo"))[1])
         assert deps.context.use("state@1") == "state"
+        assert deps.context.reference("state@1").get() == "state"
         return Bound("logic")
     runtime = Bindings(plan, {"state": lambda _: Bound("state"), "logic": make},
                        config_store=store).start()
