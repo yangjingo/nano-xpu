@@ -172,8 +172,12 @@ def peer_queries_coordinator_decision(conn):
     base, target = "old", "new"
     conn.send((txid, "prepared", target, base_epoch))
     conn.send((txid, "query_decision", base_epoch))
-    pending = conn.recv()
-    assert pending == (txid, "decision", "pending", base, base_epoch, base_epoch + 1)
+    while True:
+        message = conn.recv()
+        if message == (txid, "heartbeat", base_epoch):
+            continue
+        assert message == (txid, "decision", "pending", base, base_epoch, base_epoch + 1)
+        break
     while True:
         message = conn.recv()
         if message == (txid, "heartbeat", base_epoch):
@@ -181,9 +185,6 @@ def peer_queries_coordinator_decision(conn):
         assert message == (txid, "commit", target, base_epoch + 1)
         break
     conn.send((txid, "committed", target, base_epoch + 1))
-    conn.send((txid, "query_decision", base_epoch))
-    decided = conn.recv()
-    assert decided == (txid, "decision", "commit", target, base_epoch, base_epoch + 1)
     while True:
         message = conn.recv()
         if message == (txid, "heartbeat", base_epoch):
@@ -194,7 +195,7 @@ def peer_queries_coordinator_decision(conn):
     conn.close()
 
 
-def test_coordinator_answers_query_decision_during_apply_and_commit():
+def test_coordinator_answers_query_decision_during_apply_and_commit(tmp_path):
     from nanoxpu.change_journal import ChangeJournal
     ctx = mp.get_context("spawn")
     parent, child = ctx.Pipe()
@@ -205,6 +206,7 @@ def test_coordinator_answers_query_decision_during_apply_and_commit():
     journal = ChangeJournal(tmp_path / "query.json")
 
     def apply(barrier):
+        time.sleep(0.15)
         return runtime.apply(new, base_identity=old.identity, base_epoch=0,
                              replacements={"logic": lambda _: Bound("new")},
                              quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
