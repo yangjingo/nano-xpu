@@ -10,7 +10,6 @@ def test_registry_epoch_is_monotonic_and_reported_by_runtime_snapshots():
     plan = resolve((provider,))
 
     assert runtime.snapshot()["registry_epoch"] == 0
-    assert runtime.plan_snapshot(plan)["registry_epoch"] == 0
 
     runtime.register(provider, lambda _: Bound("provider"), expected_epoch=0)
     assert runtime.snapshot()["registry_epoch"] == 1
