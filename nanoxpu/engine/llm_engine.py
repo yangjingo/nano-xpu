@@ -235,10 +235,11 @@ class LLMEngine:
             raise RuntimeError("worker change requires empty healthy host")
         if not isinstance(target, Plan):
             target = parse_manifest(target)
-        if base_epoch is not None:
-            epoch = self.model_runner.platform_atoms.epoch
-            if type(base_epoch) is not int or base_epoch != epoch:
-                raise ValueError("stale worker epoch")
+        epoch = self.model_runner.platform_atoms.epoch
+        if base_epoch is None:
+            base_epoch = epoch
+        if type(base_epoch) is not int or base_epoch != epoch:
+            raise ValueError("stale worker epoch")
         impact = self.model_runner.plan_change(target, base_identity)
         if impact.get("action") == "restart_group":
             raise ValueError("use prepare_worker_restart for this change")
@@ -259,7 +260,8 @@ class LLMEngine:
             # computed prefixes, including after a failed candidate.
             self.scheduler.block_manager.invalidate_idle_prefixes()
             return self.model_runner.apply_atoms(target, base_identity=base_identity,
-                                                 verify=verify, empty=self._empty_for_change, **options)
+                                                 verify=verify, empty=self._empty_for_change,
+                                                 base_epoch=base_epoch, **options)
         finally:
             self._applying = False
             if not self.apply_healthy():
