@@ -6,7 +6,7 @@ the same target identity and epoch. Uncertain outcomes fail-stop the whole group
 """
 from time import monotonic
 import math
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 from uuid import uuid4
 
 
@@ -145,7 +145,7 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
 
     def stop_heartbeat():
         heartbeat_stop.set()
-        if heartbeat_thread is not None and heartbeat_thread is not __import__("threading").current_thread():
+        if heartbeat_thread is not None and heartbeat_thread is not current_thread():
             heartbeat_thread.join(timeout=max(0.1, min(1.0, timeout)))
 
     def before_commit():

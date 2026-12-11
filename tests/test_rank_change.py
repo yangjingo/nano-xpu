@@ -1,5 +1,6 @@
 from dataclasses import replace
 import multiprocessing as mp
+import time
 
 import pytest
 
@@ -69,6 +70,44 @@ def test_real_spawn_rank_transaction_commit_or_abort(reject):
         expected = ("old" if reject else "new", True, base_epoch if reject else base_epoch + 1)
         assert parent.recv() == expected
         assert runtime.get("state@1") is state
+        process.join(5)
+        assert process.exitcode == 0
+    finally:
+        runtime.close()
+        if process.is_alive():
+            process.kill()
+            process.join(5)
+        parent.close()
+
+
+def test_coordinator_keepalive_extends_prepared_rank_lease():
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=peer_main, args=(child, False))
+    process.start()
+    child.close()
+    runtime, old, new, state = build()
+    base_epoch = runtime.epoch
+
+    def apply(barrier):
+        # Simulate a slow local candidate preparation while the peer is already Prepared.
+        time.sleep(0.2)
+        return runtime.apply(new, base_identity=old.identity, base_epoch=base_epoch,
+                             replacements={"logic": lambda _: Bound("new")},
+                             quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
+
+    try:
+        result = coordinate(
+            [parent], base=old.identity, target=new.identity, base_epoch=base_epoch,
+            current_epoch=lambda: runtime.epoch,
+            dispatch=lambda tx, timeout, epoch: parent.send((tx, timeout, epoch)),
+            apply=apply,
+            healthy=lambda identity: runtime.ready and runtime.plan.identity == identity,
+            timeout=0.05)
+        assert result["epoch"] == 1
+        assert runtime.epoch == 1
+        assert parent.poll(5)
+        assert parent.recv() == ("new", True, 1)
         process.join(5)
         assert process.exitcode == 0
     finally:
