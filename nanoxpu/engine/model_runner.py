@@ -25,7 +25,7 @@ from uuid import uuid4
 from nanoxpu.kv.storage import PagedKVPool
 from nanoxpu.engine.cuda_graph import CUDAGraphRunner
 
-from nanoxpu.config import Config
+from nanoxpu.config import Config, config_store
 from nanoxpu.engine.sequence import Sequence
 from nanoxpu.models.qwen3 import Qwen3ForCausalLM
 from nanoxpu.layers.sampler import Sampler
@@ -37,6 +37,7 @@ class ModelRunner:
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event], *, selected_plan=None, providers=(), change_conn=None, change_peers=()):
         self.config = config
+        self.context_store = config_store(config)
         hf_config = config.hf_config
         self.device = getattr(config, "device", "cuda")
         cpu = self.device == "cpu"
@@ -55,17 +56,22 @@ class ModelRunner:
                                     (rank != 0 and change_conn is None)):
             raise ValueError("TP ranks require private change acknowledgement channels")
 
-        def bind_platform(_):
+        def bind_platform(deps):
+            deps.context.config("distributed_port")
+            deps.context.config("tensor_parallel_size")
             platform = CUDAPlatform(torch, dist)
             return Bound(platform, platform.close, lambda: platform.start(config, rank))
 
         def bind_device(deps):
+            deps.context.config("device")
             return Bound(CUDADeviceOps(deps["platform.cuda.lifecycle@1"].torch))
 
         def bind_batch(deps):
-            return Bound(BatchBuilder(torch, deps["platform.device@1"], config.kvcache_block_size))
+            block_size = deps.context.config("kvcache_block_size")
+            return Bound(BatchBuilder(torch, deps["platform.device@1"], block_size))
 
         def bind_weights(deps):
+            model_path = deps.context.config("model")
             def create():
                 torch.set_default_dtype(torch.float32 if cpu else hf_config.dtype)
                 torch.set_default_device(self.device)
@@ -74,7 +80,7 @@ class ModelRunner:
                     return Qwen3ForCausalLM(hf_config, unbound, unbound, deps["collective.tp@1"])
                 return Qwen3ForCausalLM(hf_config, unbound, unbound)
             loader = (lambda model, path: load_model(model, path, strict=True)) if cpu else load_model
-            weights = ModelWeights(create, loader, config.model, deps["platform.device@1"].synchronize)
+            weights = ModelWeights(create, loader, model_path, deps["platform.device@1"].synchronize)
             return Bound(weights, weights.close, weights.start)
 
         def bind_model_exec(deps):
@@ -85,11 +91,16 @@ class ModelRunner:
             return Bound(executor, executor.close, executor.start)
 
         def bind_warmup(deps):
+            deps.context.config("max_num_batched_tokens")
+            deps.context.config("max_model_len")
             return Bound(WorkerWarmup(config, rank, deps["platform.device@1"], deps["exec.batch@1"],
                                       deps["model.exec@1"], deps["sample.tokens@1"], torch.inference_mode))
 
         def bind_kv(deps):
-            options = {"cpu_blocks": config.cpu_kv_blocks} if cpu else {}
+            deps.context.config("kvcache_block_size")
+            options = {"cpu_blocks": deps.context.config("cpu_kv_blocks")} if cpu else {}
+            if not cpu:
+                deps.context.config("gpu_memory_utilization")
             pool = PagedKVPool(torch, config, deps["model.weights@1"].model,
                                self.world_size, deps["platform.device@1"], fixed_blocks=self._change_capacity,
                                **options)
@@ -101,16 +112,20 @@ class ModelRunner:
             return Bound(pool, pool.close, start)
 
         def bind_graph(deps):
+            deps.context.config("enforce_eager")
             graph = CUDAGraphRunner(torch, deps["model.exec@1"].model, config, deps["platform.device@1"],
                                     check_capture=self.platform_atoms.capture_guard(CUDA_GRAPH.id))
             return Bound(graph, graph.close, graph.capture)
 
         def bind_step(deps):
+            deps.context.config("enforce_eager")
             return Bound(bind_step_executor(rank, deps["exec.batch@1"], deps["model.exec@1"],
                                             deps["sample.tokens@1"], torch.inference_mode,
                                             deps.get("exec.graph@1")))
 
         def bind_channel(deps):
+            deps.context.config("tensor_parallel_size")
+            deps.context.config("distributed_port")
             channel = TPChannel(config, rank, event, deps["collective.tp@1"].barrier)
             return Bound(channel, channel.close, channel.start)
 
@@ -144,7 +159,10 @@ class ModelRunner:
             from nanoxpu.vendor.torch_ops import EagerTorchPointwise
             for atom in (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA):
                 del factories[atom.id]
-            factories.update(cpu_device=lambda _: Bound(CPUDeviceOps()),
+            def bind_cpu_device(deps):
+                deps.context.config("device")
+                return Bound(CPUDeviceOps())
+            factories.update(cpu_device=bind_cpu_device,
                              cpu_gqa=lambda _: Bound(CPUAttentionOps()))
             factories[COLLECTIVE.id] = lambda _: Bound(LocalCollective())
             factories[POINTWISE.id] = lambda _: Bound(EagerTorchPointwise())
@@ -165,7 +183,8 @@ class ModelRunner:
                 if not allowed or expected != chosen.identity:
                     raise RuntimeError("durable change requires explicit recovery or matching selected plan")
         self.platform_atoms = bind_registered(self.default_plan, factories,
-                                             selected=selected_plan, alternatives=providers)
+                                             selected=selected_plan, alternatives=providers,
+                                             config_store=self.context_store)
         try:
             self.platform_atoms.start()
             if not cpu:

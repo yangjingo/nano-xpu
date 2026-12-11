@@ -33,7 +33,7 @@ def test_config_reads_binding_actions_and_instance_hooks():
         store.commit(startup)
     store.abort(startup)
     undo()
-    assert store.audit_reader("scheduler")["unused"] == ()
+    assert store.audit_reader("scheduler")["unused"] == []
 
 
 def test_config_hook_failure_rolls_back_prior_hooks_and_does_not_advance_epoch():
