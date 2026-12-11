@@ -59,8 +59,14 @@ class UnitRuntime:
         if self.closed:
             raise RuntimeError("UnitRuntime is closed")
 
-    def register(self, atom, factory):
+    def _check_epoch(self, expected_epoch):
+        if expected_epoch is not None and (
+                type(expected_epoch) is not int or expected_epoch != self.registry_epoch):
+            raise RuntimeError("stale Unit registry epoch")
+
+    def register(self, atom, factory, *, expected_epoch=None):
         self._check()
+        self._check_epoch(expected_epoch)
         if not isinstance(atom, Atom) or not callable(factory):
             raise TypeError("Unit registration requires an Atom and factory")
         if atom.id in self.specs:
@@ -134,8 +140,9 @@ class UnitRuntime:
                     self._load(unit_id)
                     progress = True
 
-    def retry_failed(self, unit_id):
+    def retry_failed(self, unit_id, *, expected_epoch=None):
         self._check()
+        self._check_epoch(expected_epoch)
         if self.states.get(unit_id) != "FAILED":
             raise ValueError("only FAILED Units can be retried")
         if unit_id in self.owned:
@@ -174,8 +181,9 @@ class UnitRuntime:
             self.load_order.remove(unit_id)
         self.states[unit_id] = "DISPOSED" if final else "PENDING"
 
-    def unregister(self, unit_id):
+    def unregister(self, unit_id, *, expected_epoch=None):
         self._check()
+        self._check_epoch(expected_epoch)
         if unit_id not in self.specs:
             raise KeyError(unit_id)
         self.registry_epoch += 1
