@@ -338,8 +338,8 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 
 - `Bindings.epoch` 是 generation-scoped 执行 Epoch。TP Prepare / Commit / Abort / Resume 消息携带 `base_epoch` 与 `target_epoch=base_epoch+1`；参与者在准备前校验 base，提交后校验 target。任一 rank Epoch 不一致时拒绝候选，无法确认回到共同 base 则整组 fail-stop。
 - `coordinate()` 在慢速本地候选执行期间向参与者发送 KeepAlive；参与者在等待 Commit / Abort / Resume 时续租。确认阶段使用独立超时，避免候选准备耗时耗尽后续确认窗口。
-- `ChangeJournal.query_decision(txid)` 返回 `unknown / pending / commit / abort` 及阶段、身份和 Epoch 元数据。当前是本地 Journal 查询接口，尚未实现跨进程 QueryDecision RPC 或协调者崩溃接管。
-- Frontend `_apply_engine_change()` 在 Engine Apply 前关闭 admission，忙时可拒绝或等待当前请求完成。当前没有按单元 drain 策略、强制中止或完整 `drain_outcomes` 记录。
+- `ChangeJournal.query_decision(txid)` 返回 `unknown / pending / commit / abort` 及阶段、身份和 Epoch 元数据。参与者可通过跨进程 QueryDecision RPC 查询；协调者崩溃接管尚未实现。
+- Frontend 和 Engine Apply 共用 colocated drain，支持拒绝、等待和受限协作强制中止；结果见下方 Drain 小节。按单元策略、持久化归档和跨机 drain 仍未实现。
 - 回归覆盖：`tests/test_rank_change.py`（提交 / 撤回、慢执行心跳、Epoch 分歧 fail-closed、Commit ACK 丢失）与 `tests/test_change_journal.py`（QueryDecision 状态及 Epoch 校验）。
 
 
@@ -350,7 +350,7 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 
 ### R5 Drain（colocated）
 
-受信 Engine/Frontend Apply 在关闭 admission 后共用 drain：默认拒绝忙请求，wait_seconds 等待自然完成，force 对支持 complete_abortable 的非流式请求在 owner-thread step 边界协作取消，经 abort_request 同步设备并释放 Scheduler/KV 状态后才返回。被变更中止的 HTTP 请求返回 503 / Retry-After / ended_by_change。成功 Apply 返回 drain_outcomes，service.last_drain 保留最近一次 drain 的内存结果。force 超时或调用中断 fail-stop；不直接取消 native executor future。不支持协作取消的 engine 及流式请求拒绝 force，仍可 wait/refuse。该切片不承诺跨机 Drain 或 GPU 故障恢复。
+受信 Engine/Frontend Apply 在关闭 admission 后共用 drain：默认拒绝忙请求，wait_seconds 等待自然完成，force 对支持 complete_abortable 的非流式请求在 owner-thread step 边界协作取消，经 abort_request 同步设备并释放 Scheduler/KV 状态后才返回。被变更中止的 HTTP 请求返回 503 / Retry-After / ended_by_change。成功 Apply 返回 drain_outcomes，service.last_drain 保留最近一次 drain 的内存结果。force 超时或调用中断 fail-stop；不直接取消 native executor future。不支持协作取消的非流式 engine 拒绝 force，仍可 wait/refuse。流式请求的支持范围见下文。该切片不承诺跨机 Drain 或 GPU 故障恢复。
 
 
 R5 流式 Force Drain 补充：单 rank colocated SSE producer 使用 event-loop 停止信号，在途 next() 不被取消；等待 owner-thread iterator.close 完成后才允许 Apply。慢客户端的未发送帧可以丢弃，已开始 SSE 返回 ended_by_change 终止错误帧（HTTP headers 已发送，不能改写为 503；未开始的普通 HTTP 错误使用 503）。不发送虚假的 [DONE]。Wait 超时不取消旧请求；Force 超时 fail-stop。测试包含阻塞 native step、无消费者 backpressure 与 timeout。
