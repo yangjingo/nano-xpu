@@ -2,6 +2,32 @@ import pytest
 from nanoxpu.change_journal import ChangeJournal
 
 
+def test_query_decision_exposes_durable_epoch_and_rejects_wrong_transaction(tmp_path):
+    journal = ChangeJournal(tmp_path / "change.json")
+    assert journal.query_decision("missing") is None
+    journal.begin("tx", "old", "new", generation="g1", base_epoch=4, target_epoch=5)
+    pending = journal.query_decision("tx")
+    assert pending == {
+        "txid": "tx", "phase": "pending", "decision": None,
+        "base": "old", "target": "new", "identity": "old",
+        "generation": "g1", "base_epoch": 4, "target_epoch": 5,
+    }
+    with pytest.raises(KeyError, match="not present"):
+        journal.query_decision("other")
+    with pytest.raises(ValueError, match="advance exactly once"):
+        journal.begin("bad", "old", "newer", base_epoch=4, target_epoch=6)
+
+    journal.decide("tx", "commit")
+    reopened = ChangeJournal(journal.path)
+    decided = reopened.query_decision("tx")
+    assert decided["decision"] == "commit"
+    assert decided["identity"] == "new"
+    with pytest.raises(RuntimeError, match="resume epoch"):
+        reopened.resumed("tx", "new", epoch=4)
+    reopened.resumed("tx", "new", epoch=5)
+    assert reopened.query_decision("tx")["phase"] == "resumed"
+
+
 def test_durable_commit_requires_restart_to_target(tmp_path):
     path = tmp_path / "change.json"
     journal = ChangeJournal(path)
