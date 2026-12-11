@@ -315,6 +315,13 @@ python -m tests.manual.real_cpu "$MODEL" --report real-cpu.json --reference-outp
 nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output trials
 ```
 
+也可固定调度参数，实测 Agent 提交的逻辑代码。以下命令比较内置 GQA、单页直接读取和连续页直接读取。
+
+```bash
+nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-trials \
+  --provider tests/manual/cpu_gqa_page_view.py --provider tests/manual/cpu_gqa_full_pages.py
+```
+
 `trials/trials.json` 保存每轮耗时与正确性；`selection.json` 引用首个冷验通过的候选。
 用 `LLM(..., track_trial=True).export_trial(path)` 归档运行中的候选后，也可单独运行
 `nano-xpu evolve verify-trial path/trial.json --model "$MODEL" --reference hf-reference.json --receipt cold.json`。

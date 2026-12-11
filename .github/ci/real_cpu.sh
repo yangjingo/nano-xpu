@@ -25,6 +25,19 @@ PYMODEL
 python -m tests.manual.real_cpu "$model" --report artifacts/real-cpu.json --reference-output artifacts/real-cpu-reference.json "$@"
 if ! "$serve"; then
   python -m nanoxpu evolve campaign "$model" --reference artifacts/real-cpu-reference.json --output artifacts/real-cpu-campaign
+  python -m nanoxpu evolve campaign "$model" --reference artifacts/real-cpu-reference.json --output artifacts/real-cpu-programs \
+    --provider tests/manual/cpu_gqa_page_view.py --provider tests/manual/cpu_gqa_full_pages.py
+  python - <<'PYRESULT'
+import json
+from pathlib import Path
+
+root = Path("artifacts/real-cpu-programs")
+trials = json.loads((root / "trials.json").read_text())
+assert len(trials) == 3 and all(row["correct"] for row in trials), trials
+winner = json.loads((root / "selection.json").read_text())["selected"]
+receipt = json.loads((root / winner / "cold.json").read_text())
+assert receipt["identity"] == winner and receipt["status"] == "cold_verified"
+PYRESULT
 fi
 if "$serve"; then
   NANO_XPU_REAL_CPU_MODEL="$model" NANO_XPU_REAL_CPU_REPORT=artifacts/real-cpu.json \

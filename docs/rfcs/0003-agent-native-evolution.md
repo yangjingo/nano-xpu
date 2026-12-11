@@ -516,7 +516,7 @@ startup 字段、通用配置钩子及任意 Provider 配置重绑定仍未覆�
 - **实验层**。在真实 LLM 上设置 `track_trial=True`，启动时记录源文件、依赖与锁文件、设备、模型及 tokenizer 指纹。`trial_record()` 绑定 Host/Scheduler/Worker 组合、有效配置和实际 KV 容量。变更日志关联基线与候选试验身份，调用方传 `base_trial` 可拒绝配置已经漂移的提案。`export_trial(directory)` 归档所选 Python Provider；独立进程从该归档重建，身份一致且每个 greedy token 与外部参考一致才写冷验收据。
 - **控制面**。单文件和包均在 stage 时检查显式跨组件导入、可见的模块状态、工厂直接读取的依赖和直接构造 Graph 的代码。声明和运行时依赖映射共同约束 Provider。Python 的动态分派尚不能通过这项检查获得全程序隔离证明。
 - **执行面**。Graph 声明模型执行的 by-value 和 KV 的 by-address 依赖，每次 replay 前核验实例、存储地址和分配代次。Planner 输出需要重载、重建或重启的操作。跨 rank 准备阶段核对实际完成步数、代号和 plan；保留既有 commit/resume 与失败冻结规则。两 rank 的单次、已暂停事务另有有界 TLA+ 模型；启用双轮屏障时遍历 46 个不同状态，去掉全员确认后能产生提前恢复的反例。模型未覆盖所有 Python 执行及 NCCL 故障。CPU 注入可验证拒绝路径，GPU 重录和 NCCL 恢复需要设备结果。
-- **优化回路**。`evolve campaign` 使用相同权重与独立 token 参考，枚举内置调度策略和并发上限。每组清除空闲前缀、热身一次，记录每轮耗时。按中位耗时依次冷验数值正确的候选，首个通过者写入选择记录。外部 Agent 可通过 CLI 提交及消费试验；此用例覆盖有界参数搜索，自主编写新 kernel 的长时间实验仍开放。
+- **优化回路**。`evolve campaign` 使用相同权重与独立 token 参考，枚举内置调度策略和并发上限。每组清除空闲前缀、热身一次，记录每轮耗时。按中位耗时依次冷验数值正确的候选，首个通过者写入选择记录。外部 Agent 可重复传 `--provider`，在固定配置下提交代码候选；每次提交前通过真实 Scheduler/Step 检查完整参考序列。CI 另比较两个采用不同 KV 读法的 CPU GQA 源码，长期自主 GPU kernel 实验仍开放。
 - **节点与设备**。沿用 SSH 快照物化、Cargo 锁定构建及部署恢复。部署 profile 可通过 `runtime.expected_packages` 指定 Worker 依赖版本，控制器在启动任何角色前比对每个节点实际解释器报告的包版本。真实多机原生环境一致性、任意 CUDA 扩展重载、collective 内原地迁移、任意可变 GPU 状态 refit 和故障恢复仍需实现或设备验收。CUDA 四项门禁的命令及通过条件见 [设备测试](../testing.md#cuda-rsi-验收顺序)。
 
 ## 5. 备选方案与取舍

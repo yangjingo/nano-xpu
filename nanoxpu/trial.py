@@ -137,6 +137,13 @@ def verify_trial(record_path, model, reference_path, receipt_path):
             result, = llm.generate([case["input_ids"]], params, use_tqdm=False)
             if result["token_ids"] != case["expected_ids"]:
                 raise ValueError("cold greedy token IDs differ from independent reference")
+        llm.scheduler.block_manager.invalidate_idle_prefixes()
+        prompts = [case["input_ids"] for case in cases]
+        params = [SamplingParams(temperature=0, max_tokens=len(case["expected_ids"])) for case in cases]
+        for _ in range(2):
+            outputs = llm.generate(prompts, params, use_tqdm=False)
+            if [result["token_ids"] for result in outputs] != [case["expected_ids"] for case in cases]:
+                raise ValueError("cold batch or repeated prefix differs from independent reference")
     finally:
         llm.exit()
     receipt = {"identity": record["identity"], "reference_sha256": reference_hash,

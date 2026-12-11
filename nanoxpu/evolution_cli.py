@@ -47,6 +47,8 @@ def main(argv=None):
     campaign.add_argument("model")
     campaign.add_argument("--reference", required=True)
     campaign.add_argument("--output", required=True)
+    campaign.add_argument("--provider", action="append", default=[], help="Trusted candidate file or package, repeatable")
+    campaign.add_argument("--atom", default="cpu_gqa", help="Worker logic slot for the candidate implementations")
     campaign.add_argument("--repeats", type=int, default=3)
     campaign.add_argument("--max-seqs", type=int, default=2)
     campaign.add_argument("--chunk", type=int, default=128)
@@ -81,7 +83,7 @@ def main(argv=None):
         elif args.action == "campaign":
             from nanoxpu.campaign import run_campaign
             result = run_campaign(args.model, args.reference, args.output, repeats=args.repeats,
-                                  max_seqs=args.max_seqs, chunk=args.chunk)
+                                  max_seqs=args.max_seqs, chunk=args.chunk, providers=args.provider, atom=args.atom)
         elif args.action == "verify-trial":
             from nanoxpu.trial import verify_trial
             result = verify_trial(args.record, args.model, args.reference, args.receipt)
