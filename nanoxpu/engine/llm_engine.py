@@ -64,6 +64,9 @@ class LLMEngine:
                 if selected.identity != expected:
                     raise ValueError("startup plan differs from durable change identity")
             worker_options = {"selected_plan": selected, "providers": providers}
+            if previous is not None:
+                key = "target_epoch" if restart_candidate or previous["decision"] == "commit" else "base_epoch"
+                worker_options["initial_epoch"] = previous.get(key) or 0
             if config.tensor_parallel_size > 1:
                 try:
                     pickle.dumps(worker_options)
@@ -149,16 +152,18 @@ class LLMEngine:
             if recovering:
                 identity = worker_options["selected_plan"].identity
                 reports = self.model_runner.inspect_group()
+                epoch = worker_options.get("initial_epoch", 0)
                 def verified():
                     if len(reports) != config.tensor_parallel_size or any(
                         report["rank"] != rank or not report["ready"] or
                         report["generation"] != config.engine_generation or
-                        report["plan_identity"] != identity for rank, report in enumerate(reports)
+                        report["plan_identity"] != identity or report.get("epoch") != epoch
+                        for rank, report in enumerate(reports)
                     ):
                         return False
                     return recovery_verify(self.model_runner, reports) is True
                 journal.accept_restart(identity=identity, generation=config.engine_generation,
-                                       verified=verified)
+                                       verified=verified, epoch=reports[0].get("epoch") if reports else None)
         except BaseException:
             # Retain original bounded child-process cleanup if runner startup
             # or a dependent close fails. Do not claim device state is fenced.
@@ -290,7 +295,8 @@ class LLMEngine:
         runner.change_journal.begin(txid, base_identity, target.identity,
             generation=runner.config.engine_generation,
             plans=(runner.platform_atoms.plan.public_dict(), target.public_dict()), mode="restart",
-            processes=[report["process"] for report in runner.inspect_group()])
+            processes=[report["process"] for report in runner.inspect_group()],
+            base_epoch=runner.platform_atoms.epoch, target_epoch=runner.platform_atoms.epoch + 1)
         self.exit()
         return {**impact, "transaction_id": txid, "base_identity": base_identity,
                 "target_identity": target.identity, "phase": "pending", "old_group_closed": True}

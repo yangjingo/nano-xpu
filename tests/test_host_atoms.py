@@ -120,20 +120,20 @@ def test_host_restart_acceptance_uses_durable_plan_and_real_constructor(tmp_path
     first_generation = new_identity()
     journal = ChangeJournal.for_instance(instance)
     journal.begin("restart", base.identity, target.identity, generation=first_generation,
-                  plans=(base.public_dict(), target.public_dict()), mode="restart")
+                  plans=(base.public_dict(), target.public_dict()), mode="restart", base_epoch=4, target_epoch=5)
     calls = []
 
     class Runner:
         def __init__(self, config, rank, events, **options):
             self.config, self.plan = config, options["selected_plan"]
-            self.platform_atoms = SimpleNamespace(ready=True, plan=self.plan)
+            self.platform_atoms = SimpleNamespace(ready=True, plan=self.plan, epoch=options["initial_epoch"])
             config.num_kvcache_blocks = 16
             calls.append(("start", self.plan.identity))
             for provider in options["providers"]:
                 assert provider.factory.verified_code() is not None
         def inspect_group(self):
             return [{"rank": 0, "generation": self.config.engine_generation,
-                     "plan_identity": self.plan.identity, "ready": True}]
+                     "plan_identity": self.plan.identity, "ready": True, "epoch": self.platform_atoms.epoch}]
         def call(self, name, *args):
             if name == "exit":
                 calls.append(("exit", self.plan.identity))
@@ -167,6 +167,7 @@ def test_host_restart_acceptance_uses_durable_plan_and_real_constructor(tmp_path
     try:
         assert journal.read()["phase"] == "resumed"
         assert journal.recovery_target() == target.identity
+        assert llm.model_runner.platform_atoms.epoch == 5
         llm.add_request("test", SamplingParams(max_tokens=1))
         assert llm.step()[0][0][1] == [42]
     finally:

@@ -25,6 +25,9 @@ def test_query_decision_exposes_durable_epoch_and_rejects_wrong_transaction(tmp_
         reopened.resumed("tx", "new")
     reopened.resumed("tx", "new", epoch=5)
     assert reopened.query_decision("tx")["phase"] == "resumed"
+    with pytest.raises(ValueError, match="base epoch"):
+        reopened.begin("stale", "new", "next", generation="g1", base_epoch=4, target_epoch=5)
+    reopened.begin("next", "new", "next", generation="g1", base_epoch=5, target_epoch=6)
 
 
 def test_epoch_aware_restart_acceptance_requires_matching_epoch(tmp_path, monkeypatch):

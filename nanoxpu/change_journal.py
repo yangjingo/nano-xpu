@@ -57,7 +57,7 @@ class ChangeJournal:
         if mode not in ("apply", "restart"):
             raise ValueError("unknown change mode")
         if base_epoch is not None:
-            if type(base_epoch) is not int or base_epoch < 0 or target_epoch != base_epoch + 1:
+            if type(base_epoch) is not int or type(target_epoch) is not int or base_epoch < 0 or target_epoch != base_epoch + 1:
                 raise ValueError("transaction epochs must advance exactly once")
         elif target_epoch is not None:
             raise ValueError("target epoch requires a base epoch")
@@ -68,6 +68,9 @@ class ChangeJournal:
                     raise RuntimeError("prior change requires recovery before new apply")
                 if old["identity"] != base:
                     raise ValueError("journal identity differs from active base")
+                expected = old.get("target_epoch" if old["decision"] == "commit" else "base_epoch")
+                if expected is not None and base_epoch != expected:
+                    raise ValueError("journal base epoch differs from durable decision")
                 if old["generation"] != generation:
                     require_stopped(old.get("processes", ()))
             if plans is not None:

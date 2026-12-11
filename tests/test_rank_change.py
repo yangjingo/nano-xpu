@@ -175,8 +175,7 @@ def test_rank_epoch_divergence_fails_group_closed_before_commit():
 
 
 def peer_queries_coordinator_decision(conn, notify_conn):
-    txid, timeout, base_epoch = conn.recv()
-    base, target = "old", "new"
+    txid, timeout, base_epoch, base, target = conn.recv()
     conn.send((txid, "query_decision", base_epoch))
     while True:
         message = conn.recv()
@@ -228,7 +227,7 @@ def test_coordinator_answers_query_decision_during_apply_and_commit(tmp_path):
         result = coordinate(
             [parent], base=old.identity, target=new.identity, base_epoch=0,
             current_epoch=lambda: runtime.epoch,
-            dispatch=lambda tx, timeout, epoch: parent.send((tx, timeout, epoch)),
+            dispatch=lambda tx, timeout, epoch: parent.send((tx, timeout, epoch, old.identity, new.identity)),
             apply=apply, healthy=lambda identity: runtime.ready and runtime.plan.identity == identity,
             timeout=1, journal=journal)
         assert result["epoch"] == 1

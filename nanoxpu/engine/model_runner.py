@@ -38,7 +38,9 @@ from nanoxpu.utils.loader import load_model
 class ModelRunner:
     completed_steps = 0
 
-    def __init__(self, config: Config, rank: int, event: Event | list[Event], *, selected_plan=None, providers=(), change_conn=None, change_peers=()):
+    def __init__(self, config: Config, rank: int, event: Event | list[Event], *, selected_plan=None, providers=(), change_conn=None, change_peers=(), initial_epoch=0):
+        if type(initial_epoch) is not int or initial_epoch < 0:
+            raise ValueError("invalid initial worker epoch")
         self.config = config
         self.context_store = config_store(config)
         self.kernel_catalog = KernelCatalog()
@@ -213,6 +215,7 @@ class ModelRunner:
                                              config_store=self.context_store)
         try:
             self.platform_atoms.start()
+            self.platform_atoms.epoch = initial_epoch
             if not cpu:
                 self.platform = self.platform_atoms.get("platform.cuda.lifecycle@1")
             self.step_executor = self.platform_atoms.reference("exec.step@1")
