@@ -182,7 +182,8 @@ def peer_queries_coordinator_decision(conn, notify_conn):
         message = conn.recv()
         if message == (txid, "heartbeat", base_epoch):
             continue
-        assert message == (txid, "decision", "pending", base, base_epoch, base_epoch + 1)
+        expected = (txid, "decision", "pending", base, base_epoch, base_epoch + 1)
+        assert message == expected, f"unexpected QueryDecision response: {message!r}"
         break
     notify_conn.send(True)
     notify_conn.close()

@@ -21,8 +21,43 @@ def test_query_decision_exposes_durable_epoch_and_rejects_wrong_transaction(tmp_
     assert decided["identity"] == "new"
     with pytest.raises(RuntimeError, match="resume epoch"):
         reopened.resumed("tx", "new", epoch=4)
+    with pytest.raises(RuntimeError, match="resume epoch"):
+        reopened.resumed("tx", "new")
     reopened.resumed("tx", "new", epoch=5)
     assert reopened.query_decision("tx")["phase"] == "resumed"
+
+
+def test_epoch_aware_restart_acceptance_requires_matching_epoch(tmp_path, monkeypatch):
+    import nanoxpu.change_journal as module
+    monkeypatch.setattr(module, "require_stopped", lambda _: None)
+    journal = ChangeJournal(tmp_path / "epoch-restart.json")
+    journal.begin("tx", "old", "new", generation="g1", base_epoch=7, target_epoch=8)
+    journal.decide("tx", "commit")
+    journal.prepare_restart(identity="new", generation="g2", stopped=lambda: True)
+    with pytest.raises(RuntimeError, match="restart acceptance epoch"):
+        journal.accept_restart(identity="new", generation="g2", verified=lambda: True)
+    with pytest.raises(RuntimeError, match="restart acceptance epoch"):
+        journal.accept_restart(identity="new", generation="g2", verified=lambda: True, epoch=7)
+    assert journal.read()["phase"] == "recovering"
+    journal.accept_restart(identity="new", generation="g2", verified=lambda: True, epoch=8)
+    assert journal.read()["phase"] == "resumed"
+
+
+def test_epoch_aware_recover_requires_matching_decision_epoch(tmp_path, monkeypatch):
+    import nanoxpu.change_journal as module
+    monkeypatch.setattr(module, "require_stopped", lambda _: None)
+    journal = ChangeJournal(tmp_path / "epoch-recover.json")
+    journal.begin("tx", "old", "new", generation="g1", base_epoch=3, target_epoch=4)
+    with pytest.raises(RuntimeError, match="recovery epoch"):
+        journal.recover(identity="old", generation="g2", stopped=lambda: True, verified=lambda: True)
+    with pytest.raises(RuntimeError, match="recovery epoch"):
+        journal.recover(identity="old", generation="g2", stopped=lambda: True,
+                        verified=lambda: True, epoch=4)
+    assert journal.read()["phase"] == "pending"
+    journal.recover(identity="old", generation="g2", stopped=lambda: True,
+                    verified=lambda: True, epoch=3)
+    assert journal.read()["decision"] == "abort"
+    assert journal.read()["phase"] == "resumed"
 
 
 def test_durable_commit_requires_restart_to_target(tmp_path):
