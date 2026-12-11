@@ -38,7 +38,7 @@ TileKernels/TileLang 为额外来源，非上述 gitlink；应从实际 requirem
 
 - **目标**：复用共同 Gate A0；实现可组装的 GPU/NPU 执行原子，形成同模型 reference→optimized 的验证路径；支持按能力选取算子、组合融合路径与策略。
 - **非目标**：不移植整个 DeepInfer，不把 DeepSeek 模型特有语义塞入 Qwen3，不支持所有设备/shape/quantization，不自研算子库，不直接实现通用线上热加载。
-- **约束**：全部第一方生产代码（含 wrapper、binding、strategy、build glue）计入 10K；外部真实独立 Vendor 才排除。先测预算；现有设备 Gate 不变。
+- **约束**：全部第一方生产代码（含 wrapper、binding、strategy、build glue）计入 12K；外部真实独立 Vendor 才排除。先测预算；现有设备 Gate 不变。
 
 ## 4. 组装 Execution Plane
 

@@ -11,7 +11,7 @@
 
 ## 1. 摘要
 
-Nano-XPU 的首要目标是使 Agent 能低成本理解、修改、验证和持续演进推理系统。易用性与第一方核心生产代码不超过 10,000 行是硬约束。PD、EPD、AFD、跨代际和跨厂商适配是检验这些目标的场景。本文提出轻量的架构扩展点、Vendor Plugin 与独立优化循环；不要求本轮实现通用热更新或任意计算图编排。
+Nano-XPU 的首要目标是使 Agent 能低成本理解、修改、验证和持续演进推理系统。易用性与第一方核心生产代码不超过 12,000 行是硬约束。PD、EPD、AFD、跨代际和跨厂商适配是检验这些目标的场景。本文提出轻量的架构扩展点、Vendor Plugin 与独立优化循环；不要求本轮实现通用热更新或任意计算图编排。
 
 ## 2. 背景、现状与问题
 
@@ -27,7 +27,7 @@ Nano-XPU 的首要目标是使 Agent 能低成本理解、修改、验证和持�
 ## 3. 目标、非目标与约束
 
 1. Agent First：组件、契约、结构化诊断和独立验收允许 Agent 完成局部变更。
-2. Keep It Nano：核心第一方生产代码 ≤10,000 LoC；代码预算纳入 CI。
+2. Keep It Nano：核心第一方生产代码 ≤12,000 LoC；代码预算纳入 CI。2026-12-11 经项目负责人确认，将原 10K 上限提升至 12K，以支持 R5 事务与故障边界收口；统计口径及禁止规避规则不变。
 3. Easy by Default：同一 CLI、声明式配置、部署预检和可读错误供人和 Agent 使用。
 4. Vendor over Reinvention：优先复用外部算子库和硬件专项优化，不把设备判断扩散至核心。
 5. Built to Evolve：建立可复现基线；先独立实例验证，后按实测瓶颈引入受限热更新。
@@ -142,7 +142,7 @@ atoms:
 | engine/policy.py + scheduler.py | 不可变 PrefillSnapshot → token admission；BlockManager、Policy 与 Scheduler 构成实际绑定计划 | 仅 prefill admission 原子化，decode/preemption 等仍属 Scheduler。每次决定先校验后修改该请求；若非法决定发生在已部分组装的 batch 中，标记 candidate 失败并禁止继续 schedule，不承诺全 batch 原子回滚。 |
 | platform.py + model_runner.py | CUDA/NCCL 初始化与关闭通过独立 PlatformLifecycle Atom 绑定 | 未抽象 device memory、stream、event、graph 与 operator，也未接入 NPU。工厂负责自身未完成初始化的清理；真实设备故障验收仍待完成。 |
 | atom_catalog.py + cli.py | 实际 scheduler 与 CUDA lifecycle 的静态 plan / identity；nano-xpu inspect atoms 无设备导入 | 不是全引擎 inventory 或 device doctor。 |
-| .github/ci/code_budget.py | 10K 非空物理行预算门禁 | 包含第一方 Python/native/build/config 与 vendor glue；当前无第三方源码排除。测试和文档排除。 |
+| .github/ci/code_budget.py | 12K 非空物理行预算门禁 | 包含第一方 Python/native/build/config 与 vendor glue；当前无第三方源码排除。测试和文档排除。 |
 | tests/test_atoms.py + tests/engine/test_atom_scheduler.py | 依赖异常、变更传播、owner-thread、逆序关闭失败、候选身份、Policy 替换/非法进度、CUDA lifecycle fake | CPU 证据；不代替实际设备、传输和 Graph 测试。 |
 
 首版实现提交 [5bff fda](https://github.com/yangjingo/nano-xpu/commit/5bfffdaddf03022ed63e3f89415d3e350ae3ed7d) 的 [static](https://github.com/yangjingo/nano-xpu/actions/runs/48214732213/job/147999546981) 与 [CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48214732213/job/147999546664) 通过：4,196 非空生产/构建配置行、283 项 CPU 测试通过（无失败/错误/跳过）。这只是首版提交的证据，后续修订需重新执行 CI。
@@ -565,7 +565,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 一个 Agent 新增 EPD 时，先用合部多模态输出建立 Golden，再修改 Encoder/Feature/Planner，不需要重写 P→D KV 协议。下一轮 Agent 只优化 Encoder batching，使用独立候选验证收益。如果改动触及 embedding 格式或模型身份，就不能假设旧缓存可复用。AFD 的通信在每层发生，不能直接套用 EPD 一次性交接的调度方式。
 
-为什么有效：有限契约降低修改范围，独立评测约束结果。什么时候无效：新能力需要改变已有协议、设备能力不足或核心接口假设不成立。代价：抽象与测试本身需要维护；过度抽象会违反 10K 目标。证伪：同口径任务中 Agent 成本未下降、核心膨胀或设备正确性无法维持。
+为什么有效：有限契约降低修改范围，独立评测约束结果。什么时候无效：新能力需要改变已有协议、设备能力不足或核心接口假设不成立。代价：抽象与测试本身需要维护；过度抽象会违反 12K 目标。证伪：同口径任务中 Agent 成本未下降、核心膨胀或设备正确性无法维持。
 
 待决：实际 LoC 与预算余量、最小插件接口粒度、跨设备容差、真正的 NIXL/Mooncake 支持、何时值得引入在线变更。暂不解决通用微内核、任意模型支持和完整生产多机 AFD。
 

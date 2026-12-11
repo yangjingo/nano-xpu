@@ -1,7 +1,7 @@
 # Nano-XPU Agent engineering entry
 
 Read [RFC-0003 §4.5](docs/rfcs/0003-agent-native-evolution.md) before changing
-the Atom Core. Keep first-party production code within 10,000 nonblank
+the Atom Core. Keep first-party production code within 12,000 nonblank
 physical lines (including build glue and comments). Keep existing device
 and PD acceptance gates.
 
@@ -24,7 +24,7 @@ and PD acceptance gates.
 
 For component changes, keep one focused commit per atom or coupled contract boundary, including tests. See RFC-0003 §4.7 for the current implemented composition. A failed startup must not release a provider while a dependent cannot fence. Do not conflate CPU fake tests with actual device validation.
 
-The current plans cover Host, Scheduler, CUDA worker and injected PD Stage. See RFC-0003 §4.8. Use explicit source declarations, preserve the 10K budget, and never treat a declared plan as a live device snapshot. Only the restricted owner-local pure scheduler policy change may reuse state; it requires an empty healthy scheduler, verified quiescence and independent acceptance. All other changes default to cold restart. Production HTTP/distributed Apply is not available.
+The current plans cover Host, Scheduler, CUDA worker and injected PD Stage. See RFC-0003 §4.8. Use explicit source declarations, preserve the 12K budget, and never treat a declared plan as a live device snapshot. Only the restricted owner-local pure scheduler policy change may reuse state; it requires an empty healthy scheduler, verified quiescence and independent acceptance. All other changes default to cold restart. Production HTTP/distributed Apply is not available.
 
 - Run `nano-xpu inspect inventory` and keep source ownership declarations current. Stable framework boundaries require restart. Do not claim RSI completion from source classification or CPU fixtures; cite fixed-commit test evidence and preserve device gates.
 

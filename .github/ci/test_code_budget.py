@@ -33,4 +33,5 @@ class BudgetTests(unittest.TestCase):
             (root / "overflow.py").write_text("value = 1\n" * (LIMIT + 1), encoding="utf-8")
             result = subprocess.run([sys.executable, str(target)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 1)
-            self.assertIn('"limit": 10000', result.stdout)
+            self.assertEqual(LIMIT, 12_000)
+            self.assertIn('"limit": 12000', result.stdout)

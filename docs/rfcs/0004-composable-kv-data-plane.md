@@ -29,7 +29,7 @@ RFC-0003 完成后，Nano-XPU 通过组合 Transfer、Store、BlockIO、Layout�
 
 - **目标**：在共同 Gate A0 后，新增后端通过 Atom 声明与类型化契约进入组合；相同 PD 场景可替换 NIXL/Mooncake，独立验证 Store 与 SSD I/O，分别量化 Agent 首次接入与多轮优化成本。
 - **非目标**：不替代 Mooncake Store，不实现自研 RDMA/NVMe 栈，不直接开发完整分层缓存平台，不承诺跨厂商任意直传、不宣称通用热更新。
-- **约束**：第一方生产代码总量 ≤10K（含适配器、binding、控制面）；新增前实测预算，无余量先减复杂度。现有 RFC-0002 的真实设备 Gate 不变。首版 BF16/TP1/同布局，跨设备 layout/Push 单独验收。
+- **约束**：第一方生产代码总量 ≤12K（含适配器、binding、控制面）；新增前实测预算，无余量先减复杂度。现有 RFC-0002 的真实设备 Gate 不变。首版 BF16/TP1/同布局，跨设备 layout/Push 单独验收。
 
 ## 4. 原子组合与接口
 

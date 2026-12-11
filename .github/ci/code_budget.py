@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sys
 
-LIMIT = 10_000
+LIMIT = 12_000
 SOURCE = {".py", ".pyi", ".c", ".cc", ".cpp", ".h", ".hpp", ".cu", ".cuh",
           ".sh", ".ps1", ".rs", ".go", ".cmake", ".toml", ".yaml", ".yml"}
 EXCLUDE = {"tests", "docs", "assets", "examples", ".git", ".venv", "venv", "dist",

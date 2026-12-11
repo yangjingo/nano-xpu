@@ -2,11 +2,11 @@
 
 > **面向 Agent 自主开发、持续修改、独立验证与架构演进的轻量级推理运行时。**
 
-项目首要设计目标是 Agent 友好、持续迭代与易用性。第一方核心生产代码不超过 10,000 行是硬约束；第五阶段 9788856 静态 CI 按该口径核验为 6,607 行。PD、EPD、AFD、跨代际和跨厂商硬件是验证场景。完整提案见 [RFC-0003](rfcs/0003-agent-native-evolution.md)。
+项目首要设计目标是 Agent 友好、持续迭代与易用性。第一方核心生产代码不超过 12,000 行是硬约束；第五阶段 9788856 静态 CI 按该口径核验为 6,607 行。PD、EPD、AFD、跨代际和跨厂商硬件是验证场景。完整提案见 [RFC-0003](rfcs/0003-agent-native-evolution.md)。
 
 | 优先级 | 设计方向 | 验收依据 |
 | --- | --- | --- |
-| P0 | Agent First / Keep It Nano / Easy by Default | 局部变更、可执行契约、10K 预算、统一 CLI |
+| P0 | Agent First / Keep It Nano / Easy by Default | 局部变更、可执行契约、12K 预算、统一 CLI |
 | P1 | 可组合与可持续演进 | Policy/State 解耦、独立实验、证据及 Vendor 扩展点 |
 | P2 | 架构与硬件验证 | PD、EPD、AFD、同平台至跨厂商设备 Gate |
 | P3 | 持续性能优化 | 固定基线、正确性与性能评测；必要时引入受限热更新 |
@@ -37,7 +37,7 @@ CUDA/NPU、实际多 rank TP 和设备 P/D 仍有独立验收门槛。
 
 ### 原子化底座之后的两项组合验证（设计草案）
 
-共同前置条件为 [RFC-0003 §4.5](rfcs/0003-agent-native-evolution.md#45-最小-atom-contract数据面和执行面共用的前置抽象) 的 Atom Gate A0：共享契约、显式状态所有权、组合计划、身份、独立验收和 10K 预算均需可执行证据。
+共同前置条件为 [RFC-0003 §4.5](rfcs/0003-agent-native-evolution.md#45-最小-atom-contract数据面和执行面共用的前置抽象) 的 Atom Gate A0：共享契约、显式状态所有权、组合计划、身份、独立验收和 12K 预算均需可执行证据。
 
 | 方向 | 组合实验 | 前置 |
 | --- | --- | --- |

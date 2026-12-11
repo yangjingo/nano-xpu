@@ -4,7 +4,7 @@
 
 # Nano-XPU
 
-**Agent-Native. Under 10K Lines (design budget). Built to Evolve.**
+**Agent-Native. Under 12K Lines (design budget). Built to Evolve.**
 
 Nano-XPU is a lightweight LLM inference runtime forked from
 [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm), designed to make
@@ -12,7 +12,7 @@ inference systems easy for agents and humans to understand, modify, verify,
 and continuously improve.
 
 Our design priorities are Agent First, Keep It Nano (a hard target of at most
-10,000 lines of first-party production code), Easy by Default, and Vendor over
+12,000 lines of first-party production code), Easy by Default, and Vendor over
 Reinvention. PD, EPD, AFD and heterogeneous hardware are research scenarios
 for validating architectural evolvability. The target and proposed verification
 gates are described in [RFC-0003](docs/rfcs/0003-agent-native-evolution.md); the fixed candidate `9788856` was audited at 6,607 nonblank first-party production/build/config lines.
@@ -31,7 +31,7 @@ GPU/NPU vendor operators). Both are proposals, not shipped features.
 Available today (inherited and extended from nano-vllm):
 
 - 🚀 **Fast offline inference** — comparable inference speed to vLLM
-- 📖 **Readable codebase** — explicit atom ownership with a 10K first-party code budget
+- 📖 **Readable codebase** — explicit atom ownership with a 12K first-party code budget
 - ⚡ **Optimization suite** — prefix caching, tensor parallelism, chunked
   prefill, torch compilation, and CUDA graph
 - 🧱 **Plug-in model backends** — Qwen3 supported out of the box
