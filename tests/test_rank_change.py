@@ -19,13 +19,15 @@ def build():
 
 def peer_main(conn, reject):
     runtime, old, new, state = build()
-    txid, timeout = conn.recv()
+    txid, timeout, base_epoch = conn.recv()
     def apply(barrier):
-        return runtime.apply(new, base_identity=old.identity, replacements={"logic": lambda _: Bound("new")},
+        return runtime.apply(new, base_identity=old.identity, base_epoch=base_epoch,
+                             replacements={"logic": lambda _: Bound("new")},
                              quiesce=lambda: True, verify=lambda _: not reject, before_commit=barrier)
     participate(conn, txid, old.identity, new.identity, apply,
-                lambda identity: runtime.ready and runtime.plan.identity == identity, timeout)
-    conn.send((runtime.get("logic@1"), runtime.get("state@1") is state))
+                lambda identity: runtime.ready and runtime.plan.identity == identity,
+                timeout, base_epoch=base_epoch, current_epoch=lambda: runtime.epoch)
+    conn.send((runtime.get("logic@1"), runtime.get("state@1") is state, runtime.epoch))
     runtime.close()
     conn.close()
 
@@ -38,22 +40,34 @@ def test_real_spawn_rank_transaction_commit_or_abort(reject):
     process.start()
     child.close()
     runtime, old, new, state = build()
+    base_epoch = runtime.epoch
+
     def apply(barrier):
-        return runtime.apply(new, base_identity=old.identity, replacements={"logic": lambda _: Bound("new")},
+        return runtime.apply(new, base_identity=old.identity, base_epoch=base_epoch,
+                             replacements={"logic": lambda _: Bound("new")},
                              quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
-    args = dict(base=old.identity, target=new.identity,
-                dispatch=lambda tx, timeout: parent.send((tx, timeout)), apply=apply,
-                healthy=lambda identity: runtime.ready and runtime.plan.identity == identity, timeout=10)
+
+    args = dict(base=old.identity, target=new.identity, base_epoch=base_epoch,
+                current_epoch=lambda: runtime.epoch,
+                dispatch=lambda tx, timeout, epoch: parent.send((tx, timeout, epoch)),
+                apply=apply,
+                healthy=lambda identity: runtime.ready and runtime.plan.identity == identity,
+                timeout=10)
     try:
         if reject:
             with pytest.raises(ChangeRejected, match="restored base"):
                 coordinate([parent], **args)
             assert runtime.get("logic@1") == "old"
+            assert runtime.epoch == base_epoch
         else:
-            assert coordinate([parent], **args)["rank_count"] == 2
+            result = coordinate([parent], **args)
+            assert result["rank_count"] == 2
+            assert result["epoch"] == base_epoch + 1
             assert runtime.get("logic@1") == "new"
+            assert runtime.epoch == base_epoch + 1
         assert parent.poll(5)
-        assert parent.recv() == ("old" if reject else "new", True)
+        expected = ("old" if reject else "new", True, base_epoch if reject else base_epoch + 1)
+        assert parent.recv() == expected
         assert runtime.get("state@1") is state
         process.join(5)
         assert process.exitcode == 0
@@ -65,16 +79,34 @@ def test_real_spawn_rank_transaction_commit_or_abort(reject):
         parent.close()
 
 
+def test_stale_coordinator_epoch_rejects_before_dispatch():
+    runtime, old, new, _ = build()
+    dispatched = []
+    try:
+        with pytest.raises(ChangeUncertain, match="registry epoch"):
+            coordinate([], base=old.identity, target=new.identity, base_epoch=1,
+                       current_epoch=lambda: runtime.epoch,
+                       dispatch=lambda *args: dispatched.append(args),
+                       apply=lambda _: pytest.fail("must not apply"),
+                       healthy=lambda identity: True, timeout=1)
+        assert not dispatched
+        assert runtime.epoch == 0
+    finally:
+        runtime.close()
+
+
 def test_missing_ack_is_not_success_or_safe_rollback():
     ctx = mp.get_context("spawn")
     parent, child = ctx.Pipe()
     runtime, old, new, _ = build()
     def apply(barrier):
-        return runtime.apply(new, base_identity=old.identity, replacements={"logic": lambda _: Bound("new")},
+        return runtime.apply(new, base_identity=old.identity, base_epoch=0,
+                             replacements={"logic": lambda _: Bound("new")},
                              quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
     try:
         with pytest.raises(ChangeUncertain):
-            coordinate([parent], base=old.identity, target=new.identity, dispatch=lambda *_: None,
+            coordinate([parent], base=old.identity, target=new.identity, base_epoch=0,
+                       current_epoch=lambda: runtime.epoch, dispatch=lambda *_: None,
                        apply=apply, healthy=lambda identity: runtime.ready and runtime.plan.identity == identity,
                        timeout=0.05)
     finally:
@@ -84,9 +116,9 @@ def test_missing_ack_is_not_success_or_safe_rollback():
 
 
 def peer_loses_commit_ack(conn):
-    txid, base, target = conn.recv()
-    conn.send((txid, "prepared", target))
-    assert conn.recv() == (txid, "commit", target)
+    txid, base, target, base_epoch = conn.recv()
+    conn.send((txid, "prepared", target, base_epoch))
+    assert conn.recv() == (txid, "commit", target, base_epoch + 1)
     conn.close()  # Simulate rank death immediately after the commit decision.
 
 
@@ -101,20 +133,26 @@ def test_lost_commit_ack_never_rolls_back_committed_local_rank(tmp_path):
     runtime, old, new, _ = build()
 
     def apply(barrier):
-        return runtime.apply(new, base_identity=old.identity, replacements={"logic": lambda _: Bound("new")},
+        return runtime.apply(new, base_identity=old.identity, base_epoch=0,
+                             replacements={"logic": lambda _: Bound("new")},
                              quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
     try:
         with pytest.raises(ChangeUncertain, match="restart group"):
-            coordinate([parent], base=old.identity, target=new.identity,
-                       dispatch=lambda tx, _: parent.send((tx, old.identity, new.identity)),
+            coordinate([parent], base=old.identity, target=new.identity, base_epoch=0,
+                       current_epoch=lambda: runtime.epoch,
+                       dispatch=lambda tx, _, epoch: parent.send((tx, old.identity, new.identity, epoch)),
                        apply=apply, healthy=lambda identity: runtime.ready and runtime.plan.identity == identity,
                        timeout=10, journal=journal, generation="g1")
         assert journal.read()["decision"] == "commit"
         assert journal.read()["phase"] == "decided"
+        assert journal.read()["base_epoch"] == 0
+        assert journal.read()["target_epoch"] == 1
         assert journal.recovery_target() == new.identity
+        assert journal.query_decision(journal.read()["txid"])["decision"] == "commit"
         # The caller must fail the group closed, not try to resume the old identity.
         assert runtime.plan.identity == new.identity
         assert runtime.get("logic@1") == "new"
+        assert runtime.epoch == 1
     finally:
         runtime.close()
         parent.close()
