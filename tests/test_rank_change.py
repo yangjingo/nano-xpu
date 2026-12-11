@@ -174,7 +174,7 @@ def test_rank_epoch_divergence_fails_group_closed_before_commit():
         parent.close()
 
 
-def peer_queries_coordinator_decision(conn):
+def peer_queries_coordinator_decision(conn, notify_conn):
     txid, timeout, base_epoch = conn.recv()
     base, target = "old", "new"
     conn.send((txid, "query_decision", base_epoch))
@@ -184,6 +184,8 @@ def peer_queries_coordinator_decision(conn):
             continue
         assert message == (txid, "decision", "pending", base, base_epoch, base_epoch + 1)
         break
+    notify_conn.send(True)
+    notify_conn.close()
     conn.send((txid, "prepared", target, base_epoch))
     while True:
         message = conn.recv()
@@ -206,14 +208,17 @@ def test_coordinator_answers_query_decision_during_apply_and_commit(tmp_path):
     from nanoxpu.change_journal import ChangeJournal
     ctx = mp.get_context("spawn")
     parent, child = ctx.Pipe()
-    process = ctx.Process(target=peer_queries_coordinator_decision, args=(child,))
+    notify_parent, notify_child = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=peer_queries_coordinator_decision, args=(child, notify_child))
     process.start()
     child.close()
+    notify_child.close()
     runtime, old, new, _ = build()
     journal = ChangeJournal(tmp_path / "query.json")
 
     def apply(barrier):
-        time.sleep(0.15)
+        assert notify_parent.poll(2)
+        assert notify_parent.recv() is True
         return runtime.apply(new, base_identity=old.identity, base_epoch=0,
                              replacements={"logic": lambda _: Bound("new")},
                              quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
@@ -235,6 +240,7 @@ def test_coordinator_answers_query_decision_during_apply_and_commit(tmp_path):
             process.kill()
             process.join(5)
         parent.close()
+        notify_parent.close()
 
 
 def test_stale_coordinator_epoch_rejects_before_dispatch():
