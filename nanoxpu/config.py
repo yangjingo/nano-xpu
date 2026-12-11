@@ -90,7 +90,7 @@ def config_declarations(config):
         ConfigDecl("cpu_kv_blocks", "physical_kv", int, config.cpu_kv_blocks, "startup",
                    ("physical_kv",), validator=lambda value: value > 0),
         ConfigDecl("device", "cpu_device", str, config.device, "startup",
-                   ("cpu_device", "cuda_device"), validator=lambda value: value in ("cpu", "cuda")),
+                   ("cpu_device", "cuda_device", "cpu_gqa", "cuda_gqa"), validator=lambda value: value in ("cpu", "cuda")),
         ConfigDecl("model", "model_weights", str, config.model, "startup",
                    ("model_weights", "host_tokenizer")),
         ConfigDecl("tensor_parallel_size", "collective", int, config.tensor_parallel_size, "startup",

@@ -85,6 +85,7 @@ def run_steps(llm, tokens, expected):
 def exercise_runtime(root, model, short, long, outputs):
     llm = LLM(model, device="cpu", max_num_batched_tokens=128, max_model_len=512,
               max_num_seqs=2, cpu_kv_blocks=8, track_trial=True)
+    assert llm.model_runner.runtime_snapshot()["kernel_locks"]["gqa"]
     try:
         cold = run_steps(llm, long, outputs[1])
         warm = run_steps(llm, long, outputs[1])

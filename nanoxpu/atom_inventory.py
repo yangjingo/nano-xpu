@@ -35,6 +35,7 @@ STABLE_SOURCES = {
     "nanoxpu/trial.py": "cold verification and trial provenance",
     "nanoxpu/config.py": "configuration contract",
     "nanoxpu/context.py": "process-local config flags and resource context",
+    "nanoxpu/kernel_catalog.py": "deterministic vendor kernel selection and locks",
     "nanoxpu/unit_runtime.py": "dynamic Unit lifecycle and dependency registry",
     "nanoxpu/runtime_identity.py": "runtime provenance",
     "nanoxpu/sampling_params.py": "request value contract",
