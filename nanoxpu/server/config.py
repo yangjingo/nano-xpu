@@ -26,8 +26,18 @@ class ServerConfig:
     kv_connector: str | None = None
     cluster_id: str | None = None
     prefill_peers: tuple[str, ...] = ()
+    scheduler_policy: str = "fcfs"
+    device: str = "cuda"
+    cpu_kv_blocks: int = 16
+    track_trial: bool = False
 
     def __post_init__(self):
+        if self.scheduler_policy not in ("fcfs", "greedy"):
+            raise ValueError("unknown scheduler profile")
+        if self.device not in ("cpu", "cuda"):
+            raise ValueError("unsupported device")
+        if self.device == "cpu" and (self.role != "colocated" or self.tensor_parallel_size != 1 or self.cpu_kv_blocks < 1):
+            raise ValueError("CPU requires a colocated TP=1 worker and positive cpu_kv_blocks")
         shared_memory_name(self.instance_id, self.engine_generation)
         if self.cluster_id is not None:
             shared_memory_name(self.cluster_id, self.engine_generation)

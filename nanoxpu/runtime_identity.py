@@ -1,12 +1,25 @@
 """Inspect the actual imported checkout without importing accelerator dependencies."""
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 import subprocess
+
+
+def package_versions():
+    packages = {}
+    for name in ("torch", "transformers", "tokenizers", "safetensors", "xxhash", "numpy",
+                 "triton", "flash-attn"):
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            packages[name] = None
+    return packages
 
 
 def runtime_identity():
     package = Path(__file__).resolve().parent
     root = package.parent
-    result = {"package_root": str(package), "source_root": str(root), "revision": None, "clean": False}
+    result = {"package_root": str(package), "source_root": str(root), "revision": None, "clean": False,
+              "packages": package_versions()}
     try:
         def git(*args):
             return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.DEVNULL,

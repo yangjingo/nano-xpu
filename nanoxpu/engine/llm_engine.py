@@ -1,68 +1,435 @@
 import atexit
+import pickle
 from dataclasses import fields
 from time import perf_counter
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 import torch.multiprocessing as mp
 
-from nanoxpu.config import Config
+from nanoxpu.config import Config, config_store
 from nanoxpu.sampling_params import SamplingParams
 from nanoxpu.engine.sequence import Sequence
 from nanoxpu.engine.scheduler import Scheduler
 from nanoxpu.engine.model_runner import ModelRunner
 from nanoxpu.engine.process_lifecycle import WorkerProcesses
+from nanoxpu.engine.host_step import HostStep
+from nanoxpu.atoms import Bound
+from nanoxpu.atom_registry import bind_registered, select_factories
+from nanoxpu.atom_catalog import host_plan, worker_execution_plan
+from nanoxpu.atom_manifest import parse_manifest
+from nanoxpu.atoms import Plan
+from nanoxpu.change_journal import ChangeJournal, process_stamp, require_stopped
+from nanoxpu.source_snapshot import restore_snapshots, add_snapshots
+from nanoxpu.deployment.state import state_root
 
 
 class LLMEngine:
 
-    def __init__(self, model, **kwargs):
+    def __init__(self, model, *, worker_manifest=None, worker_providers=(),
+                 host_manifest=None, host_providers=(), worker_snapshot_store=None, recovery_stopped=None,
+                 recovery_verify=None, restart_candidate=False, track_trial=False, **kwargs):
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
+        self._trial_inputs = None
+        if track_trial:
+            from nanoxpu.trial import startup_inputs
+            self._trial_inputs = startup_inputs(config)
+        self.host_context_store = config_store(config)
+        worker_count = [config.tensor_parallel_size]
+        worker_options = {}
+        journal = ChangeJournal.for_instance(config.instance_id)
+        previous = journal.read()
+        recovering = previous is not None and previous["phase"] != "resumed"
+        if previous is not None and not recovering:
+            require_stopped(previous.get("processes", ()))
+        if recovering and (not callable(recovery_stopped) or not callable(recovery_verify)):
+            raise RuntimeError("prior change requires explicit verified restart recovery")
+        if restart_candidate and not recovering:
+            raise ValueError("restart candidate requires a pending journal")
+        if worker_manifest is None and previous is not None:
+            worker_manifest = journal.selected_plan(candidate=restart_candidate)
+        if worker_manifest is not None or worker_providers:
+            default = worker_execution_plan(config)
+            selected = worker_manifest if isinstance(worker_manifest, Plan) else (
+                parse_manifest(worker_manifest) if worker_manifest is not None else default)
+            store = worker_snapshot_store or state_root() / "provider-snapshots"
+            providers = add_snapshots(tuple(worker_providers), restore_snapshots(selected, store))
+            # Validate before starting any rank. Real factories are bound inside
+            # ModelRunner; this preflight imports no manifest-selected code.
+            select_factories(default, {a.id: lambda _: Bound(None) for a in default.atoms},
+                             selected=selected, alternatives=providers)
+            if previous is not None:
+                expected = previous["target"] if restart_candidate else previous["identity"]
+                if selected.identity != expected:
+                    raise ValueError("startup plan differs from durable change identity")
+            worker_options = {"selected_plan": selected, "providers": providers}
+            if config.tensor_parallel_size > 1:
+                try:
+                    pickle.dumps(worker_options)
+                except Exception as exc:
+                    raise ValueError("TP provider factories must be spawn-picklable") from exc
+        if recovering:
+            selected = worker_options.get("selected_plan")
+            if selected is None:
+                raise RuntimeError("recovery requires a reconstructible selected manifest")
+            journal.prepare_restart(identity=selected.identity, generation=config.engine_generation,
+                                    stopped=recovery_stopped, candidate=restart_candidate)
         Sequence.block_size = config.kvcache_block_size
         self.workers = WorkerProcesses()
         self.ps = self.workers.processes
         self.events = []
+        self.change_peers = []
         ctx = mp.get_context("spawn")
-        try:
-            for i in range(1, config.tensor_parallel_size):
+        self._host_started = False
+
+        def start_workers():
+            for i in range(1, worker_count[0]):
                 event = ctx.Event()
-                self.workers.start(ctx.Process(target=ModelRunner, args=(config, i, event)))
+                parent, child = ctx.Pipe()
+                self.change_peers.append(parent)
+                try:
+                    options = {**worker_options, "change_conn": child}
+                    process = ctx.Process(target=ModelRunner, args=(config, i, event), kwargs=options)
+                    self.workers.start(process)
+                    if recovering:
+                        journal.register_recovery_process(config.engine_generation, process_stamp(process.pid))
+                finally:
+                    child.close()
                 self.events.append(event)
-            self.model_runner = ModelRunner(config, 0, self.events)
-            self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
-            config.eos = self.tokenizer.eos_token_id
-            self.scheduler = Scheduler(config)
+
+        def stop_workers():
+            try:
+                self.workers.stop(timeout=5 if self._host_started else 1, graceful=self._host_started)
+            finally:
+                for conn in self.change_peers:
+                    conn.close()
+
+        def bind_runner(_):
+            options = dict(worker_options)
+            if self.change_peers:
+                options["change_peers"] = tuple(self.change_peers)
+            runner = ModelRunner(config, 0, self.events, **options)
+            return Bound(runner, lambda: runner.call("exit"))
+
+        def bind_tokenizer(deps):
+            model_path = deps.context.config("model")
+            return Bound(AutoTokenizer.from_pretrained(model_path, use_fast=True))
+
+        def bind_workers(deps):
+            worker_count[0] = deps.context.config("tensor_parallel_size")
+            return Bound(self.workers, stop_workers, start_workers)
+
+        def bind_scheduler(deps):
+            config.eos = deps["host.tokenizer@1"].eos_token_id
+            scheduler = Scheduler(config, context_store=self.host_context_store)
+            return Bound(scheduler, scheduler.close)
+
+        self.host_default_plan = host_plan()
+        self.host_providers = tuple(host_providers)
+        self.host_factories = {
+            "host_workers": bind_workers,
+            "host_runner": bind_runner,
+            "host_tokenizer": bind_tokenizer,
+            "host_scheduler": bind_scheduler,
+            "host_step": lambda deps: Bound(HostStep(deps["host.scheduler@1"], deps["host.runner@1"])),
+        }
+        selected_host = host_manifest if isinstance(host_manifest, Plan) else (
+            parse_manifest(host_manifest) if host_manifest is not None else None)
+        self.host_atoms = bind_registered(self.host_default_plan, self.host_factories,
+                                          selected=selected_host, alternatives=self.host_providers,
+                                          config_store=self.host_context_store)
+        try:
+            self.host_atoms.start()
+            self.model_runner = self.host_atoms.get("host.runner@1")
+            self.tokenizer = self.host_atoms.get("host.tokenizer@1")
+            self.scheduler = self.host_atoms.get("host.scheduler@1")
+            self.host_step = self.host_atoms.reference("host.step@1")
+            self._host_started = True
+            if recovering:
+                identity = worker_options["selected_plan"].identity
+                reports = self.model_runner.inspect_group()
+                def verified():
+                    if len(reports) != config.tensor_parallel_size or any(
+                        report["rank"] != rank or not report["ready"] or
+                        report["generation"] != config.engine_generation or
+                        report["plan_identity"] != identity for rank, report in enumerate(reports)
+                    ):
+                        return False
+                    return recovery_verify(self.model_runner, reports) is True
+                journal.accept_restart(identity=identity, generation=config.engine_generation,
+                                       verified=verified)
         except BaseException:
-            self.workers.stop(timeout=1)
+            # Retain original bounded child-process cleanup if runner startup
+            # or a dependent close fails. Do not claim device state is fenced.
+            try:
+                if self._host_started:
+                    self.host_atoms.close()
+            finally:
+                self.workers.stop(timeout=1)
+                for conn in self.change_peers:
+                    conn.close()
             raise
         self._closed = False
+        self._applying = False
+        self._in_step = False
+        self._execution_failed = False
+        self._config_epoch = self.scheduler.context_store.epoch
+        self._launch_config = config
+        self._scheduler_profile = getattr(config, "scheduler_policy", "fcfs")
         atexit.register(self.exit)
 
     def exit(self):
         if self._closed:
             return
+        if self._applying or self._in_step:
+            raise RuntimeError("host is executing a step or change")
         self._closed = True
         atexit.unregister(self.exit)
         try:
-            self.model_runner.call("exit")
-            del self.model_runner
+            self.host_atoms.close()
+            self.host_step = None
+            self.model_runner = None
         finally:
-            self.workers.stop(timeout=5, graceful=True)
+            if not self.host_atoms.closed:
+                self.workers.stop(timeout=5, graceful=True)
+                for conn in self.change_peers:
+                    conn.close()
+
+    def inspect_atoms(self):
+        """Read worker identities at their safe point; CPU test adapters may be local only."""
+        self.host_atoms._check_owner()
+        if self._applying or self._in_step:
+            raise RuntimeError("cannot inspect a group during an active step/change")
+        try:
+            group = getattr(self.model_runner, "inspect_group", None)
+            workers = group() if callable(group) else [self.model_runner.runtime_snapshot()]
+        except BaseException:
+            if not self.apply_healthy():
+                self._execution_failed = True
+                if self.change_peers:
+                    self.workers.stop(timeout=1)
+            raise
+        return {"host": self.host_atoms.snapshot(), "scheduler": self.scheduler.runtime_snapshot(),
+                "local_worker": workers[0], "workers": workers}
+
+    def _require_serving(self):
+        self.host_atoms._check_owner()
+        if self._closed or self._applying or self._in_step or self._execution_failed:
+            raise RuntimeError("host admission is closed")
+
+    def _empty_for_change(self):
+        manager = self.scheduler.block_manager
+        return (not self._closed and not self._in_step and not self._execution_failed
+                and not self.scheduler.policy_failed and self.scheduler.is_finished()
+                and not manager.used_block_ids and not any(b.ref_count for b in manager.blocks))
+
+    def stage_worker_source(self, atom_id, path, *, entry="build"):
+        self._require_serving()
+        return self.model_runner.stage_source(atom_id, path, entry=entry)
+
+    def apply_worker_atoms(self, target, *, base_identity, verify, base_epoch=None, base_trial=None):
+        """Trusted local control entry; no HTTP code upload or arbitrary import."""
+        self._require_serving()
+        if not self._empty_for_change():
+            raise RuntimeError("worker change requires empty healthy host")
+        if not isinstance(target, Plan):
+            target = parse_manifest(target)
+        epoch = self.model_runner.platform_atoms.epoch
+        if base_epoch is None:
+            base_epoch = epoch
+        if type(base_epoch) is not int or base_epoch != epoch:
+            raise ValueError("stale worker epoch")
+        impact = self.model_runner.plan_change(target, base_identity)
+        if impact.get("action") == "restart_group":
+            raise ValueError("use prepare_worker_restart for this change")
+        options = {}
+        if self._trial_inputs is not None or base_trial is not None:
+            from nanoxpu.trial import digest
+            record = self.trial_record()
+            if base_trial is not None and record["identity"] != base_trial:
+                raise ValueError("stale trial identity")
+            candidate = {**record["inputs"], "worker": target.public_dict(),
+                         "kernel_locks": self.model_runner.plan_kernel_locks(target)}
+            options["trials"] = {"base": record["identity"], "target": digest(candidate)}
+        if not impact["affected_atoms"]:
+            return impact
+        self._applying = True
+        try:
+            # The new numerical implementation may differ; never reuse old
+            # computed prefixes, including after a failed candidate.
+            self.scheduler.block_manager.invalidate_idle_prefixes()
+            return self.model_runner.apply_atoms(target, base_identity=base_identity,
+                                                 verify=verify, empty=self._empty_for_change,
+                                                 base_epoch=base_epoch, **options)
+        finally:
+            self._applying = False
+            if not self.apply_healthy():
+                self._execution_failed = True
+                if self.change_peers:
+                    self.workers.stop(timeout=1)
+
+    def prepare_worker_restart(self, target, *, base_identity):
+        """Persist an empty-group restart candidate, then stop the old engine.
+
+        A fresh process starts the candidate with restart_candidate=True and
+        externally verified stop/acceptance callbacks. Failure keeps base as
+        the durable restart target; no old/new group may serve concurrently.
+        """
+        self._require_serving()
+        if not self._empty_for_change():
+            raise RuntimeError("restart requires empty healthy host")
+        if not isinstance(target, Plan):
+            target = parse_manifest(target)
+        impact = self.model_runner.plan_change(target, base_identity)
+        if impact.get("action") != "restart_group":
+            raise ValueError("candidate does not require a group restart")
+        from uuid import uuid4
+        txid = uuid4().hex
+        runner = self.model_runner
+        runner.change_journal.begin(txid, base_identity, target.identity,
+            generation=runner.config.engine_generation,
+            plans=(runner.platform_atoms.plan.public_dict(), target.public_dict()), mode="restart",
+            processes=[report["process"] for report in runner.inspect_group()])
+        self.exit()
+        return {**impact, "transaction_id": txid, "base_identity": base_identity,
+                "target_identity": target.identity, "phase": "pending", "old_group_closed": True}
+
+    def apply_host_atoms(self, target, *, base_identity, verify):
+        """Apply registered host orchestration logic while preserving owned resources."""
+        self._require_serving()
+        if not self._empty_for_change():
+            raise RuntimeError("host change requires empty healthy host")
+        if not isinstance(target, Plan):
+            target = parse_manifest(target)
+        if base_identity != self.host_atoms.plan.identity:
+            raise ValueError("stale atom plan identity")
+        from nanoxpu.atoms import change_plan
+        target, factories = select_factories(self.host_default_plan, self.host_factories,
+                                            selected=target, alternatives=self.host_providers)
+        impact = change_plan(self.host_atoms.plan, target)
+        if set(impact["affected_atoms"]) - {"host_step"}:
+            raise ValueError("host ownership or scheduler changes require their own lifecycle transaction")
+        if not impact["affected_atoms"]:
+            return impact
+        self._applying = True
+        try:
+            self.scheduler.block_manager.invalidate_idle_prefixes()
+            return self.host_atoms.apply(target, base_identity=base_identity,
+                                         replacements={k: factories[k] for k in impact["changed_atoms"]},
+                                         quiesce=self._empty_for_change, verify=verify)
+        finally:
+            self._applying = False
+            if self.host_atoms.ready:
+                self.host_step = self.host_atoms.reference("host.step@1")
+            else:
+                self._execution_failed = True
+                self.host_step = None
+
+    def trial_record(self):
+        from nanoxpu.trial import trial_record
+        return trial_record(self)
+
+    def export_trial(self, directory):
+        from nanoxpu.trial import export_trial
+        return export_trial(self, directory)
+
+    def inspect_config(self):
+        self.host_atoms._check_owner()
+        return self.scheduler.context_store.inspect()
+
+    def apply_config(self, key, value, *, base_epoch):
+        self._require_serving()
+        store = self.scheduler.context_store
+        decl = store.declarations.get(key)
+        if decl is None:
+            raise ValueError("unknown runtime config key")
+        if decl.binding == "startup":
+            raise ValueError(f"{key} requires starting a verified replacement worker")
+        self._commit_config(key, value, base_epoch)
+        return self.inspect_config()
+
+    def _commit_config(self, key, value, base_epoch):
+        store = self.scheduler.context_store
+        candidate = store.stage({key: value}, base_epoch=base_epoch)
+        report = {"action": "no_change"}
+        apply = None
+        if candidate.rebuild_plans:
+            old_value = store.values[key]
+            def apply(_candidate):
+                nonlocal report
+                report = self._apply_scheduler_profile(value, base_identity=self.scheduler.atom_plan.identity)
+                return lambda: self._apply_scheduler_profile(
+                    old_value, base_identity=self.scheduler.atom_plan.identity)
+        commit = store.commit(candidate, apply=apply)
+        self._config_epoch = commit.epoch
+        self._scheduler_profile = store.values["scheduler_policy"]
+        return report
+
+    def apply_scheduler_profile(self, profile, *, base_identity):
+        if base_identity != self.scheduler.atom_plan.identity:
+            raise ValueError("stale policy plan identity")
+        self._require_serving()
+        return self._commit_config("scheduler_policy", profile, self._config_epoch)
+
+    def _apply_scheduler_profile(self, profile, *, base_identity):
+        """Rebind a declared scheduler plan; ConfigStore owns the outer epoch."""
+        self._require_serving()
+        if not self._empty_for_change():
+            raise RuntimeError("scheduler change requires empty healthy host")
+        from nanoxpu.atom_catalog import scheduler_profile_plan
+        from nanoxpu.engine.policy import FCFSPrefill, GreedyPrefill, PrefillSnapshot, checked_admission
+        target = scheduler_profile_plan(profile)
+        atom = next(a for a in target.atoms if "sched.prefill@1" in a.provides)
+        current = next(a for a in self.scheduler.atom_plan.atoms if "sched.prefill@1" in a.provides)
+        decode_atom = next(a for a in self.scheduler.atom_plan.atoms if "sched.decode@1" in a.provides)
+        policy = self.scheduler.prefill_policy if current == atom else (
+            FCFSPrefill() if profile == "fcfs" else GreedyPrefill())
+        expected = 0 if profile == "fcfs" else 2
+
+        def verify(prefill, _decode):
+            return (checked_admission(prefill, PrefillSnapshot(2, 5, 0)) == 2 and
+                    checked_admission(prefill, PrefillSnapshot(2, 5, 1)) == expected and
+                    checked_admission(prefill, PrefillSnapshot(5, 2, 1)) == 2)
+
+        self._applying = True
+        try:
+            return self.scheduler.apply_policies(
+                base_identity=base_identity, prefill=policy, prefill_atom=atom,
+                decode=self.scheduler.decode_policy, decode_atom=decode_atom,
+                quiesce=self._empty_for_change, verify=verify)
+        finally:
+            self._applying = False
+            if self.scheduler.policy_failed or not self.scheduler.atoms.ready:
+                self._execution_failed = True
+
+    def apply_healthy(self):
+        return (not self._execution_failed and not self._closed and self.host_atoms.ready and
+                self.model_runner.platform_atoms.ready and not getattr(self.model_runner, "change_failed", False))
 
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+        self._require_serving()
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
+        return seq
+
+    def abort_request(self, seq: Sequence):
+        self._require_serving()
+        self.model_runner.platform_atoms.get("platform.device@1").synchronize()
+        self.scheduler.cancel(seq)
 
     def step(self):
-        seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        return outputs, num_tokens
+        self._require_serving()
+        self._in_step = True
+        try:
+            return self.host_step.get().run()
+        except BaseException:
+            self._execution_failed = True
+            raise
+        finally:
+            self._in_step = False
 
     def is_finished(self):
         return self.scheduler.is_finished()

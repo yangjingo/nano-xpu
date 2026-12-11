@@ -16,7 +16,7 @@ class ChatRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     model: str = Field(min_length=1)
     messages: list[Message] = Field(min_length=1)
-    temperature: float = Field(default=0.6, gt=1e-10, allow_inf_nan=False)
+    temperature: float = Field(default=0.6, ge=0, allow_inf_nan=False)
     max_tokens: int = Field(default=64, gt=0)
     stream: bool = False
     n: int = Field(default=1, ge=1, le=1)
@@ -38,13 +38,6 @@ class ChatRequest(BaseModel):
     def router_default_booleans(cls, value):
         if type(value) is not bool:
             raise ValueError("router default flags must be booleans")
-        return value
-
-    @field_validator("stream")
-    @classmethod
-    def non_streaming_only(cls, value):
-        if value:
-            raise ValueError("stream=true is not supported")
         return value
 
 
@@ -100,6 +93,13 @@ class DecodeKV(StrictMetadata):
 
 
 class StageRequest(ChatRequest):
+    @field_validator("stream")
+    @classmethod
+    def non_streaming_only(cls, value):
+        if value:
+            raise ValueError("P/D workers require stream=false")
+        return value
+
     _request_id: str = PrivateAttr(default="")
 
     @property
