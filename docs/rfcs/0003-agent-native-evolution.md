@@ -442,7 +442,7 @@ TP collective Graph/KV 原地在线重建、整仓共享模块的在线 reload�
 | 组件 | 已实现 | 取舍 |
 | --- | --- | --- |
 | Unit Manifest | 55 份独立声明（含变体和 node_snapshot），内置实际 Plan 从声明装载 | 使用可被 Python 3.10 标准库解析的纯字面量 `nanoxpu/units/*.py`，通过 ast.literal_eval 读取，不执行。声明归稳定框架输入；变更默认整仓重启，非 RSInfer TOML 格式。 |
-| Runtime | 每个实例记录捕获的 Provider InstanceId；ServiceRef 拒绝已卸载/替换的服务 | HostStep 和 Worker Step 实际使用 generation-checked handle；其它内部 provider 可直接传递，未实现透明代理全集。 |
+| Runtime | 每个实例记录捕获的 Provider InstanceId；ServiceRef 拒绝已卸载/替换的服务；UnitRuntime 暴露单调递增的进程内 registry_epoch | HostStep 和 Worker Step 实际使用 generation-checked handle；registry_epoch 只用于本进程注册表自省，不等同于调度域/TP 全局事务 epoch；其它内部 provider 可直接传递，未实现透明代理全集。 |
 | EffectScope | 逆序可撤销登记；ModelExecution 绑定 attention/ffn/dense/collective/pointwise 并恢复原对象；SourceSnapshot 装载/关闭模块注册 | 安全 fence/undo 失败阻断上游释放，保留重试资源；未引入 RSInfer 通用 ctx.register/config hook 全集。 |
 | Source package | Python 目录快照、包内相对 import、私有模块命名空间；完整内容哈希，旧版本回滚及 journal 恢复 | 仅明确提供的纯 Python logic 包，外部绝对 import 仍使用已安装环境；native/framework 变化走 restart，非整仓在线 sys.modules 清理。 |
 | Node snapshot | 固定 Git revision 的 bundle 分块上传、digest、续传、原子物化到本地 checkout、再次核对完整 tracked tree | 通过既有 SSH Helper；bundle 包含该提交可达历史，必须经操作员授权且限制 128 MiB。不能自动安装依赖、分配 GPU 或覆盖旧运行 checkout。 |
