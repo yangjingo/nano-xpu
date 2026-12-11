@@ -1,0 +1,100 @@
+from types import SimpleNamespace
+import pytest
+
+from nanoxpu.atoms import Atom, Bound, Bindings, resolve
+from nanoxpu.context import ConfigDecl, ConfigStore, ResourceLeases, RuntimeFlags, observe_values
+
+
+def declarations():
+    return (
+        ConfigDecl("limit", "scheduler", int, 8, "live", ("scheduler",),
+                   validator=lambda v: 1 <= v <= 8),
+        ConfigDecl("policy", "scheduler", str, "fcfs", "plan", ("scheduler",)),
+        ConfigDecl("device", "worker", str, "cpu", "startup", ("worker",)),
+    )
+
+
+def test_config_reads_binding_actions_and_instance_hooks():
+    store = ConfigStore(declarations())
+    seen = []
+    undo = store.on_config("limit", reader="scheduler", instance="s1", handler=seen.append)
+    assert store.read("limit", reader="scheduler", instance="s1", phase="startup") == 8
+    with store.plan_scope("scheduler", "s1", "scheduler-plan"):
+        assert store.read("policy", reader="scheduler", instance="s1", phase="plan_build",
+                          plan_id="scheduler-plan") == "fcfs"
+    live = store.stage({"limit": 4}, base_epoch=0)
+    assert store.commit(live).epoch == 1 and seen == [4]
+    plan = store.stage({"policy": "greedy"}, base_epoch=1)
+    assert plan.rebuild_plans == ("scheduler-plan",)
+    assert store.commit(plan, apply=lambda actions: True).epoch == 2
+    startup = store.stage({"device": "cuda"}, base_epoch=2)
+    assert startup.startup_units == ("worker",)
+    with pytest.raises(RuntimeError, match="requires Unit/plan actions"):
+        store.commit(startup)
+    store.abort(startup)
+    undo()
+    assert store.audit_reader("scheduler")["unused"] == ()
+
+
+def test_config_hook_failure_rolls_back_prior_hooks_and_does_not_advance_epoch():
+    store = ConfigStore(declarations())
+    values = []
+    store.on_config("limit", reader="scheduler", instance="a", handler=values.append)
+    def fail(value):
+        if value == 4:
+            raise RuntimeError("hook failed")
+    store.on_config("limit", reader="scheduler", instance="b", handler=fail)
+    candidate = store.stage({"limit": 4}, base_epoch=0)
+    with pytest.raises(RuntimeError, match="hook failed"):
+        store.commit(candidate)
+    assert values == [4, 8]
+    assert store.epoch == 0 and store.values["limit"] == 8
+
+
+def test_context_factory_exposes_only_declared_dependencies_and_unwinds_effects():
+    state = Atom("state", "state", "state", ("state@1",), owner="test")
+    logic = Atom("logic", "logic", "logic", ("logic@1",), ("state@1",))
+    plan = resolve((state, logic))
+    store = ConfigStore((ConfigDecl("limit", "logic", int, 8, "live", ("logic",)),))
+    values, released = [], []
+    def make(deps):
+        assert deps.context.config("limit") == 8
+        deps.context.on_config("limit", values.append)
+        deps.context.effect(lambda: (released.append("effect"), lambda: released.append("undo"))[1])
+        assert deps.context.use("state@1") == "state"
+        return Bound("logic")
+    runtime = Bindings(plan, {"state": lambda _: Bound("state"), "logic": make},
+                       config_store=store).start()
+    store.commit(store.stage({"limit": 4}, base_epoch=0))
+    assert values == [4]
+    runtime.close()
+    assert released == ["effect", "undo"]
+    with pytest.raises(KeyError):
+        make(SimpleNamespace(context=SimpleNamespace(use=lambda _: None)))
+
+
+def test_flags_capture_values_and_resources_release_in_reverse():
+    flags = RuntimeFlags()
+    flags.set("mode", "eager")
+    observed = []
+    with observe_values(observed.append):
+        assert flags.get("mode") == "eager"
+    assert observed[0].source == "flag" and observed[0].value == "eager"
+    flags.set("mode", "graph")
+    assert observed[0].current() == "graph"
+    class Stream:
+        def __init__(self): self.closed = 0
+        def close(self): self.closed += 1
+    stream = Stream()
+    leases = ResourceLeases(lambda _: stream)
+    first, release_a = leases.lease_stream("a", "compute")
+    second, release_b = leases.lease_stream("b", "compute")
+    assert first is second is stream and not stream.closed
+    release_a()
+    assert not stream.closed
+    release_b()
+    assert stream.closed == 1
+    buf = SimpleNamespace(closed=False, close=lambda: setattr(buf, "closed", True))
+    value, release = leases.lease_buffer("a", "scratch", lambda: buf)
+    release()
+    assert value.closed

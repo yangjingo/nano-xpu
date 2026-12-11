@@ -212,7 +212,7 @@ class Bindings:
     Bound.start runs only after ownership is recorded. Its close must be safe
     after partial initialization. A failed close keeps the dependency chain alive.
     """
-    def __init__(self, plan: Plan, factories):
+    def __init__(self, plan: Plan, factories, *, config_store=None, flags=None, resources=None):
         if resolve(plan.atoms, plan.capabilities) != plan:
             raise ValueError("bindings require a resolved plan")
         self.plan = plan
@@ -226,6 +226,8 @@ class Bindings:
         self._disposed = set()
         self._owned = []
         self._values = {}
+        self._contexts = {}
+        self.config_store, self.flags, self.resources = config_store, flags, resources
         self.ready = False
         self.closed = False
         self.factories = MappingProxyType(dict(factories))
@@ -250,20 +252,45 @@ class Bindings:
         return self
 
     def _load(self, atom):
-        deps = MappingProxyType({c: self._values[c] for c in atom.requires})
+        from nanoxpu.context import UnitContext, UnitDependencies
+        deps_values = {c: self._values[c] for c in atom.requires}
         providers = {c: a.id for a in self.plan.atoms for c in a.provides}
-        captured = {c: self._instances[providers[c]] for c in atom.requires if c not in atom.startup_only}
-        resource = self.factories[atom.id](deps)
-        if not isinstance(resource, Bound):
-            raise TypeError(f"{atom.id}: factory must return Bound")
-        self._owned.append((atom, resource))
-        self._disposed.discard(atom.id)
-        self._instances[atom.id] = uuid4().hex
+        captured = {c: self._instances[providers[c]] for c in atom.requires
+                    if c not in atom.startup_only and c not in atom.by_value}
+        instance_id = uuid4().hex
+        self._instances[atom.id] = instance_id
         self._dependency_instances[atom.id] = captured
-        if resource.start is not None:
-            resource.start()
-        self._values.update({c: resource.value for c in atom.provides})
-        self._active.add(atom.id)
+        effects = EffectScope()
+        context = UnitContext(atom.id, instance_id, deps_values, config_store=self.config_store,
+                              flags=self.flags, resources=self.resources, effects=effects)
+        self._contexts[atom.id] = context
+        # Own the effect scope before executing factory code. If construction
+        # raises after registering callbacks/leases, close() still sees them.
+        placeholder = Bound(None, effects.close)
+        self._owned.append((atom, placeholder))
+        self._disposed.discard(atom.id)
+        try:
+            resource = self.factories[atom.id](UnitDependencies(deps_values, context))
+            if not isinstance(resource, Bound):
+                raise TypeError(f"{atom.id}: factory must return Bound")
+
+            def close():
+                effects.close()
+                if resource.close is not None and resource.close() is not None:
+                    raise RuntimeError("close must return None after safe release")
+
+            owned = Bound(resource.value, close, resource.start)
+            self._owned[-1] = (atom, owned)
+            if owned.start is not None:
+                owned.start()
+            context.activate()
+            self._values.update({c: resource.value for c in atom.provides})
+            self._active.add(atom.id)
+        except BaseException:
+            # If the placeholder is still installed, retain it for a later
+            # cleanup retry. If the real Bound is installed, the caller's
+            # transaction unwinds it through the ordinary reverse-order path.
+            raise
 
     def _unload(self, atom_id):
         for index in range(len(self._owned) - 1, -1, -1):
@@ -277,6 +304,7 @@ class Bindings:
             self._disposed.add(atom.id)
             self._instances.pop(atom.id, None)
             self._dependency_instances.pop(atom.id, None)
+            self._contexts.pop(atom.id, None)
             for contract in atom.provides:
                 self._values.pop(contract, None)
             return

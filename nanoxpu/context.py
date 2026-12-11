@@ -87,8 +87,9 @@ class ConfigStore:
         self.owner = get_ident()
         self.instance = uuid4().hex
         self.epoch = 0
+        declarations = tuple(declarations)
         self.declarations = {d.key: d for d in declarations}
-        if len(self.declarations) != len(tuple(declarations)):
+        if len(self.declarations) != len(declarations):
             raise ValueError("duplicate config key")
         values = {} if values is None else dict(values)
         if set(values) - self.declarations.keys():

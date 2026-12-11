@@ -41,8 +41,9 @@ class ProviderRegistry:
             result[atom.id] = provider.factory
         return result
 
-    def bind(self, plan, *, available_capabilities):
-        return Bindings(plan, self.factories(plan, available_capabilities=available_capabilities))
+    def bind(self, plan, *, available_capabilities, config_store=None, flags=None, resources=None):
+        return Bindings(plan, self.factories(plan, available_capabilities=available_capabilities),
+                        config_store=config_store, flags=flags, resources=resources)
 
 
 def select_factories(default: Plan, factories, *, selected: Plan | None = None, alternatives=()):
@@ -67,6 +68,7 @@ def select_factories(default: Plan, factories, *, selected: Plan | None = None, 
     return target, registry.factories(target, available_capabilities=default.capabilities)
 
 
-def bind_registered(default: Plan, factories, *, selected: Plan | None = None, alternatives=()):
+def bind_registered(default: Plan, factories, *, selected: Plan | None = None, alternatives=(),
+                    config_store=None, flags=None, resources=None):
     target, bound_factories = select_factories(default, factories, selected=selected, alternatives=alternatives)
-    return Bindings(target, bound_factories)
+    return Bindings(target, bound_factories, config_store=config_store, flags=flags, resources=resources)
