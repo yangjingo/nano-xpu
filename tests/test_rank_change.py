@@ -118,7 +118,12 @@ def test_missing_ack_is_not_success_or_safe_rollback():
 def peer_loses_commit_ack(conn):
     txid, base, target, base_epoch = conn.recv()
     conn.send((txid, "prepared", target, base_epoch))
-    assert conn.recv() == (txid, "commit", target, base_epoch + 1)
+    while True:
+        message = conn.recv()
+        if message == (txid, "heartbeat", base_epoch):
+            continue
+        assert message == (txid, "commit", target, base_epoch + 1)
+        break
     conn.close()  # Simulate rank death immediately after the commit decision.
 
 
