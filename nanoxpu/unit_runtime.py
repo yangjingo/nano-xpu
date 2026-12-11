@@ -34,8 +34,10 @@ class UnitRuntime:
     unloads active dependents in reverse load order; they remain registered PENDING
     and automatically reactivate if the contract is provided again.
     """
-    def __init__(self, *, config_store=None, flags=None, resources=None):
+    def __init__(self, *, config_store=None, flags=None, resources=None, raise_on_failure=False):
         self.owner = get_ident()
+        self.instance_id = uuid4().hex
+        self.raise_on_failure = raise_on_failure
         self.config_store = config_store
         self.flags = flags if flags is not None else RuntimeFlags()
         self.resources = resources if resources is not None else ResourceLeases()
@@ -104,10 +106,13 @@ class UnitRuntime:
                 self.owned[unit_id].close()
             except BaseException as cleanup:
                 self.diagnostics.append({"unit": unit_id, "phase": "cleanup", "error": repr(cleanup)})
+                self.load_order.append(unit_id)
                 raise RuntimeError(f"{unit_id} failed and cleanup is still owned") from cleanup
             self.owned.pop(unit_id, None)
             self.contexts.pop(unit_id, None)
             self.instances.pop(unit_id, None)
+            if self.raise_on_failure:
+                raise
 
     def _activate_pending(self):
         progress = True
@@ -116,7 +121,7 @@ class UnitRuntime:
             for unit_id, spec in tuple(self.specs.items()):
                 if self.states.get(unit_id) != "PENDING":
                     continue
-                if all(contract in self.services for contract in spec.atom.requires):
+                if all(self.states.get(self.providers.get(c)) == "ACTIVE" for c in spec.atom.requires):
                     self._load(unit_id)
                     progress = True
 
@@ -127,6 +132,7 @@ class UnitRuntime:
         if unit_id in self.owned:
             self.owned[unit_id].close()
             self.owned.pop(unit_id)
+            self.load_order.remove(unit_id)
         self.contexts.pop(unit_id, None)
         self.instances.pop(unit_id, None)
         self.states[unit_id] = "PENDING"
@@ -139,6 +145,7 @@ class UnitRuntime:
             if unit_id in self.owned:
                 self.owned[unit_id].close()
                 self.owned.pop(unit_id)
+                self.load_order.remove(unit_id)
             self.contexts.pop(unit_id, None)
             self.instances.pop(unit_id, None)
             self.states[unit_id] = "DISPOSED" if final else "PENDING"
@@ -195,7 +202,7 @@ class UnitRuntime:
         return self.services.get(contract, default)
 
     def reference(self, contract):
-        value = self.use(contract)
+        self.use(contract)
         provider = self.providers[contract]
         return UnitServiceRef(self, contract, provider, self.instances[provider])
 
@@ -206,6 +213,19 @@ class UnitRuntime:
                 "diagnostics": tuple(self.diagnostics),
                 "config_reads": {name: self.config_store.audit_reader(name)
                                  for name in self.states} if self.config_store else {}}
+
+    def plan_snapshot(self, plan):
+        """Report the public binding shape for a service running an installed plan."""
+        result = self.snapshot()
+        rows = []
+        for atom in plan.atoms:
+            rows.append({"id": atom.id, "kind": atom.kind, "impl": atom.impl,
+                         "provides": atom.provides, "requires": atom.requires, "status": self.states[atom.id],
+                         "instance_id": self.instances.get(atom.id),
+                         "dependency_instances": {c: self.instances.get(self.providers.get(c))
+                                                  for c in atom.requires if c not in atom.startup_only and c not in atom.by_value}})
+        return {**result, "instance_id": self.instance_id, "plan_identity": plan.identity, "atoms": rows,
+                "ready": all(r["status"] == "ACTIVE" for r in rows), "closed": self.closed, "epoch": 0}
 
     def close(self):
         self._check()

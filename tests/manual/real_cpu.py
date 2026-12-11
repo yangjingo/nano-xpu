@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import gc
 import json
 import os
+import secrets
 from pathlib import Path
 import sys
 import subprocess
@@ -216,9 +217,19 @@ def exercise_http(root, model, expected, tokenizer, router):
                "--max-num-batched-tokens", "128", "--max-num-seqs", "1", "--cpu-kv-blocks", "8"]
     with ExitStack() as stack, httpx.Client(timeout=60, trust_env=False) as client:
         log = root / "real-worker.log"
-        worker = stack.enter_context(process(command, log))
+        token = secrets.token_urlsafe(32)
+        command.append("--track-trial")
+        worker = stack.enter_context(process(command, log, env={**os.environ, "NANO_XPU_INTERNAL_TOKEN": token}))
         wait_http(worker_url, worker, log)
         output = {"http": check_response(client, worker_url, expected, tokenizer)}
+        response = client.get(worker_url + "/internal/atoms", headers={"Authorization": "Bearer " + token})
+        response.raise_for_status()
+        snapshot = response.json()
+        assert snapshot["engine"]["load_order"] == ["service_engine", "service_capabilities"]
+        assert all(row["status"] == "ACTIVE" for row in snapshot["engine"]["atoms"])
+        trial = snapshot["runtime"]["trial"]
+        assert trial["inputs"]["kernel_locks"]["gqa"] == snapshot["runtime"]["local_worker"]["kernel_locks"]["gqa"]
+        output["http_trial"] = trial["identity"]
         output["stream"] = check_stream(client, worker_url, output["http"])
         if router:
             url = f"http://127.0.0.1:{router_port}"

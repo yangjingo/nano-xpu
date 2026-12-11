@@ -75,3 +75,26 @@ def test_unit_dependency_close_failure_keeps_provider_owned():
     runtime.unregister("provider")
     assert runtime.states.get("consumer") == "PENDING"
     runtime.close()
+
+
+def test_failed_start_retains_dependency_until_cleanup_succeeds():
+    runtime = UnitRuntime(raise_on_failure=True)
+    provider = Atom("provider", "state", "provider", ("provider@1",), owner="test")
+    consumer = Atom("consumer", "logic", "consumer", ("consumer@1",), ("provider@1",))
+    closed = []
+    allow_close = False
+    def fail_start():
+        raise RuntimeError("start failed")
+    def close_consumer():
+        if not allow_close:
+            raise RuntimeError("not fenced")
+        closed.append("consumer")
+    runtime.register(provider, lambda _: Bound("live", lambda: closed.append("provider")))
+    with pytest.raises(RuntimeError, match="cleanup is still owned"):
+        runtime.register(consumer, lambda _: Bound(None, close_consumer, fail_start))
+    with pytest.raises(RuntimeError, match="not fenced"):
+        runtime.close()
+    assert not closed and runtime.states["provider"] == "ACTIVE"
+    allow_close = True
+    runtime.close()
+    assert closed == ["consumer", "provider"]

@@ -22,6 +22,7 @@ from nanoxpu.atom_catalog import frontend_plan, service_engine_plan
 from nanoxpu.atom_registry import bind_registered, select_factories
 from nanoxpu.atoms import Bound, Plan, change_plan
 from nanoxpu.atom_manifest import parse_manifest
+from nanoxpu.unit_runtime import UnitRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -132,12 +133,15 @@ class EngineService:
                 raise RuntimeError("P/D cannot become ready without an initialized connector and KV layout")
             return Bound(capabilities)
 
-        self.engine_atoms = bind_registered(service_engine_plan(impl), {
-            "service_engine": lambda _: Bound(engine, engine.close, engine.start),
-            "service_capabilities": bind_metadata,
-        })
-        self.engine_atoms.start()
-        self.capabilities = self.engine_atoms.get("service.capabilities@1")
+        self.service_plan = service_engine_plan(impl)
+        self.engine_atoms = UnitRuntime(raise_on_failure=True)
+        factories = {"service_engine": lambda _: Bound(engine, engine.close, engine.start),
+                     "service_capabilities": bind_metadata}
+        # Register consumers first. The engine owner's successful start publishes
+        # the provider and wakes the capability check before HTTP admission opens.
+        for atom in reversed(self.service_plan.atoms):
+            self.engine_atoms.register(atom, factories[atom.id])
+        self.capabilities = self.engine_atoms.use("service.capabilities@1")
 
     def close_engine(self):
         if self.engine_atoms is not None:
@@ -146,7 +150,7 @@ class EngineService:
 
     async def runtime_snapshot(self):
         def inspect_engine():
-            result = self.engine_atoms.snapshot()
+            result = self.engine_atoms.plan_snapshot(self.service_plan)
             snapshot = getattr(self.engine, "inspect_atoms", None) or getattr(self.engine, "runtime_snapshot", None)
             return {"binding": result, "runtime": snapshot() if callable(snapshot) else None}
 

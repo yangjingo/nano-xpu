@@ -257,6 +257,7 @@ def test_frontend_and_owner_thread_engine_have_actual_atom_snapshots(tmp_path):
             report = await app.state.service.runtime_snapshot()
             assert {a["status"] for a in report["frontend"]["atoms"]} == {"ACTIVE"}
             assert {a["status"] for a in report["engine"]["atoms"]} == {"ACTIVE"}
+            assert report["engine"]["load_order"] == ("service_engine", "service_capabilities")
             assert app.state.service.engine is engine
             assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
         assert app.state.service.frontend_atoms.closed
