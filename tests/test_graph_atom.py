@@ -52,6 +52,7 @@ def test_capture_rejects_changed_storage_before_any_replay():
     plan = cuda_execution_plan(False)
     address = [1, 1234]
     resources = {a.id: (lambda _: Bound(object())) for a in plan.atoms}
+    resources["model_exec"] = lambda _: Bound(SimpleNamespace(capture_value=lambda: ("model", "ops")))
     resources["physical_kv"] = lambda _: Bound(SimpleNamespace(storage_token=lambda: tuple(address)))
     runtime = Bindings(plan, resources).start()
     guard = runtime.capture_guard("cuda_graph")
@@ -61,4 +62,30 @@ def test_capture_rejects_changed_storage_before_any_replay():
                             device=object(), check_capture=guard)
     with pytest.raises(RuntimeError, match="stale artifact"):
         graph.replay(None, None, None)
+    runtime.close()
+
+
+def test_by_value_capture_rejects_changed_operator_fingerprint():
+    from nanoxpu.atoms import Bindings, Bound
+    plan = cuda_execution_plan(False)
+    value = ["model", "old-ops"]
+    resources = {a.id: (lambda _: Bound(object())) for a in plan.atoms}
+    resources["model_exec"] = lambda _: Bound(SimpleNamespace(capture_value=lambda: tuple(value)))
+    resources["physical_kv"] = lambda _: Bound(SimpleNamespace(storage_token=lambda: (1, 4096)))
+    runtime = Bindings(plan, resources).start()
+    guard = runtime.capture_guard("cuda_graph")
+    guard()
+    value[1] = "new-ops"
+    with pytest.raises(RuntimeError, match="stale artifact"):
+        guard()
+    runtime.close()
+
+
+def test_capture_requires_explicit_value_and_address_contracts():
+    from nanoxpu.atoms import Bindings, Bound
+    plan = cuda_execution_plan(False)
+    resources = {a.id: (lambda _: Bound(object())) for a in plan.atoms}
+    runtime = Bindings(plan, resources).start()
+    with pytest.raises(TypeError, match="capture_value"):
+        runtime.capture_guard("cuda_graph")
     runtime.close()

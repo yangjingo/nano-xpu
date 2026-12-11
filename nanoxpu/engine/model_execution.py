@@ -32,6 +32,12 @@ class ModelExecution:
             self.effects.assign(layer, "ffn_executor", self.ffn)
         self.ready = True
 
+    def capture_value(self):
+        if not self.ready:
+            raise RuntimeError("model execution is not bound")
+        return (id(self.model), id(self.attention), id(self.ffn), id(self.dense),
+                id(self.collective), id(self.pointwise))
+
     def forward(self, ids, positions):
         if not self.ready:
             raise RuntimeError("model execution not bound")

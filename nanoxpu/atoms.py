@@ -389,15 +389,30 @@ class Bindings:
         return self._values[contract]
 
     def capture_guard(self, atom_id):
-        """Bind captured instance identities once. Address providers expose a storage token."""
+        """Capture by-address storage generations and explicit by-value fingerprints."""
         self._check_owner()
         atom = next(a for a in self.plan.atoms if a.id == atom_id)
         providers = {c: a.id for a in self.plan.atoms for c in a.provides}
-        ids = tuple(providers[c] for c in atom.by_address + atom.by_value)
-        addresses = tuple(self._values[c].storage_token for c in atom.by_address)
+        address_ids = tuple(providers[c] for c in atom.by_address)
+        address_values = tuple(self._values[c] for c in atom.by_address)
+        value_values = tuple(self._values[c] for c in atom.by_value)
+
+        def storage_token(value):
+            token = getattr(value, "storage_token", None)
+            if token is None:
+                raise TypeError("by-address provider must expose storage_token")
+            return token() if callable(token) else token
+
+        def value_token(value):
+            capture = getattr(value, "capture_value", None)
+            if not callable(capture):
+                raise TypeError("by-value provider must expose capture_value")
+            return capture()
 
         def signature():
-            return tuple(self._instances.get(i) for i in ids), tuple(read() for read in addresses)
+            return (tuple(self._instances.get(i) for i in address_ids),
+                    tuple(storage_token(value) for value in address_values),
+                    tuple(value_token(value) for value in value_values))
 
         captured = signature()
         def check():
