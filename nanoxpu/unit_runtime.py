@@ -42,6 +42,8 @@ class UnitRuntime:
     def __init__(self, *, config_store=None, flags=None, resources=None, raise_on_failure=False):
         self.owner = get_ident()
         self.instance_id = uuid4().hex
+        # Process-local registry revision; distinct from scheduler/TP transaction epochs.
+        self.registry_epoch = 0
         self.raise_on_failure = raise_on_failure
         self.config_store = config_store
         self.flags = flags if flags is not None else RuntimeFlags()
@@ -70,6 +72,7 @@ class UnitRuntime:
         for contract in atom.provides:
             self.providers[contract] = atom.id
         self.states[atom.id] = "PENDING"
+        self.registry_epoch += 1
         self._activate_pending()
         return self.states[atom.id]
 
@@ -142,6 +145,7 @@ class UnitRuntime:
         self.contexts.pop(unit_id, None)
         self.instances.pop(unit_id, None)
         self.states[unit_id] = "PENDING"
+        self.registry_epoch += 1
         self._activate_pending()
         return self.states[unit_id]
 
@@ -174,6 +178,7 @@ class UnitRuntime:
         self._check()
         if unit_id not in self.specs:
             raise KeyError(unit_id)
+        self.registry_epoch += 1
         affected = {unit_id}
         contracts = set(self.specs[unit_id].atom.provides)
         while True:
@@ -221,6 +226,7 @@ class UnitRuntime:
         self._check()
         return {"states": dict(self.states), "instances": dict(self.instances),
                 "services": sorted(self.services), "load_order": tuple(self.load_order),
+                "registry_epoch": self.registry_epoch,
                 "diagnostics": tuple(self.diagnostics),
                 "config_reads": {name: self.config_store.audit_reader(name)
                                  for name in self.states} if self.config_store else {}}
@@ -236,10 +242,11 @@ class UnitRuntime:
                          "dependency_instances": {c: self.instances.get(self.providers.get(c))
                                                   for c in atom.requires if c not in atom.startup_only and c not in atom.by_value}})
         return {**result, "instance_id": self.instance_id, "plan_identity": plan.identity, "atoms": rows,
-                "ready": all(r["status"] == "ACTIVE" for r in rows), "closed": self.closed, "epoch": 0}
+                "ready": all(r["status"] == "ACTIVE" for r in rows), "closed": self.closed}
 
     def close(self):
         self._check()
+        self.registry_epoch += 1
         for unit_id in reversed(tuple(self.load_order)):
             self._unload(unit_id, final=True)
         for unit_id in tuple(self.specs):
