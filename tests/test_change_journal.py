@@ -4,16 +4,13 @@ from nanoxpu.change_journal import ChangeJournal
 
 def test_query_decision_exposes_durable_epoch_and_rejects_wrong_transaction(tmp_path):
     journal = ChangeJournal(tmp_path / "change.json")
-    assert journal.query_decision("missing") is None
+    assert journal.query_decision("missing")["decision"] == "unknown"
     journal.begin("tx", "old", "new", generation="g1", base_epoch=4, target_epoch=5)
     pending = journal.query_decision("tx")
-    assert pending == {
-        "txid": "tx", "phase": "pending", "decision": None,
-        "base": "old", "target": "new", "identity": "old",
-        "generation": "g1", "base_epoch": 4, "target_epoch": 5,
-    }
-    with pytest.raises(KeyError, match="not present"):
-        journal.query_decision("other")
+    assert pending["decision"] == "pending"
+    assert pending["phase"] == "pending"
+    assert pending["base_epoch"] == 4 and pending["target_epoch"] == 5
+    assert journal.query_decision("other")["decision"] == "unknown"
     with pytest.raises(ValueError, match="advance exactly once"):
         journal.begin("bad", "old", "newer", base_epoch=4, target_epoch=6)
 

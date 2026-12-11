@@ -40,13 +40,14 @@ class ChangeJournal:
             raise ValueError("transaction id is required")
         with file_lock(self.lock):
             record = self.read()
-            if record is None:
-                return None
-            if record.get("txid") != txid:
-                raise KeyError("transaction is not present in this journal")
-            keys = ("txid", "phase", "decision", "base", "target", "identity",
+            if record is None or record.get("txid") != txid:
+                return {"txid": txid, "phase": "unknown", "decision": "unknown"}
+            keys = ("txid", "phase", "base", "target", "identity",
                     "generation", "base_epoch", "target_epoch")
-            return {key: record.get(key) for key in keys}
+            result = {key: record.get(key) for key in keys}
+            result["decision"] = record.get("decision") or (
+                "pending" if record.get("phase") in ("pending", "recovering") else "unknown")
+            return result
 
     def _write(self, record):
         durable_json(self.path, record)
