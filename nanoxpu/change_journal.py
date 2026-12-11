@@ -34,12 +34,32 @@ class ChangeJournal:
     def read(self):
         return read_json(self.path)
 
+    def query_decision(self, txid):
+        """Return the durable decision for one transaction, or None if absent."""
+        if not isinstance(txid, str) or not txid:
+            raise ValueError("transaction id is required")
+        with file_lock(self.lock):
+            record = self.read()
+            if record is None:
+                return None
+            if record.get("txid") != txid:
+                raise KeyError("transaction is not present in this journal")
+            keys = ("txid", "phase", "decision", "base", "target", "identity",
+                    "generation", "base_epoch", "target_epoch")
+            return {key: record.get(key) for key in keys}
+
     def _write(self, record):
         durable_json(self.path, record)
 
-    def begin(self, txid, base, target, *, generation="", plans=None, mode="apply", processes=(), trials=None):
+    def begin(self, txid, base, target, *, generation="", plans=None, mode="apply",
+              processes=(), trials=None, base_epoch=None, target_epoch=None):
         if mode not in ("apply", "restart"):
             raise ValueError("unknown change mode")
+        if base_epoch is not None:
+            if type(base_epoch) is not int or base_epoch < 0 or target_epoch != base_epoch + 1:
+                raise ValueError("transaction epochs must advance exactly once")
+        elif target_epoch is not None:
+            raise ValueError("target epoch requires a base epoch")
         with file_lock(self.lock):
             old = self.read()
             if old is not None:
@@ -54,7 +74,8 @@ class ChangeJournal:
                     raise ValueError("journal manifests do not match change identities")
             self._write({"txid": txid, "base": base, "target": target,
                         "generation": generation, "phase": "pending", "decision": None,
-                        "identity": base, "plans": plans, "mode": mode, "processes": list(processes), "trials": trials})
+                        "identity": base, "plans": plans, "mode": mode, "processes": list(processes),
+                        "trials": trials, "base_epoch": base_epoch, "target_epoch": target_epoch})
 
     def decide(self, txid, decision):
         if decision not in ("commit", "abort"):
@@ -69,12 +90,16 @@ class ChangeJournal:
                           identity=record["target"] if decision == "commit" else record["base"])
             self._write(record)
 
-    def resumed(self, txid, identity):
+    def resumed(self, txid, identity, *, epoch=None):
         with file_lock(self.lock):
             record = self.read()
             if (record is None or record["txid"] != txid or record["phase"] != "decided"
                     or record["identity"] != identity):
                 raise RuntimeError("resume does not match durable decision")
+            expected_epoch = (record.get("target_epoch") if record["decision"] == "commit"
+                              else record.get("base_epoch"))
+            if epoch is not None and expected_epoch is not None and epoch != expected_epoch:
+                raise RuntimeError("resume epoch does not match durable decision")
             record["phase"] = "resumed"
             self._write(record)
 
