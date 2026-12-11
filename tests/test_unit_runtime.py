@@ -40,6 +40,36 @@ def test_provider_removal_unloads_dependents_then_reactivates_them_on_reprovide(
     runtime.close()
 
 
+def test_unit_service_reference_is_invalidated_when_consumer_generation_is_replaced():
+    runtime = UnitRuntime()
+    provider = Atom("provider", "state", "provider", ("provider@1",), owner="test")
+    consumer = Atom("consumer", "logic", "consumer", ("consumer@1",), ("provider@1",))
+    references = []
+
+    runtime.register(provider, lambda _: Bound("provider"))
+
+    def make_consumer(deps):
+        reference = deps.context.reference("provider@1")
+        references.append(reference)
+        return Bound(reference)
+
+    runtime.register(consumer, make_consumer)
+    old = references[-1]
+    assert old.get() == "provider"
+
+    # Removing only the consumer leaves the provider generation untouched.
+    runtime.unregister("consumer")
+    with pytest.raises(RuntimeError, match="stale Unit service reference: consumer"):
+        old.get()
+
+    runtime.register(consumer, make_consumer)
+    current = references[-1]
+    assert current.get() == "provider"
+    with pytest.raises(RuntimeError, match="stale Unit service reference: consumer"):
+        old.get()
+    runtime.close()
+
+
 def test_failed_unit_is_cleaned_and_explicitly_retryable():
     runtime = UnitRuntime()
     attempts, events = [], []
