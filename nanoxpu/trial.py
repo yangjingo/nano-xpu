@@ -55,6 +55,7 @@ def trial_record(llm, atoms=None):
     payload = {"schema_version": 1, **deepcopy(llm._trial_inputs), "launch": launch,
                "max_num_seqs": llm.scheduler.max_num_seqs, "physical_blocks": config.num_kvcache_blocks,
                "host": atoms["host"]["plan_identity"], "scheduler": atoms["scheduler"]["plan_identity"],
+               "kernel_locks": atoms["local_worker"]["kernel_locks"],
                "worker": llm.model_runner.platform_atoms.plan.public_dict()}
     return {"identity": digest(payload), "inputs": payload}
 

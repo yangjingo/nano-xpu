@@ -74,6 +74,7 @@ def fixture(monkeypatch, reject_fence=False):
     runner.providers = (Provider(target_atom, lambda _: Bound("new")),)
     from nanoxpu.context import ConfigStore
     runner.context_store = ConfigStore(())
+    runner.gqa_lock = SimpleNamespace(identity="fixture-gqa-lock")
     runner.platform_atoms = Bindings(runner.default_plan, runner.default_factories, config_store=runner.context_store).start()
     runner.step_executor = runner.platform_atoms.reference("exec.step@1")
     events.clear()

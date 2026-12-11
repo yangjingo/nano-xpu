@@ -42,7 +42,6 @@ class ModelRunner:
         self.config = config
         self.context_store = config_store(config)
         self.kernel_catalog = KernelCatalog()
-        self.kernel_locks = {}
         hf_config = config.hf_config
         self.device = getattr(config, "device", "cuda")
         cpu = self.device == "cpu"
@@ -152,12 +151,14 @@ class ModelRunner:
                            "builtin-1", sha256_file(cuda_source), 100),
                 create_cuda_attention)
 
+        selection = self.kernel_catalog.select(
+            KernelRequest("gqa", self.device, "*", "paged", ("gqa", "causal", "paged-kv")))
+        self.gqa_lock = selection.lock()
+
         def bind_attention(deps):
-            device = deps.context.config("device")
-            selection = self.kernel_catalog.select(
-                KernelRequest("gqa", device, "*", "paged", ("gqa", "causal", "paged-kv")))
-            self.kernel_locks["gqa"] = selection.lock()
-            return Bound(selection.create())
+            if deps.context.config("device") != self.gqa_lock.spec.device:
+                raise ValueError("kernel lock and requested device differ")
+            return Bound(self.kernel_catalog.resolve(self.gqa_lock).create())
 
         default_dtype = torch.get_default_dtype()
         factories = {
@@ -420,6 +421,10 @@ class ModelRunner:
             raise RuntimeError("snapshot request is rank-local")
         self.change_conn.send((txid, "snapshot", self.runtime_snapshot()))
 
+    def plan_kernel_locks(self, plan):
+        builtin = next(a for a in self.default_plan.atoms if "attention.gqa@1" in a.provides)
+        return {"gqa": self.gqa_lock.identity} if builtin in plan.atoms else {}
+
     def runtime_snapshot(self):
         result = self.platform_atoms.snapshot()
         result["completed_steps"] = self.completed_steps
@@ -430,7 +435,7 @@ class ModelRunner:
         result["config_epoch"] = self.context_store.epoch
         result["config_reads"] = {atom.id: self.context_store.audit_reader(atom.id)
                                   for atom in self.platform_atoms.plan.atoms}
-        result["kernel_locks"] = {key: lock.identity for key, lock in self.kernel_locks.items()}
+        result["kernel_locks"] = self.plan_kernel_locks(self.platform_atoms.plan)
         return result
 
     def exit(self):

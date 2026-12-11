@@ -118,7 +118,9 @@ def exercise_runtime(root, model, short, long, outputs):
         at = perf_counter()
         original_trial = llm.trial_record()["identity"]
         result = llm.apply_worker_atoms(target, base_identity=base, base_epoch=0, base_trial=original_trial, verify=verify)
-        candidate_trial = llm.trial_record()["identity"]
+        record = llm.trial_record()
+        assert not record["inputs"]["kernel_locks"], "staged source must not claim the built-in GQA lock"
+        candidate_trial = record["identity"]
         assert runner.change_journal.read()["trials"] == {"base": original_trial, "target": candidate_trial}
         assert result["epoch"] == runtime.epoch == 1
         apply_ms = (perf_counter() - at) * 1000

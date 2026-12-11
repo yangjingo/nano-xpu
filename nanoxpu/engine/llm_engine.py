@@ -248,7 +248,8 @@ class LLMEngine:
             record = self.trial_record()
             if base_trial is not None and record["identity"] != base_trial:
                 raise ValueError("stale trial identity")
-            candidate = {**record["inputs"], "worker": target.public_dict()}
+            candidate = {**record["inputs"], "worker": target.public_dict(),
+                         "kernel_locks": self.model_runner.plan_kernel_locks(target)}
             options["trials"] = {"base": record["identity"], "target": digest(candidate)}
         if not impact["affected_atoms"]:
             return impact
