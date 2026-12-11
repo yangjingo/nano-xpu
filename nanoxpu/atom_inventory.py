@@ -34,6 +34,8 @@ STABLE_SOURCES = {
     "nanoxpu/doctor.py": "worker capability preflight",
     "nanoxpu/trial.py": "cold verification and trial provenance",
     "nanoxpu/config.py": "configuration contract",
+    "nanoxpu/context.py": "process-local config flags and resource context",
+    "nanoxpu/unit_runtime.py": "dynamic Unit lifecycle and dependency registry",
     "nanoxpu/runtime_identity.py": "runtime provenance",
     "nanoxpu/sampling_params.py": "request value contract",
     "nanoxpu/deployment/__init__.py": "package entry",
