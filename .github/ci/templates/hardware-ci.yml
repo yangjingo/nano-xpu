@@ -1,0 +1,106 @@
+name: Hardware CI (draft template)
+
+run-name: Hardware smoke / ${{ inputs.backend }}
+on:
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: Accelerator to validate
+        type: choice
+        options: [both, gpu, npu]
+        default: both
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GPU_IMAGE: vllm/vllm-openai:v0.34.0
+  NPU_IMAGE: quay.io/ascend/vllm-ascend:v0.30.0.post2
+  # Reserved for the next phase; this template does not load a model.
+  MODEL_ID: Qwen/Qwen3-0.6B
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require private CI repository and trusted main ref
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+          CONTROL_REF: ${{ github.ref }}
+        run: |
+          test "$PRIVATE_REPO" = true
+          test "$CONTROL_REF" = refs/heads/main
+
+  gpu:
+    needs: preflight
+    if: ${{ inputs.backend == 'both' || inputs.backend == 'gpu' }}
+    runs-on: [self-hosted, Linux, X64, nvidia]
+    timeout-minutes: 20
+    concurrency:
+      group: hardware-gpu
+      cancel-in-progress: false
+    steps:
+      - name: Check NVIDIA host and official image
+        run: |
+          set -euo pipefail
+          nvidia-smi
+          docker image inspect "$GPU_IMAGE" >/dev/null 2>&1 || \
+            docker pull --platform linux/amd64 "$GPU_IMAGE"
+          docker image inspect "$GPU_IMAGE" --format '{{.Id}} {{json .RepoDigests}}'
+          name="nanoxpu-gpu-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          timeout --kill-after=15s 300s docker run --pull=never --rm \
+            --name "$name" --gpus device=0 --network none --shm-size=1g \
+            --entrypoint python "$GPU_IMAGE" -c \
+            'import torch, vllm; assert torch.cuda.is_available(); x = torch.ones(4, device="cuda:0"); assert (x * 2).sum().item() == 8; print("GPU smoke PASS", torch.__version__, vllm.__version__)'
+
+  npu:
+    needs: preflight
+    if: ${{ inputs.backend == 'both' || inputs.backend == 'npu' }}
+    runs-on: [self-hosted, Linux, ARM64, ascend]
+    timeout-minutes: 20
+    concurrency:
+      group: hardware-npu
+      cancel-in-progress: false
+    steps:
+      - name: Check Ascend host and official image
+        run: |
+          set -euo pipefail
+          npu-smi info
+          docker image inspect "$NPU_IMAGE" >/dev/null 2>&1 || \
+            docker pull --platform linux/arm64 "$NPU_IMAGE"
+          docker image inspect "$NPU_IMAGE" --format '{{.Id}} {{json .RepoDigests}}'
+          name="nanoxpu-npu-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          timeout --kill-after=15s 300s docker run --pull=never --rm \
+            --name "$name" --runtime=ascend -e ASCEND_VISIBLE_DEVICES=0 \
+            --network none --shm-size=1g --entrypoint python3 "$NPU_IMAGE" -c \
+            'import torch, torch_npu, vllm, vllm_ascend; assert torch.npu.is_available(); x = torch.ones(4, device="npu:0"); assert (x * 2).sum().item() == 8; print("NPU smoke PASS", torch.__version__, vllm.__version__)'
+
+  hardware-gate:
+    if: ${{ always() }}
+    needs: [preflight, gpu, npu]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require selected hardware checks to pass
+        env:
+          BACKEND: ${{ inputs.backend }}
+          PREFLIGHT: ${{ needs.preflight.result }}
+          GPU_RESULT: ${{ needs.gpu.result }}
+          NPU_RESULT: ${{ needs.npu.result }}
+        run: |
+          set -euo pipefail
+          test "$PREFLIGHT" = success
+          case "$BACKEND" in
+            both) test "$GPU_RESULT" = success && test "$NPU_RESULT" = success ;;
+            gpu)  test "$GPU_RESULT" = success && test "$NPU_RESULT" = skipped ;;
+            npu)  test "$NPU_RESULT" = success && test "$GPU_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
