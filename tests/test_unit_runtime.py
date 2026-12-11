@@ -12,11 +12,15 @@ def test_registry_epoch_is_monotonic_and_reported_by_runtime_snapshots():
     assert runtime.snapshot()["registry_epoch"] == 0
     assert runtime.plan_snapshot(plan)["registry_epoch"] == 0
 
-    runtime.register(provider, lambda _: Bound("provider"))
+    runtime.register(provider, lambda _: Bound("provider"), expected_epoch=0)
     assert runtime.snapshot()["registry_epoch"] == 1
     assert runtime.plan_snapshot(plan)["registry_epoch"] == 1
 
-    runtime.unregister("provider")
+    with pytest.raises(RuntimeError, match="stale Unit registry epoch"):
+        runtime.unregister("provider", expected_epoch=0)
+    assert runtime.snapshot()["registry_epoch"] == 1
+
+    runtime.unregister("provider", expected_epoch=1)
     assert runtime.snapshot()["registry_epoch"] == 2
 
     runtime.close()
@@ -34,9 +38,12 @@ def test_registry_epoch_advances_for_failed_registration_and_retry():
             raise RuntimeError("initialization failed")
         return Bound("ready")
 
-    assert runtime.register(atom, factory) == "FAILED"
+    assert runtime.register(atom, factory, expected_epoch=0) == "FAILED"
     assert runtime.registry_epoch == 1
-    assert runtime.retry_failed("unit") == "ACTIVE"
+    with pytest.raises(RuntimeError, match="stale Unit registry epoch"):
+        runtime.retry_failed("unit", expected_epoch=0)
+    assert runtime.states["unit"] == "FAILED"
+    assert runtime.retry_failed("unit", expected_epoch=1) == "ACTIVE"
     assert runtime.registry_epoch == 2
     runtime.close()
     assert runtime.registry_epoch == 3
