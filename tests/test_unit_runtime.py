@@ -14,7 +14,6 @@ def test_pending_units_activate_when_missing_provider_arrives():
     assert runtime.register(provider, lambda _: Bound("provider", lambda: events.append("provider"))) == "ACTIVE"
     assert runtime.snapshot()["states"] == {"consumer": "ACTIVE", "provider": "ACTIVE"}
     ref = runtime.reference("consumer@1")
-    provider_ref = runtime.reference("provider@1")
     assert ref.get() == ("consumer", "provider")
     runtime.close()
     assert events == ["provider"]
@@ -28,6 +27,7 @@ def test_provider_removal_unloads_dependents_then_reactivates_them_on_reprovide(
     runtime.register(consumer, lambda d: Bound(d["provider@1"], lambda: events.append("consumer-close")))
     runtime.register(provider, lambda _: Bound("v1", lambda: events.append("provider-close")))
     stale = runtime.reference("consumer@1")
+    provider_ref = runtime.reference("provider@1")
     runtime.unregister("provider")
     assert events == ["consumer-close", "provider-close"]
     assert runtime.states["consumer"] == "PENDING"
