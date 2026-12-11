@@ -177,7 +177,6 @@ def test_rank_epoch_divergence_fails_group_closed_before_commit():
 def peer_queries_coordinator_decision(conn):
     txid, timeout, base_epoch = conn.recv()
     base, target = "old", "new"
-    conn.send((txid, "prepared", target, base_epoch))
     conn.send((txid, "query_decision", base_epoch))
     while True:
         message = conn.recv()
@@ -185,6 +184,7 @@ def peer_queries_coordinator_decision(conn):
             continue
         assert message == (txid, "decision", "pending", base, base_epoch, base_epoch + 1)
         break
+    conn.send((txid, "prepared", target, base_epoch))
     while True:
         message = conn.recv()
         if message == (txid, "heartbeat", base_epoch):
