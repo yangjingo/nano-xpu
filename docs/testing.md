@@ -327,3 +327,8 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 `nano-xpu evolve verify-trial path/trial.json --model "$MODEL" --reference hf-reference.json --receipt cold.json`。
 收据要求新路径，运行环境和模型须与归档匹配。公开部署可在 profile 的 `engine` 下配置
 `track_trial: true`，在带凭据的 `GET /internal/atoms` 中读取 `runtime.trial`。
+
+
+### UnitRuntime registry revision
+
+`UnitRuntime.snapshot()` and `UnitRuntime.plan_snapshot()` expose `registry_epoch`, a monotonic revision for process-local Unit registration and lifecycle changes (register, unregister, retry, close). It is an introspection/concurrency hint for this registry only; it is not the scheduler epoch shared by TP ranks or a durable distributed transaction epoch. Regression coverage lives in `tests/test_unit_runtime.py`.
