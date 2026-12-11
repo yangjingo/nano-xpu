@@ -18,7 +18,7 @@ def build():
     return runtime, old, new, obj
 
 
-def peer_main(conn, reject):
+def peer_main(conn, reject, result_conn):
     runtime, old, new, state = build()
     txid, timeout, base_epoch = conn.recv()
     def apply(barrier):
@@ -28,7 +28,8 @@ def peer_main(conn, reject):
     participate(conn, txid, old.identity, new.identity, apply,
                 lambda identity: runtime.ready and runtime.plan.identity == identity,
                 timeout, base_epoch=base_epoch, current_epoch=lambda: runtime.epoch)
-    conn.send((runtime.get("logic@1"), runtime.get("state@1") is state, runtime.epoch))
+    result_conn.send((runtime.get("logic@1"), runtime.get("state@1") is state, runtime.epoch))
+    result_conn.close()
     runtime.close()
     conn.close()
 
@@ -37,9 +38,11 @@ def peer_main(conn, reject):
 def test_real_spawn_rank_transaction_commit_or_abort(reject):
     ctx = mp.get_context("spawn")
     parent, child = ctx.Pipe()
-    process = ctx.Process(target=peer_main, args=(child, reject))
+    result_parent, result_child = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=peer_main, args=(child, reject, result_child))
     process.start()
     child.close()
+    result_child.close()
     runtime, old, new, state = build()
     base_epoch = runtime.epoch
 
@@ -66,9 +69,9 @@ def test_real_spawn_rank_transaction_commit_or_abort(reject):
             assert result["epoch"] == base_epoch + 1
             assert runtime.get("logic@1") == "new"
             assert runtime.epoch == base_epoch + 1
-        assert parent.poll(5)
+        assert result_parent.poll(5)
         expected = ("old" if reject else "new", True, base_epoch if reject else base_epoch + 1)
-        assert parent.recv() == expected
+        assert result_parent.recv() == expected
         assert runtime.get("state@1") is state
         process.join(5)
         assert process.exitcode == 0
@@ -78,14 +81,17 @@ def test_real_spawn_rank_transaction_commit_or_abort(reject):
             process.kill()
             process.join(5)
         parent.close()
+        result_parent.close()
 
 
 def test_coordinator_keepalive_extends_prepared_rank_lease():
     ctx = mp.get_context("spawn")
     parent, child = ctx.Pipe()
-    process = ctx.Process(target=peer_main, args=(child, False))
+    result_parent, result_child = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=peer_main, args=(child, False, result_child))
     process.start()
     child.close()
+    result_child.close()
     runtime, old, new, state = build()
     base_epoch = runtime.epoch
 
@@ -106,8 +112,8 @@ def test_coordinator_keepalive_extends_prepared_rank_lease():
             timeout=0.05)
         assert result["epoch"] == 1
         assert runtime.epoch == 1
-        assert parent.poll(5)
-        assert parent.recv() == ("new", True, 1)
+        assert result_parent.poll(5)
+        assert result_parent.recv() == ("new", True, 1)
         process.join(5)
         assert process.exitcode == 0
     finally:
@@ -116,6 +122,7 @@ def test_coordinator_keepalive_extends_prepared_rank_lease():
             process.kill()
             process.join(5)
         parent.close()
+        result_parent.close()
 
 
 def peer_epoch_mismatch(conn):
