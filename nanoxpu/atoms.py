@@ -194,6 +194,7 @@ class ServiceRef:
     contract: str
     provider_id: str
     instance_id: str
+    consumer_instance: str | None = None
 
     def get(self):
         runtime = self.runtime
@@ -201,6 +202,8 @@ class ServiceRef:
         if (runtime._instances.get(self.provider_id) != self.instance_id
                 or self.provider_id not in runtime._active):
             raise RuntimeError(f"stale service reference: {self.contract}")
+        if self.consumer_instance is not None and runtime._constructing == self.consumer_instance:
+            return runtime._values[self.contract]
         return runtime.get(self.contract)
 
     def __call__(self, *args, **kwargs):
@@ -227,6 +230,7 @@ class Bindings:
         self._owned = []
         self._values = {}
         self._contexts = {}
+        self._constructing = None
         from nanoxpu.context import RuntimeFlags, ResourceLeases
         self.config_store = config_store
         self.flags = flags if flags is not None else RuntimeFlags()
@@ -258,7 +262,8 @@ class Bindings:
         from nanoxpu.context import UnitContext, UnitDependencies
         deps_values = {c: self._values[c] for c in atom.requires}
         providers = {c: a.id for a in self.plan.atoms for c in a.provides}
-        captured = {c: self._instances[providers[c]] for c in atom.requires
+        instances = {c: self._instances[providers[c]] for c in atom.requires}
+        captured = {c: generation for c, generation in instances.items()
                     if c not in atom.startup_only and c not in atom.by_value}
         instance_id = uuid4().hex
         self._instances[atom.id] = instance_id
@@ -266,7 +271,7 @@ class Bindings:
         effects = EffectScope()
         context = UnitContext(atom.id, instance_id, deps_values, config_store=self.config_store,
                               flags=self.flags, resources=self.resources, effects=effects,
-                              reference_factory=self.reference)
+                              reference_factory=lambda c: ServiceRef(self, c, providers[c], instances[c], instance_id))
         self._contexts[atom.id] = context
         # Own the effect scope before executing factory code. If construction
         # raises after registering callbacks/leases, close() still sees them.
@@ -274,6 +279,7 @@ class Bindings:
         self._owned.append((atom, placeholder))
         self._disposed.discard(atom.id)
         try:
+            self._constructing = instance_id
             resource = self.factories[atom.id](UnitDependencies(deps_values, context))
             if not isinstance(resource, Bound):
                 raise TypeError(f"{atom.id}: factory must return Bound")
@@ -290,11 +296,8 @@ class Bindings:
             context.activate()
             self._values.update({c: resource.value for c in atom.provides})
             self._active.add(atom.id)
-        except BaseException:
-            # If the placeholder is still installed, retain it for a later
-            # cleanup retry. If the real Bound is installed, the caller's
-            # transaction unwinds it through the ordinary reverse-order path.
-            raise
+        finally:
+            self._constructing = None
 
     def _unload(self, atom_id):
         for index in range(len(self._owned) - 1, -1, -1):
