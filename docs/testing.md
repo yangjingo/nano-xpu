@@ -331,4 +331,4 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 
 ### UnitRuntime registry revision
 
-`UnitRuntime.snapshot()` and `UnitRuntime.plan_snapshot()` expose `registry_epoch`, a monotonic revision for process-local Unit registration and lifecycle changes (register, unregister, retry, close). It is an introspection/concurrency hint for this registry only; it is not the scheduler epoch shared by TP ranks or a durable distributed transaction epoch. Regression coverage lives in `tests/test_unit_runtime.py`.
+`UnitRuntime.snapshot()` and `UnitRuntime.plan_snapshot()` expose `registry_epoch`, a monotonic revision for process-local Unit registration and lifecycle changes (register, unregister, retry, close). Mutators accept optional `expected_epoch`; a stale value is rejected before mutation. This is an optimistic-concurrency guard for this registry only, not the scheduler epoch shared by TP ranks or a durable distributed transaction epoch. Regression coverage lives in `tests/test_unit_runtime.py`.
