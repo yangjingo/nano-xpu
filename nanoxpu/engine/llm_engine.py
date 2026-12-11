@@ -6,7 +6,7 @@ from tqdm.auto import tqdm
 from transformers import AutoTokenizer
 import torch.multiprocessing as mp
 
-from nanoxpu.config import Config
+from nanoxpu.config import Config, config_store
 from nanoxpu.sampling_params import SamplingParams
 from nanoxpu.engine.sequence import Sequence
 from nanoxpu.engine.scheduler import Scheduler
@@ -35,6 +35,8 @@ class LLMEngine:
         if track_trial:
             from nanoxpu.trial import startup_inputs
             self._trial_inputs = startup_inputs(config)
+        self.host_context_store = config_store(config)
+        worker_count = [config.tensor_parallel_size]
         worker_options = {}
         journal = ChangeJournal.for_instance(config.instance_id)
         previous = journal.read()
@@ -82,7 +84,7 @@ class LLMEngine:
         self._host_started = False
 
         def start_workers():
-            for i in range(1, config.tensor_parallel_size):
+            for i in range(1, worker_count[0]):
                 event = ctx.Event()
                 parent, child = ctx.Pipe()
                 self.change_peers.append(parent)
@@ -110,17 +112,23 @@ class LLMEngine:
             runner = ModelRunner(config, 0, self.events, **options)
             return Bound(runner, lambda: runner.call("exit"))
 
-        def bind_tokenizer(_):
-            return Bound(AutoTokenizer.from_pretrained(config.model, use_fast=True))
+        def bind_tokenizer(deps):
+            model_path = deps.context.config("model")
+            return Bound(AutoTokenizer.from_pretrained(model_path, use_fast=True))
+
+        def bind_workers(deps):
+            worker_count[0] = deps.context.config("tensor_parallel_size")
+            return Bound(self.workers, stop_workers, start_workers)
 
         def bind_scheduler(deps):
             config.eos = deps["host.tokenizer@1"].eos_token_id
-            return Bound(Scheduler(config))
+            scheduler = Scheduler(config)
+            return Bound(scheduler, scheduler.close)
 
         self.host_default_plan = host_plan()
         self.host_providers = tuple(host_providers)
         self.host_factories = {
-            "host_workers": lambda _: Bound(self.workers, stop_workers, start_workers),
+            "host_workers": bind_workers,
             "host_runner": bind_runner,
             "host_tokenizer": bind_tokenizer,
             "host_scheduler": bind_scheduler,
@@ -129,7 +137,8 @@ class LLMEngine:
         selected_host = host_manifest if isinstance(host_manifest, Plan) else (
             parse_manifest(host_manifest) if host_manifest is not None else None)
         self.host_atoms = bind_registered(self.host_default_plan, self.host_factories,
-                                          selected=selected_host, alternatives=self.host_providers)
+                                          selected=selected_host, alternatives=self.host_providers,
+                                          config_store=self.host_context_store)
         try:
             self.host_atoms.start()
             self.model_runner = self.host_atoms.get("host.runner@1")
@@ -165,7 +174,7 @@ class LLMEngine:
         self._applying = False
         self._in_step = False
         self._execution_failed = False
-        self._config_epoch = 0
+        self._config_epoch = self.scheduler.context_store.epoch
         self._launch_config = config
         self._scheduler_profile = getattr(config, "scheduler_policy", "fcfs")
         atexit.register(self.exit)
@@ -323,40 +332,37 @@ class LLMEngine:
         return export_trial(self, directory)
 
     def inspect_config(self):
-        from nanoxpu.config import CONFIG_BINDINGS
         self.host_atoms._check_owner()
-        values = {"max_num_seqs": self.scheduler.max_num_seqs,
-                  "scheduler_policy": self._scheduler_profile}
-        return {"epoch": self._config_epoch, "bindings": {
-            key: {"mode": binding[0], "readers": binding[1:],
-                  "value": values[key] if key in values else getattr(self._launch_config, key)}
-            for key, binding in CONFIG_BINDINGS.items()
-        }}
+        return self.scheduler.context_store.inspect()
 
     def apply_config(self, key, value, *, base_epoch):
-        from nanoxpu.config import CONFIG_BINDINGS
         self._require_serving()
-        if type(base_epoch) is not int or base_epoch != self._config_epoch:
-            raise ValueError("stale config epoch")
-        if key not in CONFIG_BINDINGS:
+        store = self.scheduler.context_store
+        decl = store.declarations.get(key)
+        if decl is None:
             raise ValueError("unknown runtime config key")
-        mode, *_ = CONFIG_BINDINGS[key]
-        if mode == "startup":
+        if decl.binding == "startup":
             raise ValueError(f"{key} requires starting a verified replacement worker")
-        if mode == "plan":
-            if not isinstance(value, str):
-                raise ValueError("scheduler_policy must be a profile name")
-            self.apply_scheduler_profile(value, base_identity=self.scheduler.atom_plan.identity)
-        else:
-            if type(value) is not int or not 1 <= value <= self._launch_config.max_num_seqs:
-                raise ValueError("max_num_seqs must be within the startup capacity")
-            if value != self.scheduler.max_num_seqs:
-                self.scheduler.max_num_seqs = value
-                self._config_epoch += 1
+        candidate = store.stage({key: value}, base_epoch=base_epoch)
+        apply = None
+        if candidate.rebuild_plans:
+            old_value = store.values[key]
+            def apply(_candidate):
+                self._apply_scheduler_profile(value, base_identity=self.scheduler.atom_plan.identity)
+                return lambda: self._apply_scheduler_profile(
+                    old_value, base_identity=self.scheduler.atom_plan.identity)
+        commit = store.commit(candidate, apply=apply)
+        self._config_epoch = commit.epoch
+        self._scheduler_profile = store.values["scheduler_policy"]
         return self.inspect_config()
 
     def apply_scheduler_profile(self, profile, *, base_identity):
-        """Select an installed pure policy and verify against fixed admission cases."""
+        if base_identity != self.scheduler.atom_plan.identity:
+            raise ValueError("stale policy plan identity")
+        return self.apply_config("scheduler_policy", profile, base_epoch=self._config_epoch)
+
+    def _apply_scheduler_profile(self, profile, *, base_identity):
+        """Rebind a declared scheduler plan; ConfigStore owns the outer epoch."""
         self._require_serving()
         if not self._empty_for_change():
             raise RuntimeError("scheduler change requires empty healthy host")
@@ -368,7 +374,7 @@ class LLMEngine:
         decode_atom = next(a for a in self.scheduler.atom_plan.atoms if "sched.decode@1" in a.provides)
         policy = self.scheduler.prefill_policy if current == atom else (
             FCFSPrefill() if profile == "fcfs" else GreedyPrefill())
-        expected = (0 if profile == "fcfs" else 2)
+        expected = 0 if profile == "fcfs" else 2
 
         def verify(prefill, _decode):
             return (checked_admission(prefill, PrefillSnapshot(2, 5, 0)) == 2 and
@@ -377,14 +383,10 @@ class LLMEngine:
 
         self._applying = True
         try:
-            result = self.scheduler.apply_policies(
+            return self.scheduler.apply_policies(
                 base_identity=base_identity, prefill=policy, prefill_atom=atom,
                 decode=self.scheduler.decode_policy, decode_atom=decode_atom,
                 quiesce=self._empty_for_change, verify=verify)
-            if result["action"] != "no_change":
-                self._scheduler_profile = profile
-                self._config_epoch += 1
-            return result
         finally:
             self._applying = False
             if self.scheduler.policy_failed or not self.scheduler.atoms.ready:

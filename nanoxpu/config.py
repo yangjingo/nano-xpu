@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from nanoxpu.engine.identity import new_identity, shared_memory_name
+from nanoxpu.context import ConfigDecl, ConfigStore
 
 if TYPE_CHECKING:
     from transformers import AutoConfig
@@ -66,3 +67,36 @@ class Config:
         if self.device == "cpu" and self.hf_config.model_type not in ("qwen2", "qwen3"):
             raise ValueError("CPU supports full-attention Qwen2 and Qwen3 models")
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
+
+
+def config_declarations(config):
+    """Executable owner/reader declarations used by every process-local Unit scope."""
+    return (
+        ConfigDecl("max_num_seqs", "scheduler", int, config.max_num_seqs, "live", ("scheduler",),
+                   validator=lambda value: 1 <= value <= config.max_num_seqs),
+        ConfigDecl("scheduler_policy", "scheduler", str, config.scheduler_policy, "plan", ("scheduler",),
+                   validator=lambda value: value in ("fcfs", "greedy")),
+        ConfigDecl("max_num_batched_tokens", "scheduler", int, config.max_num_batched_tokens, "startup",
+                   ("scheduler", "warmup"), validator=lambda value: value > 0),
+        ConfigDecl("max_model_len", "model_weights", int, config.max_model_len, "startup",
+                   ("warmup", "physical_kv"), validator=lambda value: value > 0),
+        ConfigDecl("enforce_eager", "step", bool, config.enforce_eager, "startup", ("cuda_graph", "step")),
+        ConfigDecl("gpu_memory_utilization", "physical_kv", float, config.gpu_memory_utilization, "startup",
+                   ("physical_kv",), validator=lambda value: 0 < value < 1),
+        ConfigDecl("kvcache_block_size", "physical_kv", int, config.kvcache_block_size, "startup",
+                   ("physical_kv", "batch", "scheduler"), validator=lambda value: value > 0 and value % 256 == 0),
+        ConfigDecl("distributed_port", "collective", int, config.distributed_port, "startup",
+                   ("cuda_platform", "tp_channel"), validator=lambda value: 1 <= value <= 65535),
+        ConfigDecl("cpu_kv_blocks", "physical_kv", int, config.cpu_kv_blocks, "startup",
+                   ("physical_kv",), validator=lambda value: value > 0),
+        ConfigDecl("device", "cpu_device", str, config.device, "startup",
+                   ("cpu_device", "cuda_device"), validator=lambda value: value in ("cpu", "cuda")),
+        ConfigDecl("model", "model_weights", str, config.model, "startup",
+                   ("model_weights", "host_tokenizer")),
+        ConfigDecl("tensor_parallel_size", "collective", int, config.tensor_parallel_size, "startup",
+                   ("collective", "tp_channel", "host_workers"), validator=lambda value: 1 <= value <= 8),
+    )
+
+
+def config_store(config):
+    return ConfigStore(config_declarations(config))

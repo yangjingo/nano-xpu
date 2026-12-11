@@ -1,4 +1,4 @@
-from nanoxpu.config import Config
+from nanoxpu.config import Config, config_store
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.engine.block_manager import BlockManager
 from nanoxpu.engine.policy import (FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission,
@@ -17,6 +17,7 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
+        self.context_store = config_store(config)
         if (policy_atom == PREFILL) != (prefill_policy is None):
             raise ValueError("custom policy requires its own atom identity and implementation")
         if policy_atom.kind != "logic" or policy_atom.provides != ("sched.prefill@1",) or policy_atom.requires:
@@ -26,7 +27,8 @@ class Scheduler:
         if decode_atom.kind != "logic" or decode_atom.provides != ("sched.decode@1",) or decode_atom.requires:
             raise ValueError("expected pure sched.decode@1 logic atom")
         default = scheduler_plan(policy_atom, decode_atom)
-        profile = getattr(config, "scheduler_policy", "fcfs")
+        profile = self.context_store.read("scheduler_policy", reader="scheduler", instance="scheduler-plan",
+                                          phase="plan_build", plan_id="scheduler")
         if profile != "fcfs" and (prefill_policy is not None or decode_policy is not None):
             raise ValueError("named scheduler profile conflicts with explicit policy providers")
         selected = default if profile == "fcfs" else scheduler_profile_plan(profile)
@@ -34,13 +36,20 @@ class Scheduler:
             Provider(GREEDY_PREFILL, lambda _: Bound(GreedyPrefill())),
         )
         # The scheduler remains the owner; bind once, not in the hot path.
+        def bind_scheduler(deps):
+            self.max_num_seqs = deps.context.config("max_num_seqs")
+            self.max_num_batched_tokens = deps.context.config("max_num_batched_tokens")
+            self.block_size = deps.context.config("kvcache_block_size")
+            deps.context.on_config("max_num_seqs", lambda value: setattr(self, "max_num_seqs", value))
+            return Bound(self)
+
         atoms = bind_registered(default, {
             BLOCKS.id: lambda _: Bound(BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)),
             policy_atom.id: lambda _: Bound(FCFSPrefill() if prefill_policy is None else prefill_policy),
             REQUESTS.id: lambda _: Bound(RequestState()),
             decode_atom.id: lambda _: Bound(FCFSDecode() if decode_policy is None else decode_policy),
-            "scheduler": lambda _: Bound(self),
-        }, selected=selected, alternatives=alternatives).start()
+            "scheduler": bind_scheduler,
+        }, selected=selected, alternatives=alternatives, config_store=self.context_store).start()
         self.atom_plan = atoms.plan
         self.atoms = atoms
         self.block_manager = atoms.get("kv.blocks@1")
@@ -52,11 +61,15 @@ class Scheduler:
         self.waiting = self.request_state.waiting
         self.running = self.request_state.running
 
+    def close(self):
+        self.atoms.close()
+
     def runtime_snapshot(self):
         result = self.atoms.snapshot()
         result["request_counts"] = {"waiting": len(self.waiting), "running": len(self.running)}
         result["used_blocks"] = len(self.block_manager.used_block_ids)
         result["policy_failed"] = self.policy_failed
+        result["config_epoch"] = self.context_store.epoch
         return result
 
     def apply_policies(self, *, base_identity, prefill, prefill_atom, decode, decode_atom,
