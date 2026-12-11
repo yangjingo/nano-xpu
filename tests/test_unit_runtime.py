@@ -23,6 +23,25 @@ def test_registry_epoch_is_monotonic_and_reported_by_runtime_snapshots():
     assert runtime.registry_epoch == 3
 
 
+def test_registry_epoch_advances_for_failed_registration_and_retry():
+    runtime = UnitRuntime()
+    attempts = []
+    atom = Atom("unit", "logic", "unit", ("unit@1",))
+
+    def factory(_):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("initialization failed")
+        return Bound("ready")
+
+    assert runtime.register(atom, factory) == "FAILED"
+    assert runtime.registry_epoch == 1
+    assert runtime.retry_failed("unit") == "ACTIVE"
+    assert runtime.registry_epoch == 2
+    runtime.close()
+    assert runtime.registry_epoch == 3
+
+
 def test_pending_units_activate_when_missing_provider_arrives():
     runtime = UnitRuntime()
     events = []
