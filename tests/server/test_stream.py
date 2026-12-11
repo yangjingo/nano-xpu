@@ -136,3 +136,35 @@ def test_force_stream_drain_fences_native_step_and_unblocks_backpressure(tmp_pat
             finally:
                 resume.set()
     asyncio.run(scenario())
+
+
+def test_force_stream_drain_close_failure_blocks_apply(tmp_path):
+    stepped, resume = threading.Event(), threading.Event()
+
+    class FailingCloseEngine(StreamingTestEngine):
+        def generate(self):
+            try:
+                stepped.set()
+                assert resume.wait(5)
+                yield CompletionDelta("discarded")
+            finally:
+                raise RuntimeError("injected close failure")
+
+    async def scenario():
+        engine = FailingCloseEngine(ServerConfig(str(tmp_path), served_model_name="qwen-test"))
+        async with client_for(tmp_path, engine) as (_, app, _):
+            service = app.state.service
+            engine.apply_scheduler_profile = lambda *_a, **_kw: pytest.fail("unfenced apply")
+            await service.open_stream(ChatRequest.model_validate(payload(stream=True)))
+            assert await asyncio.to_thread(stepped.wait, 2)
+            task = asyncio.create_task(service.apply_scheduler_profile(
+                "greedy", base_identity="old", force=True, wait_seconds=2))
+            try:
+                await asyncio.sleep(0)
+                resume.set()
+                with pytest.raises(RuntimeError, match="engine failed during drain"):
+                    await task
+                assert service.failed and not service.ready
+            finally:
+                resume.set()
+    asyncio.run(scenario())
