@@ -35,11 +35,14 @@ def _receive_control(connection, txid, base, target, base_epoch, target_epoch,
         try:
             message = receive(connection, deadline)
         except ChangeUncertain:
-            connection.send((txid, "query_decision", base_epoch))
-            message = receive(connection, monotonic() + timeout)
-            if not (isinstance(message, tuple) and len(message) >= 3
+            try:
+                connection.send((txid, "query_decision", base_epoch))
+                message = receive(connection, monotonic() + timeout)
+            except (EOFError, OSError, ChangeUncertain) as exc:
+                raise ChangeUncertain("coordinator did not answer QueryDecision") from exc
+            if not (isinstance(message, tuple) and len(message) == 6
                     and message[0] == txid and message[1] == "decision"):
-                raise ChangeUncertain("coordinator did not answer QueryDecision")
+                raise ChangeUncertain("coordinator returned an invalid QueryDecision")
             decision, identity, query_base, query_target = message[2:]
             if decision == "unknown":
                 raise ChangeUncertain("coordinator decision is unknown; keep rank fenced")
@@ -93,7 +96,10 @@ def participate(connection, txid, base, target, apply, healthy, timeout, *,
             raise ChangeUncertain("rank did not commit requested identity and epoch")
         committed = True
     except ChangeUncertain:
-        connection.send((txid, "uncertain", base, current_epoch()))
+        try:
+            connection.send((txid, "uncertain", base, current_epoch()))
+        except (EOFError, OSError):
+            pass
         raise
     except Exception:
         if decision == (txid, "commit", target, target_epoch):
@@ -158,8 +164,12 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
                     state = journal.query_decision(txid) if journal is not None else {"decision": "unknown"}
                 except Exception:
                     state = {"decision": "unknown"}
-                send_to(index, (txid, "decision", state["decision"], state.get("identity"),
-                                state.get("base_epoch"), state.get("target_epoch")))
+                try:
+                    send_to(index, (txid, "decision", state["decision"], state.get("identity"),
+                                    state.get("base_epoch"), state.get("target_epoch")))
+                except (EOFError, OSError, ValueError):
+                    queues[index].put((txid, "transport_lost"))
+                    return
             else:
                 queues[index].put(message)
 
