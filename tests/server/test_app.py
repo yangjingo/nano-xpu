@@ -346,3 +346,76 @@ def test_authenticated_scheduler_change_and_runtime_inspection(tmp_path):
                 assert (await client.post("/internal/atoms/scheduler", json={**payload_change, "code": "x"}, headers=auth)).status_code == 409
                 assert len(calls) == 1
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["refuse", "wait", "force"])
+def test_drain_modes_keep_admission_closed_until_request_released(tmp_path, mode):
+    from nanoxpu.server.engine import EndedByChange
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            released = threading.Event()
+            engine.release.clear()
+            def complete_abortable(request, stop):
+                engine.started.set()
+                try:
+                    while not engine.release.wait(0.01):
+                        if stop.is_set():
+                            raise EndedByChange("ended by change")
+                    return engine.complete(request)
+                finally:
+                    released.set()
+            engine.complete_abortable = complete_abortable
+            def change(profile, *, base_identity):
+                assert released.is_set() and not service.ready
+                return {"action": "empty_apply"}
+            engine.apply_scheduler_profile = change
+            engine.apply_healthy = lambda: True
+            request = asyncio.create_task(client.post("/v1/chat/completions", json=payload()))
+            assert await asyncio.to_thread(engine.started.wait, 2)
+            try:
+                if mode == "refuse":
+                    with pytest.raises(RuntimeError, match="busy"):
+                        await service.apply_scheduler_profile("greedy", base_identity="old")
+                    assert service.ready and not released.is_set()
+                    engine.release.set()
+                    assert (await request).status_code == 200
+                else:
+                    applying = asyncio.create_task(service.apply_scheduler_profile(
+                        "greedy", base_identity="old", wait_seconds=2, force=mode == "force"))
+                    await asyncio.sleep(0)
+                    assert not service.ready
+                    assert (await client.get("/ready")).status_code == 503
+                    if mode == "wait":
+                        assert not released.is_set()
+                        engine.release.set()
+                    response = await request
+                    result = await applying
+                    assert result["drain_outcomes"]["outcome"] == ("aborted" if mode == "force" else "finished")
+                    assert response.status_code == (503 if mode == "force" else 200)
+                    if mode == "force":
+                        assert response.json()["error"]["code"] == "ended_by_change"
+                        assert response.headers["retry-after"] == "1"
+                    assert service.ready and not service.failed
+            finally:
+                engine.release.set()
+    asyncio.run(scenario())
+
+
+def test_force_drain_refuses_engine_without_cooperative_abort(tmp_path):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            engine.release.clear()
+            engine.apply_scheduler_profile = lambda *_args, **_kwargs: pytest.fail("must not apply")
+            engine.apply_healthy = lambda: True
+            task = asyncio.create_task(client.post("/v1/chat/completions", json=payload()))
+            assert await asyncio.to_thread(engine.started.wait, 2)
+            try:
+                with pytest.raises(RuntimeError, match="cannot be force-drained"):
+                    await service.apply_scheduler_profile("greedy", base_identity="old", force=True)
+                assert service.ready and service.active is not None
+            finally:
+                engine.release.set()
+            assert (await task).status_code == 200
+    asyncio.run(scenario())

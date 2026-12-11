@@ -15,8 +15,9 @@ class AdmissionGate:
         self.ready = False
         self.failed = False
         self.active = None
+        self.abort = None
 
-    def claim(self, factory):
+    def claim(self, factory, *, abort=None):
         if not self.ready or self.failed:
             raise AdmissionClosed("engine admission is closed")
         if self.active is not None:
@@ -24,12 +25,14 @@ class AdmissionGate:
         # No await between checking and claiming the slot.
         task = asyncio.create_task(factory())
         self.active = task
+        self.abort = abort
         task.add_done_callback(self.release)
         return task
 
     def release(self, task):
         if self.active is task:
             self.active = None
+            self.abort = None
         if not task.cancelled():
             task.exception()
 

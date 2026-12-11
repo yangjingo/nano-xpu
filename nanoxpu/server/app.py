@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import logging
 import hmac
 import os
+from threading import Event
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from typing import Literal
 
-from nanoxpu.server.engine import InvalidRequest
+from nanoxpu.server.engine import InvalidRequest, EndedByChange
 from nanoxpu.server.metadata import Capabilities, server_info
 from nanoxpu.kv.leases import LeaseCapacityError
 from nanoxpu.server.admission import AdmissionGate, AdmissionBusy, AdmissionClosed
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 def error(status, message, code):
-    headers = {"Retry-After": "1"} if status == 429 else None
+    headers = {"Retry-After": "1"} if status in (429, 503) else None
     return JSONResponse(
         status_code=status, headers=headers,
         content={"error": {"message": message, "type": "server_error" if status >= 500 else "invalid_request_error", "code": code}},
@@ -66,6 +67,7 @@ class SchedulerChange(BaseModel):
     profile: Literal["fcfs", "greedy"]
     base_identity: str = Field(pattern=r"^[a-f0-9]{64}$")
     wait_seconds: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
+    force: bool = False
 
 
 class EngineService:
@@ -98,6 +100,7 @@ class EngineService:
         self.maintenance_task = None
         self.change_lock = asyncio.Lock()
         self.closing = False
+        self.last_drain = None
 
     @property
     def ready(self):
@@ -181,10 +184,15 @@ class EngineService:
             logger.error("Engine maintenance failed; restart required")
             self.fail()
 
-    async def complete(self, request):
+    async def complete(self, request, stop=None):
         try:
-            result = await self.run(self.engine.complete, request)
+            if stop is None:
+                result = await self.run(self.engine.complete, request)
+            else:
+                result = await self.run(self.engine.complete_abortable, request, stop)
             return self.codec.response(result)
+        except EndedByChange:
+            return error(503, "ended: the engine is being changed", "ended_by_change")
         except InvalidRequest as exc:
             return error(400, str(exc), "invalid_request")
         except LeaseCapacityError:
@@ -248,23 +256,50 @@ class EngineService:
             raise
         return failure if failure is not None else ChatStreamResponse(outgoing, task)
 
-    async def apply_worker_atoms(self, target, *, base_identity, verify, wait_seconds=0, base_epoch=None):
-        return await self._apply_engine_change("apply_worker_atoms", target, wait_seconds=wait_seconds,
+    async def apply_worker_atoms(self, target, *, base_identity, verify, wait_seconds=0, base_epoch=None, force=False):
+        return await self._apply_engine_change("apply_worker_atoms", target, wait_seconds=wait_seconds, force=force,
                                                base_identity=base_identity, verify=verify,
                                                **({} if base_epoch is None else {"base_epoch": base_epoch}))
 
-    async def apply_host_atoms(self, target, *, base_identity, verify, wait_seconds=0):
-        return await self._apply_engine_change("apply_host_atoms", target, wait_seconds=wait_seconds,
+    async def apply_host_atoms(self, target, *, base_identity, verify, wait_seconds=0, force=False):
+        return await self._apply_engine_change("apply_host_atoms", target, wait_seconds=wait_seconds, force=force,
                                                base_identity=base_identity, verify=verify)
 
-    async def apply_scheduler_profile(self, profile, *, base_identity, wait_seconds=0):
-        return await self._apply_engine_change("apply_scheduler_profile", profile, wait_seconds=wait_seconds,
+    async def apply_scheduler_profile(self, profile, *, base_identity, wait_seconds=0, force=False):
+        return await self._apply_engine_change("apply_scheduler_profile", profile, wait_seconds=wait_seconds, force=force,
                                                base_identity=base_identity)
 
-    async def _apply_engine_change(self, method, target, *, wait_seconds, **kwargs):
+    async def drain(self, *, wait_seconds, force=False):
+        """Admission is already closed; do not cancel executor-owned native work."""
+        active = self.active
+        report = {"mode": "force" if force else ("wait" if wait_seconds else "refuse"),
+                  "admitted": int(active is not None and not active.done()), "outcome": "empty"}
+        self.last_drain = report
+        if not report["admitted"]:
+            return report
+        if force and self.gate.abort is None:
+            report["outcome"] = "unsupported"
+            raise RuntimeError("active request cannot be force-drained safely")
+        if not force and wait_seconds == 0:
+            report["outcome"] = "busy"
+            raise RuntimeError("service is busy")
+        if force:
+            self.gate.abort()
+        try:
+            result = await asyncio.wait_for(asyncio.shield(active), timeout=wait_seconds or 10)
+        except BaseException:
+            report["outcome"] = "interrupted"
+            if force:
+                self.fail()  # No proof that a forced request released its native resources.
+            raise
+        report["outcome"] = ("aborted" if force and isinstance(result, JSONResponse)
+                             and result.status_code == 503 and b'"ended_by_change"' in result.body else "finished")
+        return report
+
+    async def _apply_engine_change(self, method, target, *, wait_seconds, force=False, **kwargs):
         """Trusted owner-process API; drain admitted work before engine changes."""
-        if not math.isfinite(wait_seconds) or wait_seconds < 0:
-            raise ValueError("wait_seconds must be finite and nonnegative")
+        if type(force) is not bool or not math.isfinite(wait_seconds) or wait_seconds < 0:
+            raise ValueError("invalid drain mode or timeout")
         async with self.change_lock:
             if self.closing or not self.ready or self.failed or self.config.role != "colocated":
                 raise RuntimeError("service unavailable for worker apply")
@@ -274,11 +309,7 @@ class EngineService:
             self.ready = False
             attempted = False
             try:
-                active = self.active
-                if active is not None:
-                    if wait_seconds == 0:
-                        raise RuntimeError("service is busy")
-                    await asyncio.wait_for(asyncio.shield(active), timeout=wait_seconds)
+                drain = await self.drain(wait_seconds=wait_seconds, force=force)
                 if self.closing or self.failed:
                     raise RuntimeError("service stopped during drain")
                 # Shield the owner-thread operation. Cancellation must not reopen
@@ -286,7 +317,7 @@ class EngineService:
                 attempted = True
                 work = asyncio.create_task(self.run(partial(operation, target, **kwargs)))
                 try:
-                    return await asyncio.shield(work)
+                    return {**await asyncio.shield(work), "drain_outcomes": drain}
                 except asyncio.CancelledError:
                     try:
                         await asyncio.shield(work)
@@ -299,10 +330,10 @@ class EngineService:
                     else:
                         self.fail()
 
-    async def apply_frontend_atoms(self, target, *, base_identity, verify, wait_seconds=0):
+    async def apply_frontend_atoms(self, target, *, base_identity, verify, wait_seconds=0, force=False):
         """Replace trusted request codec logic under the event-loop admission gate."""
-        if not math.isfinite(wait_seconds) or wait_seconds < 0:
-            raise ValueError("wait_seconds must be finite and nonnegative")
+        if type(force) is not bool or not math.isfinite(wait_seconds) or wait_seconds < 0:
+            raise ValueError("invalid drain mode or timeout")
         async with self.change_lock:
             if self.closing or not self.ready or self.failed:
                 raise RuntimeError("service unavailable for frontend apply")
@@ -321,17 +352,14 @@ class EngineService:
                 return impact
             self.ready = False
             try:
-                active = self.active
-                if active is not None:
-                    if wait_seconds == 0:
-                        raise RuntimeError("service is busy")
-                    await asyncio.wait_for(asyncio.shield(active), timeout=wait_seconds)
+                drain = await self.drain(wait_seconds=wait_seconds, force=force)
                 if self.closing or self.failed:
                     raise RuntimeError("service stopped during drain")
-                return self.frontend_atoms.apply(
+                result = self.frontend_atoms.apply(
                     target, base_identity=base_identity,
                     replacements={k: factories[k] for k in impact["changed_atoms"]},
                     quiesce=lambda: self.active is None or self.active.done(), verify=verify)
+                return {**result, "drain_outcomes": drain}
             finally:
                 if self.frontend_atoms.ready:
                     self.codec = self.frontend_atoms.get("frontend.codec@1")
@@ -341,7 +369,8 @@ class EngineService:
                     self.fail()
 
     def submit(self, request):
-        return self.gate.claim(lambda: self.complete(request))
+        stop = Event() if callable(getattr(self.engine, "complete_abortable", None)) else None
+        return self.gate.claim(lambda: self.complete(request, stop), abort=stop.set if stop is not None else None)
 
     async def close(self):
         self.closing = True
@@ -441,7 +470,7 @@ def create_app(config, engine_factory, *, internal_token=None, frontend_manifest
         try:
             change = SchedulerChange.model_validate_json(body)
             return await service.apply_scheduler_profile(change.profile, base_identity=change.base_identity,
-                                                         wait_seconds=change.wait_seconds)
+                                                         wait_seconds=change.wait_seconds, force=change.force)
         except (ValueError, RuntimeError, TimeoutError):
             status = 503 if service.failed else 409
             return error(status, "Scheduler change rejected or unavailable", "change_rejected")

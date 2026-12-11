@@ -9,6 +9,10 @@ class InvalidRequest(ValueError):
     """Rejected before any engine generation state is modified."""
 
 
+class EndedByChange(RuntimeError):
+    """A request was stopped at a fenced step boundary for a trusted change."""
+
+
 @dataclass(frozen=True)
 class Completion:
     text: str
@@ -103,6 +107,21 @@ class NanoEngine:
         output = self.llm.generate([tokens], params, use_tqdm=False)[0]
         generated = output["token_ids"]
         text = self.llm.tokenizer.decode(generated, skip_special_tokens=True)
+        return Completion(text, len(tokens), len(generated), self.finish_reason(generated[-1]))
+
+    def complete_abortable(self, request, stop):
+        tokens, params = self.prepare_request(request)
+        llm = self.llm
+        if stop.is_set():
+            raise EndedByChange("ended by change")
+        seq = llm.add_request(tokens, params)
+        while not seq.is_finished:
+            if stop.is_set():
+                llm.abort_request(seq)
+                raise EndedByChange("ended by change")
+            llm.step()
+        generated = seq.completion_token_ids
+        text = llm.tokenizer.decode(generated, skip_special_tokens=True)
         return Completion(text, len(tokens), len(generated), self.finish_reason(generated[-1]))
 
     def stream(self, request):

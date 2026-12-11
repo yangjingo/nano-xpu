@@ -346,3 +346,8 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 ### R5 QueryDecision RPC
 
 参与者在 KeepAlive lease 超时后通过 TP pipe 发送 `query_decision(txid)`；Coordinator reader thread 从持久化 ChangeJournal 返回 `unknown/pending/commit/abort`、identity 与 base/target Epoch。`pending` 续租，`commit/abort` 遵循持久化决策，`unknown` 或查询不可达时 fail-stop。协调者崩溃接管及 Resume 恢复编排仍未实现。覆盖测试位于 `tests/test_rank_change.py`。
+
+
+### R5 Drain（colocated）
+
+受信 Engine/Frontend Apply 在关闭 admission 后共用 drain：默认拒绝忙请求，wait_seconds 等待自然完成，force 对支持 complete_abortable 的非流式请求在 owner-thread step 边界协作取消，经 abort_request 同步设备并释放 Scheduler/KV 状态后才返回。被变更中止的 HTTP 请求返回 503 / Retry-After / ended_by_change。成功 Apply 返回 drain_outcomes，service.last_drain 保留最近一次 drain 的内存结果。force 超时或调用中断 fail-stop；不直接取消 native executor future。不支持协作取消的 engine 及流式请求拒绝 force，仍可 wait/refuse。该切片不承诺跨机 Drain 或 GPU 故障恢复。
