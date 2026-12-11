@@ -92,3 +92,144 @@ SSH 测试通过 `sudo -n` 启动仅监听 localhost 随机高位端口的独立
 本地可审阅的工作流与模板准备完成后，按仓库发布规范校核并推送。在 GitHub 完成一次成功运行后，把 job 名 `ci-gate` 配为 main 的 required status check，并确认来源为 GitHub Actions；YAML 自身不会设置分支保护。Issue 模板进入默认分支后才出现在新建选择页。当前不配置自动合入、远程发布、标签或人员指派。
 
 PR 只取消同一 PR 的旧运行；push/手动运行使用各自 run ID。job 有超时限制。任务使用 GitHub 托管 runner 和只读仓库权限，checkout 不持久化凭据。Actions 固定到完整提交；更改固定版本时重新验证。若以后启用 merge queue，需补充 `merge_group` 事件及其验收；本版没有宣称支持队列合入。
+
+## GPU / NPU 自托管 Runner 部署
+
+本节为硬件 CI 的部署指南，不改变上文现有 CPU 工作流及 `ci-gate`。Runner 安装在宿主机，硬件测试在官方推理镜像中执行。
+
+| 环境 | NVIDIA GPU | Ascend NPU |
+|---|---|---|
+| 宿主机 | Ubuntu x86_64 | Ubuntu ARM64 |
+| 硬件 | RTX 5090 | Ascend 910B |
+| Runner | linux-x64 | linux-arm64 |
+| 官方镜像 | `vllm/vllm-openai` | `quay.io/ascend/vllm-ascend` |
+| 标签 | `nvidia,rtx5090` | `ascend,910b` |
+
+前置条件：宿主机安装匹配的设备驱动、Docker Engine 及对应的容器运行时。镜像使用与硬件和驱动兼容的固定版本。
+
+> nano-xpu 是公开仓库。带 Docker 权限、内网访问或代理凭据的常驻 Runner 不应直接开放给公开 PR。建议注册到专用私有 CI 仓库，仅执行审核过的代码；若已直接注册到公开仓库，应停用并迁移。以下命令中的目标仓库按该原则替换。
+
+### 1. 创建用户（root）
+
+```bash
+getent group docker >/dev/null || groupadd docker
+id yj >/dev/null 2>&1 || useradd -m -U -s /bin/bash yj
+usermod -aG docker yj
+install -d -o yj -g "$(id -gn yj)" -m 0750 /home/yj/actions-runner
+su - yj
+cd ~/actions-runner
+docker ps
+```
+
+### 2. 下载与注册（yj）
+
+在目标仓库 `Settings → Actions → Runners → New self-hosted runner` 获取安装版本和注册 Token（约 1 小时有效）。以下版本为部署示例，按页面调整；如需代理下载，先设置当前 shell 的代理。
+
+```bash
+VERSION=2.338.2
+case $(uname -m) in
+  x86_64)  ARCH=x64; NAME=yj-nvidia-5090; LABELS=nvidia,rtx5090 ;;
+  aarch64) ARCH=arm64; NAME=yj-ascend-910b; LABELS=ascend,910b ;;
+  *) echo 'Unsupported architecture'; exit 1 ;;
+esac
+
+curl -fL -o runner.tar.gz \
+  "https://github.com/actions/runner/releases/download/v${VERSION}/actions-runner-linux-${ARCH}-${VERSION}.tar.gz"
+tar -xzf runner.tar.gz
+```
+
+若服务器通过代理访问 GitHub，在 Runner 目录创建 `.env`，保证后台服务也能读取代理配置：
+
+```bash
+umask 077
+touch .env
+chmod 600 .env
+${EDITOR:-vi} .env
+```
+
+```dotenv
+https_proxy=http://USER:URL_ENCODED_PASSWORD@PROXY_HOST:PORT
+http_proxy=http://USER:URL_ENCODED_PASSWORD@PROXY_HOST:PORT
+no_proxy=localhost,127.0.0.1
+```
+
+仅在需要代理时配置，使用实际授权的代理；密码特殊字符需 URL 编码，Docker daemon 代理另行配置。
+
+```bash
+REPO_URL=https://github.com/OWNER/PRIVATE-CI
+read -rsp 'Runner registration token: ' TOKEN; echo
+./config.sh --url "$REPO_URL" --token "$TOKEN" \
+  --name "$NAME" --labels "$LABELS"
+unset TOKEN
+./run.sh
+```
+
+看到 `Listening for Jobs` 后按 Ctrl+C，再执行 `exit` 返回管理员账号。注册与前台运行均不使用 sudo。
+
+### 3. 后台服务与观测（root）
+
+```bash
+cd /home/yj/actions-runner
+./svc.sh install yj   # 只需安装一次
+./svc.sh start
+./svc.sh status
+
+SERVICE=$(cat .service)
+systemctl status "$SERVICE" --no-pager -l
+journalctl -u "$SERVICE" -f
+# 另一个终端检查 Runner 自身日志
+tail -n 100 "$(ls -t _diag/Runner_*.log | head -1)"
+```
+
+root 仅管理 systemd，Runner 始终由 yj 运行。最终在 GitHub Runner 页面确认 `Online / Idle`，并执行一次实际 Job。
+
+### 4. 手动硬件 CI 示例
+
+以下仅为专用可信 CI 仓库中的连通性验证示例，不是本仓已启用的工作流，也不证明容器内模型推理通过。
+
+```yaml
+name: Hardware CI
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  gpu:
+    runs-on: [self-hosted, Linux, X64, nvidia]
+    timeout-minutes: 5
+    steps:
+      - run: nvidia-smi
+  npu:
+    runs-on: [self-hosted, Linux, ARM64, ascend]
+    timeout-minutes: 5
+    steps:
+      - run: npu-smi info
+```
+
+### 5. 常见问题
+
+| 问题 | 处理方式 |
+|---|---|
+| `Must not run with sudo` | 用 yj 执行 `config.sh` / `run.sh` |
+| `yj is not in sudoers` | 退出 yj，用原管理员账号管理服务，无需授予 yj sudo |
+| `Must run from runner root` | 先 `cd /home/yj/actions-runner` 再执行 `svc.sh` |
+| `tar: Cannot open` | 检查当前目录、安装包文件名及下载结果 |
+| Docker permission denied | 将 yj 加入 docker 组，重新登录并重启 Runner |
+| GitHub Offline，但 systemd Active | 查看 `_diag/Runner_*.log`，确认是否出现 `Listening for Jobs` |
+| Actions 域名请求超时 | 检查日志中的实际目标域名、出站 HTTPS 443 和 `.env` 代理 |
+| Job 一直 Queued | 检查在线状态、绑定仓库、Runner 标签和并发占用 |
+
+**Offline 排查经验：** 本次 Ascend 配置中，注册成功且 systemd Active，但 `*.actions.githubusercontent.com` 的调度请求超时。直连 TCP 443 超时，而通过授权代理的 HTTPS 请求返回 HTTP 响应，提示应优先核对后台服务的代理环境，而非重复注册。使用日志中的实际域名测试（不输出认证头）：
+
+```bash
+HOST=ACTUAL_ACTIONS_HOST_FROM_LOG
+getent hosts "$HOST"
+nc -vz -w 10 "$HOST" 443
+curl -sS -I --connect-timeout 10 --max-time 20 "https://$HOST/"
+# 修改 .env 后，在 Runner 根目录由管理员执行
+./svc.sh stop
+./svc.sh start
+```
+
+HTTP 404 可以证明该次 HTTPS 请求收到响应，但不代表 Runner 的认证与任务会话已成功。Docker 组具备近似 root 的权限；不得提交 `.env`、注册 Token 或代理凭据，不共享含认证头的诊断日志。
+
+官方参考：[Runner 安装](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) · [代理配置](https://docs.github.com/en/actions/how-tos/manage-runners/use-proxy-servers) · [服务管理](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/configure-the-application)。
