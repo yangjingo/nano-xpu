@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 import json
 from math import isfinite
@@ -130,8 +130,10 @@ class ConfigStore:
     def on_config(self, key, *, reader, instance, handler):
         self._check()
         decl = self.declarations.get(key)
-        if decl is None or reader not in decl.readers or decl.binding != "live" or not callable(handler):
-            raise ValueError("config hook requires a declared reader and live key")
+        observed = any(r.key == key and r.reader == reader and r.instance == instance
+                       for r in (*self.runtime_reads.values(), *self.startup_reads.values()))
+        if decl is None or reader not in decl.readers or decl.binding != "live" or not callable(handler) or not observed:
+            raise ValueError("config hook requires a prior declared read of a live key")
         hooks = self.hooks.setdefault(key, {})
         identity = (reader, instance)
         if identity in hooks:
@@ -170,6 +172,8 @@ class ConfigStore:
                 rebuild_plans.update(plans or decl.readers)
             else:
                 startup_units.update(decl.readers)
+        if hooks and (reload_units or rebuild_plans or startup_units):
+            raise ContextError("split live hooks and Unit/plan actions into separate change-sets")
         token = uuid4().hex
         candidate = ConfigCandidate(token, self.instance, self.epoch, MappingProxyType(changed),
             tuple(sorted(reload_units)), tuple(sorted(rebuild_plans)), tuple(sorted(startup_units)), tuple(hooks))
@@ -203,8 +207,8 @@ class ConfigStore:
                 if candidate.hooks and not callable(result):
                     raise ContextError("mixed config actions and hooks require an action rollback")
             for key, reader, instance, handler in candidate.hooks:
-                handler(candidate.changes[key])
                 called.append((key, reader, instance, handler))
+                handler(candidate.changes[key])
         except BaseException:
             failures = []
             for key, reader, instance, handler in reversed(called):
@@ -231,7 +235,15 @@ class ConfigStore:
         self._check()
         return {"epoch": self.epoch, "bindings": {
             k: {"owner": d.owner, "mode": d.binding, "readers": d.readers, "value": self.values[k]}
-            for k, d in sorted(self.declarations.items())}}
+            for k, d in sorted(self.declarations.items())},
+            "reads": self.reads_snapshot()}
+
+    def reads_snapshot(self):
+        self._check()
+        return {"runtime": tuple(asdict(r) for r in self.runtime_reads.values()),
+                "startup": tuple(asdict(r) for r in self.startup_reads.values()),
+                "plan_build": {key: tuple(asdict(r) for r in reads)
+                               for key, reads in self.plan_reads.items()}}
 
     def audit_reader(self, reader):
         self._check()

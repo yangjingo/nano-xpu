@@ -115,3 +115,23 @@ def test_all_units_share_one_runtime_flag_namespace():
     runtime = Bindings(plan, {"state": bind_state, "logic": bind_logic}).start()
     assert runtime.flags.snapshot()["dispatch_mode"] == "cpu"
     runtime.close()
+
+
+def test_live_change_without_hook_requires_reader_reload_action():
+    store = ConfigStore((ConfigDecl("limit", "scheduler", int, 8, "live", ("scheduler",)),))
+    candidate = store.stage({"limit": 4}, base_epoch=0)
+    assert candidate.reload_units == ("scheduler",)
+    with pytest.raises(RuntimeError, match="requires Unit/plan actions"):
+        store.commit(candidate)
+    assert store.values["limit"] == 8 and store.epoch == 0
+
+
+def test_config_hook_requires_a_prior_read_and_inspect_exposes_read_provenance():
+    store = ConfigStore(declarations())
+    with pytest.raises(ValueError, match="prior declared read"):
+        store.on_config("limit", reader="scheduler", instance="s1", handler=lambda _: None)
+    store.read("limit", reader="scheduler", instance="s1", phase="startup")
+    store.on_config("limit", reader="scheduler", instance="s1", handler=lambda _: None)
+    report = store.inspect()
+    assert report["reads"]["startup"][0]["key"] == "limit"
+    assert report["bindings"]["limit"]["owner"] == "scheduler"
