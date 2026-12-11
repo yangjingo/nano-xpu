@@ -37,7 +37,7 @@ def error(status, message, code):
 
 
 class ChatStreamResponse(StreamingResponse):
-    def __init__(self, outgoing, task):
+    def __init__(self, outgoing, task, disconnect):
         self.completed = False
         self.task = task
 
@@ -59,7 +59,7 @@ class ChatStreamResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             if not self.completed and not self.task.done():
-                self.task.cancel()
+                disconnect()
 
 
 class SchedulerChange(BaseModel):
@@ -210,6 +210,27 @@ class EngineService:
 
         started = asyncio.get_running_loop().create_future()
         outgoing = asyncio.Queue(maxsize=1)
+        stopping = asyncio.Event()
+        forced = False
+
+        def abort():
+            nonlocal forced
+            forced = True
+            stopping.set()
+
+        async def put(frame, terminal=False):
+            if stopping.is_set():
+                return False
+            writer = asyncio.create_task(outgoing.put((frame, terminal)))
+            stopper = asyncio.create_task(stopping.wait())
+            try:
+                await asyncio.wait((writer, stopper), return_when=asyncio.FIRST_COMPLETED)
+                return not stopping.is_set()
+            finally:
+                for task in (writer, stopper):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(writer, stopper, return_exceptions=True)
 
         async def produce():
             iterator = None
@@ -218,17 +239,20 @@ class EngineService:
                 header = self.codec.completion_header("chat.completion.chunk")
                 started.set_result(None)
                 event = self.codec.stream_event
-                await outgoing.put((event(header, {"role": "assistant"}), False))
-                while (delta := await self.run(next, iterator, None)) is not None:
-                    if delta.text:
-                        await outgoing.put((event(header, {"content": delta.text}), False))
-                    if delta.finish_reason is not None:
-                        await outgoing.put((event(header, {}, delta.finish_reason), False))
-                await outgoing.put(("data: [DONE]\n\n", True))
+                await put(event(header, {"role": "assistant"}))
+                while not stopping.is_set():
+                    delta = await self.run(next, iterator, None)
+                    if delta is None or stopping.is_set():
+                        break
+                    if delta.text and not await put(event(header, {"content": delta.text})):
+                        break
+                    if delta.finish_reason is not None and not await put(event(header, {}, delta.finish_reason)):
+                        break
+                await put("data: [DONE]\n\n", True)
             except asyncio.CancelledError:
-                # The executor may still be inside next(). Closing on that same
-                # executor places scheduler cancellation after the native step.
-                pass
+                # External cancellation is not a positive native completion proof.
+                self.fail()
+                raise
             except Exception as exc:
                 if not started.done() and isinstance(exc, InvalidRequest):
                     started.set_result(error(400, str(exc), "invalid_request"))
@@ -237,7 +261,7 @@ class EngineService:
                     self.fail()
                     failure = error(500, "Engine generation failed; restart the server", "engine_failed")
                     if started.done():
-                        await outgoing.put(("data: " + failure.body.decode() + "\n\n", True))
+                        await put("data: " + failure.body.decode() + "\n\n", True)
                     else:
                         started.set_result(failure)
             finally:
@@ -247,14 +271,24 @@ class EngineService:
                     except Exception:
                         logger.error("Failed to release streaming request; restart required")
                         self.fail()
+            if forced:
+                failure = error(503, "ended: the engine is being changed", "ended_by_change")
+                # A slow/disconnected client must not block resource release.
+                # Drop unsent frames, then publish the terminal error without awaiting IO.
+                while not outgoing.empty():
+                    outgoing.get_nowait()
+                outgoing.put_nowait(("data: " + failure.body.decode() + "\n\n", True))
+                if not started.done():
+                    started.set_result(failure)
+                return failure
 
-        task = self.gate.claim(produce)
+        task = self.gate.claim(produce, abort=abort)
         try:
             failure = await asyncio.shield(started)
         except asyncio.CancelledError:
-            task.cancel()
+            stopping.set()
             raise
-        return failure if failure is not None else ChatStreamResponse(outgoing, task)
+        return failure if failure is not None else ChatStreamResponse(outgoing, task, stopping.set)
 
     async def apply_worker_atoms(self, target, *, base_identity, verify, wait_seconds=0, base_epoch=None, force=False):
         return await self._apply_engine_change("apply_worker_atoms", target, wait_seconds=wait_seconds, force=force,
@@ -292,6 +326,9 @@ class EngineService:
             if force:
                 self.fail()  # No proof that a forced request released its native resources.
             raise
+        if self.failed:
+            report["outcome"] = "failed"
+            raise RuntimeError("engine failed during drain")
         report["outcome"] = ("aborted" if force and isinstance(result, JSONResponse)
                              and result.status_code == 503 and b'"ended_by_change"' in result.body else "finished")
         return report

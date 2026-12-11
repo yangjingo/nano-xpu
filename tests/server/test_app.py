@@ -419,3 +419,26 @@ def test_force_drain_refuses_engine_without_cooperative_abort(tmp_path):
                 engine.release.set()
             assert (await task).status_code == 200
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_drain_timeout_does_not_cancel_owner_thread_or_apply(tmp_path, force):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            engine.release.clear()
+            engine.complete_abortable = lambda request, stop: engine.complete(request)
+            engine.apply_scheduler_profile = lambda *_a, **_kw: pytest.fail("must not apply")
+            engine.apply_healthy = lambda: True
+            request = asyncio.create_task(client.post("/v1/chat/completions", json=payload()))
+            assert await asyncio.to_thread(engine.started.wait, 2)
+            try:
+                with pytest.raises(TimeoutError):
+                    await service.apply_scheduler_profile("greedy", base_identity="old",
+                                                          wait_seconds=0.01, force=force)
+                assert service.active is not None and not service.active.done()
+                assert service.failed is force and service.ready is not force
+            finally:
+                engine.release.set()
+            await request
+    asyncio.run(scenario())

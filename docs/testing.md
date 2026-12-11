@@ -351,3 +351,6 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 ### R5 Drain（colocated）
 
 受信 Engine/Frontend Apply 在关闭 admission 后共用 drain：默认拒绝忙请求，wait_seconds 等待自然完成，force 对支持 complete_abortable 的非流式请求在 owner-thread step 边界协作取消，经 abort_request 同步设备并释放 Scheduler/KV 状态后才返回。被变更中止的 HTTP 请求返回 503 / Retry-After / ended_by_change。成功 Apply 返回 drain_outcomes，service.last_drain 保留最近一次 drain 的内存结果。force 超时或调用中断 fail-stop；不直接取消 native executor future。不支持协作取消的 engine 及流式请求拒绝 force，仍可 wait/refuse。该切片不承诺跨机 Drain 或 GPU 故障恢复。
+
+
+R5 流式 Force Drain 补充：单 rank colocated SSE producer 使用 event-loop 停止信号，在途 next() 不被取消；等待 owner-thread iterator.close 完成后才允许 Apply。慢客户端的未发送帧可以丢弃，已开始 SSE 返回 ended_by_change 终止错误帧（HTTP headers 已发送，不能改写为 503；未开始的普通 HTTP 错误使用 503）。不发送虚假的 [DONE]。Wait 超时不取消旧请求；Force 超时 fail-stop。测试包含阻塞 native step、无消费者 backpressure 与 timeout。

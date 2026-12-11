@@ -93,3 +93,46 @@ def test_disconnect_fences_inflight_step_before_reopening_admission(tmp_path):
             assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
         assert len({owner for _, owner in engine.calls}) == 1
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("consume", [False, True])
+def test_force_stream_drain_fences_native_step_and_unblocks_backpressure(tmp_path, consume):
+    stepped, resume, closed = threading.Event(), threading.Event(), threading.Event()
+
+    class BlockingEngine(StreamingTestEngine):
+        def generate(self):
+            try:
+                stepped.set()
+                assert resume.wait(5)
+                yield CompletionDelta("discarded")
+                yield CompletionDelta("unexpected")
+            finally:
+                closed.set()
+
+    async def scenario():
+        engine = BlockingEngine(ServerConfig(str(tmp_path), served_model_name="qwen-test"))
+        async with client_for(tmp_path, engine) as (client, app, _):
+            service = app.state.service
+            engine.apply_scheduler_profile = lambda *_a, **_kw: (
+                {"action": "empty_apply"} if closed.is_set() else pytest.fail("unfenced apply"))
+            engine.apply_healthy = lambda: True
+            response = await service.open_stream(ChatRequest.model_validate(payload(stream=True)))
+            frames = response.body_iterator
+            if consume:
+                assert "assistant" in await anext(frames)
+            assert await asyncio.to_thread(stepped.wait, 2)
+            task = asyncio.create_task(service.apply_scheduler_profile(
+                "greedy", base_identity="old", force=True, wait_seconds=2))
+            try:
+                await asyncio.sleep(0)
+                assert not service.ready and not closed.is_set() and not task.done()
+                resume.set()
+                result = await task
+                assert result["drain_outcomes"]["outcome"] == "aborted"
+                assert closed.is_set() and service.ready
+                assert "ended_by_change" in await anext(frames)
+                with pytest.raises(StopAsyncIteration):
+                    await anext(frames)
+            finally:
+                resume.set()
+    asyncio.run(scenario())
