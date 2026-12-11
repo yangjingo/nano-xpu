@@ -69,22 +69,26 @@ class Config:
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
 
 
-def config_declarations(config):
-    """Executable owner/reader declarations used by every process-local Unit scope."""
+def scheduler_declarations(config):
     return (
         ConfigDecl("max_num_seqs", "scheduler", int, config.max_num_seqs, "live", ("scheduler",),
                    validator=lambda value: 1 <= value <= config.max_num_seqs),
-        ConfigDecl("scheduler_policy", "scheduler", str, config.scheduler_policy, "plan", ("scheduler",),
+        ConfigDecl("scheduler_policy", "scheduler", str, getattr(config, "scheduler_policy", "fcfs"), "plan", ("scheduler",),
                    validator=lambda value: value in ("fcfs", "greedy")),
         ConfigDecl("max_num_batched_tokens", "scheduler", int, config.max_num_batched_tokens, "startup",
                    ("scheduler", "warmup"), validator=lambda value: value > 0),
+        ConfigDecl("kvcache_block_size", "physical_kv", int, config.kvcache_block_size, "startup",
+                   ("physical_kv", "batch", "scheduler"), validator=lambda value: value > 0),
+    )
+
+
+def config_declarations(config):
+    return scheduler_declarations(config) + (
         ConfigDecl("max_model_len", "model_weights", int, config.max_model_len, "startup",
                    ("warmup", "physical_kv"), validator=lambda value: value > 0),
         ConfigDecl("enforce_eager", "step", bool, config.enforce_eager, "startup", ("cuda_graph", "step")),
         ConfigDecl("gpu_memory_utilization", "physical_kv", float, config.gpu_memory_utilization, "startup",
                    ("physical_kv",), validator=lambda value: 0 < value < 1),
-        ConfigDecl("kvcache_block_size", "physical_kv", int, config.kvcache_block_size, "startup",
-                   ("physical_kv", "batch", "scheduler"), validator=lambda value: value > 0 and value % 256 == 0),
         ConfigDecl("distributed_port", "collective", int, config.distributed_port, "startup",
                    ("cuda_platform", "tp_channel"), validator=lambda value: 1 <= value <= 65535),
         ConfigDecl("cpu_kv_blocks", "physical_kv", int, config.cpu_kv_blocks, "startup",

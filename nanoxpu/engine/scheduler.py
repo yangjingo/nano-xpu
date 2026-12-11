@@ -1,4 +1,5 @@
-from nanoxpu.config import Config, config_store
+from nanoxpu.config import Config, scheduler_declarations
+from nanoxpu.context import ConfigStore
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.engine.block_manager import BlockManager
 from nanoxpu.engine.policy import (FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission,
@@ -12,12 +13,12 @@ from nanoxpu.atom_catalog import BLOCKS, PREFILL, REQUESTS, DECODE, GREEDY_PREFI
 class Scheduler:
 
     def __init__(self, config: Config, *, prefill_policy: PrefillPolicy | None = None, policy_atom=PREFILL,
-                 decode_policy: DecodePolicy | None = None, decode_atom=DECODE):
+                 decode_policy: DecodePolicy | None = None, decode_atom=DECODE, context_store=None):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        self.context_store = config_store(config)
+        self.context_store = context_store if context_store is not None else ConfigStore(scheduler_declarations(config))
         if (policy_atom == PREFILL) != (prefill_policy is None):
             raise ValueError("custom policy requires its own atom identity and implementation")
         if policy_atom.kind != "logic" or policy_atom.provides != ("sched.prefill@1",) or policy_atom.requires:

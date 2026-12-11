@@ -122,7 +122,7 @@ class LLMEngine:
 
         def bind_scheduler(deps):
             config.eos = deps["host.tokenizer@1"].eos_token_id
-            scheduler = Scheduler(config)
+            scheduler = Scheduler(config, context_store=self.host_context_store)
             return Bound(scheduler, scheduler.close)
 
         self.host_default_plan = host_plan()
@@ -343,23 +343,31 @@ class LLMEngine:
             raise ValueError("unknown runtime config key")
         if decl.binding == "startup":
             raise ValueError(f"{key} requires starting a verified replacement worker")
+        self._commit_config(key, value, base_epoch)
+        return self.inspect_config()
+
+    def _commit_config(self, key, value, base_epoch):
+        store = self.scheduler.context_store
         candidate = store.stage({key: value}, base_epoch=base_epoch)
+        report = {"action": "no_change"}
         apply = None
         if candidate.rebuild_plans:
             old_value = store.values[key]
             def apply(_candidate):
-                self._apply_scheduler_profile(value, base_identity=self.scheduler.atom_plan.identity)
+                nonlocal report
+                report = self._apply_scheduler_profile(value, base_identity=self.scheduler.atom_plan.identity)
                 return lambda: self._apply_scheduler_profile(
                     old_value, base_identity=self.scheduler.atom_plan.identity)
         commit = store.commit(candidate, apply=apply)
         self._config_epoch = commit.epoch
         self._scheduler_profile = store.values["scheduler_policy"]
-        return self.inspect_config()
+        return report
 
     def apply_scheduler_profile(self, profile, *, base_identity):
         if base_identity != self.scheduler.atom_plan.identity:
             raise ValueError("stale policy plan identity")
-        return self.apply_config("scheduler_policy", profile, base_epoch=self._config_epoch)
+        self._require_serving()
+        return self._commit_config("scheduler_policy", profile, self._config_epoch)
 
     def _apply_scheduler_profile(self, profile, *, base_identity):
         """Rebind a declared scheduler plan; ConfigStore owns the outer epoch."""

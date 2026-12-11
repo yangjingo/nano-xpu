@@ -17,11 +17,10 @@ def declarations():
 def test_config_reads_binding_actions_and_instance_hooks():
     store = ConfigStore(declarations())
     seen = []
-    undo = store.on_config("limit", reader="scheduler", instance="s1", handler=seen.append)
     assert store.read("limit", reader="scheduler", instance="s1", phase="startup") == 8
-    with store.plan_scope("scheduler", "s1", "scheduler-plan"):
-        assert store.read("policy", reader="scheduler", instance="s1", phase="plan_build",
-                          plan_id="scheduler-plan") == "fcfs"
+    undo = store.on_config("limit", reader="scheduler", instance="s1", handler=seen.append)
+    assert store.read("policy", reader="scheduler", instance="s1", phase="plan_build",
+                      plan_id="scheduler-plan") == "fcfs"
     live = store.stage({"limit": 4}, base_epoch=0)
     assert store.commit(live).epoch == 1 and seen == [4]
     plan = store.stage({"policy": "greedy"}, base_epoch=1)
@@ -39,6 +38,8 @@ def test_config_reads_binding_actions_and_instance_hooks():
 def test_config_hook_failure_rolls_back_prior_hooks_and_does_not_advance_epoch():
     store = ConfigStore(declarations())
     values = []
+    for instance in ("a", "b"):
+        store.read("limit", reader="scheduler", instance=instance)
     store.on_config("limit", reader="scheduler", instance="a", handler=values.append)
     def fail(value):
         if value == 4:

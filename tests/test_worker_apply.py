@@ -72,7 +72,9 @@ def fixture(monkeypatch, reject_fence=False):
 
     runner.default_factories = {a.id: factory(a) for a in runner.default_plan.atoms}
     runner.providers = (Provider(target_atom, lambda _: Bound("new")),)
-    runner.platform_atoms = Bindings(runner.default_plan, runner.default_factories).start()
+    from nanoxpu.context import ConfigStore
+    runner.context_store = ConfigStore(())
+    runner.platform_atoms = Bindings(runner.default_plan, runner.default_factories, config_store=runner.context_store).start()
     runner.step_executor = runner.platform_atoms.reference("exec.step@1")
     events.clear()
     return runner, target, weight, events
