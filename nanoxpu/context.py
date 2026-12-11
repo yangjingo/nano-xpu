@@ -252,6 +252,41 @@ class ConfigStore:
         observed.update(r.key for rs in self.plan_reads.values() for r in rs if r.reader == reader)
         return {"reader": reader, "unused": sorted(declared - observed), "observed": sorted(observed)}
 
+    def forget_instance(self, reader, instance):
+        """Drop read provenance and hooks when a Unit instance is disposed.
+
+        Staged candidates may contain callbacks or rebuild decisions derived from
+        this instance. Invalidate them conservatively rather than committing stale
+        work after a Unit reload.
+        """
+        self._check()
+        if not isinstance(reader, str) or not reader or not isinstance(instance, str) or not instance:
+            raise ValueError("reader and instance are required")
+        removed = False
+        for records in (self.runtime_reads, self.startup_reads):
+            for identity, record in tuple(records.items()):
+                if record.reader == reader and record.instance == instance:
+                    del records[identity]
+                    removed = True
+        for plan_id, records in tuple(self.plan_reads.items()):
+            remaining = [record for record in records
+                         if (record.reader, record.instance) != (reader, instance)]
+            if len(remaining) != len(records):
+                removed = True
+                if remaining:
+                    self.plan_reads[plan_id] = remaining
+                else:
+                    del self.plan_reads[plan_id]
+        for key, hooks in tuple(self.hooks.items()):
+            if hooks.pop((reader, instance), None) is not None:
+                removed = True
+            if not hooks:
+                del self.hooks[key]
+        # A candidate can retain an old hook or a rebuild decision for this Unit.
+        # The owner thread must stage again against the new runtime generation.
+        self.staged.clear()
+        return removed
+
 
 @dataclass(frozen=True)
 class ValueDep:
@@ -374,6 +409,10 @@ class UnitContext:
         self.reference_factory = reference_factory
         self.flags = flags if flags is not None else RuntimeFlags()
         self.phase, self.plan_id = "startup", None
+        if self.store is not None and self.effects is not None:
+            def forget_config():
+                self.store.forget_instance(self.unit_id, self.instance)
+            self.effects.defer(forget_config)
 
     def activate(self):
         self.phase, self.plan_id = "runtime", None
