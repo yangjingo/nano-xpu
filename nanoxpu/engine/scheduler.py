@@ -1,28 +1,142 @@
-from collections import deque
-
-from nanoxpu.config import Config
+from nanoxpu.config import Config, scheduler_declarations
+from nanoxpu.context import ConfigStore
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.engine.block_manager import BlockManager
+from nanoxpu.engine.policy import (FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission,
+                                   DecodePolicy, FCFSDecode, checked_selection, GreedyPrefill)
+from nanoxpu.engine.request_state import RequestState
+from nanoxpu.atoms import Bound, change_plan
+from nanoxpu.atom_registry import bind_registered, Provider
+from nanoxpu.atom_catalog import BLOCKS, PREFILL, REQUESTS, DECODE, GREEDY_PREFILL, scheduler_plan, scheduler_profile_plan
 
 
 class Scheduler:
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, prefill_policy: PrefillPolicy | None = None, policy_atom=PREFILL,
+                 decode_policy: DecodePolicy | None = None, decode_atom=DECODE, context_store=None):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
-        self.waiting: deque[Sequence] = deque()
-        self.running: deque[Sequence] = deque()
+        self.context_store = context_store if context_store is not None else ConfigStore(scheduler_declarations(config))
+        if (policy_atom == PREFILL) != (prefill_policy is None):
+            raise ValueError("custom policy requires its own atom identity and implementation")
+        if policy_atom.kind != "logic" or policy_atom.provides != ("sched.prefill@1",) or policy_atom.requires:
+            raise ValueError("expected pure sched.prefill@1 logic atom")
+        if (decode_atom == DECODE) != (decode_policy is None):
+            raise ValueError("custom decode policy requires its own atom identity and implementation")
+        if decode_atom.kind != "logic" or decode_atom.provides != ("sched.decode@1",) or decode_atom.requires:
+            raise ValueError("expected pure sched.decode@1 logic atom")
+        default = scheduler_plan(policy_atom, decode_atom)
+        profile = self.context_store.read("scheduler_policy", reader="scheduler", instance="scheduler-plan",
+                                          phase="plan_build", plan_id="scheduler")
+        if profile != "fcfs" and (prefill_policy is not None or decode_policy is not None):
+            raise ValueError("named scheduler profile conflicts with explicit policy providers")
+        selected = default if profile == "fcfs" else scheduler_profile_plan(profile)
+        alternatives = () if prefill_policy is not None else (
+            Provider(GREEDY_PREFILL, lambda _: Bound(GreedyPrefill())),
+        )
+        # The scheduler remains the owner; bind once, not in the hot path.
+        def bind_scheduler(deps):
+            self.max_num_seqs = deps.context.config("max_num_seqs")
+            self.max_num_batched_tokens = deps.context.config("max_num_batched_tokens")
+            self.block_size = deps.context.config("kvcache_block_size")
+            deps.context.on_config("max_num_seqs", lambda value: setattr(self, "max_num_seqs", value))
+            return Bound(self)
+
+        atoms = bind_registered(default, {
+            BLOCKS.id: lambda _: Bound(BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)),
+            policy_atom.id: lambda _: Bound(FCFSPrefill() if prefill_policy is None else prefill_policy),
+            REQUESTS.id: lambda _: Bound(RequestState()),
+            decode_atom.id: lambda _: Bound(FCFSDecode() if decode_policy is None else decode_policy),
+            "scheduler": bind_scheduler,
+        }, selected=selected, alternatives=alternatives, config_store=self.context_store).start()
+        self.atom_plan = atoms.plan
+        self.atoms = atoms
+        self.block_manager = atoms.get("kv.blocks@1")
+        self.prefill_policy = atoms.get("sched.prefill@1")
+        self.policy_failed = False
+        self._changing_policy = False
+        self.request_state = atoms.get("sched.requests@1")
+        self.decode_policy = atoms.get("sched.decode@1")
+        self.waiting = self.request_state.waiting
+        self.running = self.request_state.running
+
+    def close(self):
+        self.atoms.close()
+
+    def runtime_snapshot(self):
+        result = self.atoms.snapshot()
+        result["request_counts"] = {"waiting": len(self.waiting), "running": len(self.running)}
+        result["used_blocks"] = len(self.block_manager.used_block_ids)
+        result["policy_failed"] = self.policy_failed
+        result["config_epoch"] = self.context_store.epoch
+        return result
+
+    def apply_policies(self, *, base_identity, prefill, prefill_atom, decode, decode_atom,
+                       quiesce, verify):
+        """Restricted, owner-local empty-engine change. No imports or device hot reload.
+
+        Caller owns the external admission gate and quiescence proof. Only pure
+        policy providers may change. The independent verifier must accept the
+        candidate before publication. A failure leaves old bindings in service.
+        """
+        self.atoms._check_owner()
+        if self._changing_policy or self.policy_failed or not self.is_finished() or self.block_manager.used_block_ids:
+            raise RuntimeError("policy change requires an empty healthy scheduler")
+        if base_identity != self.atom_plan.identity:
+            raise ValueError("stale policy plan identity")
+        for atom, contract in ((prefill_atom, "sched.prefill@1"), (decode_atom, "sched.decode@1")):
+            if atom.kind != "logic" or atom.provides != (contract,) or atom.requires or atom.owner:
+                raise ValueError("only pure policy providers may change")
+        for contract, atom, value, current in (
+            ("sched.prefill@1", prefill_atom, prefill, self.prefill_policy),
+            ("sched.decode@1", decode_atom, decode, self.decode_policy),
+        ):
+            previous = next(a for a in self.atom_plan.atoms if contract in a.provides)
+            if atom == previous and value is not current:
+                raise ValueError("changed policy requires a new declared identity")
+        target = scheduler_plan(prefill_atom, decode_atom)
+        impact = change_plan(self.atom_plan, target)
+        providers = {prefill_atom.id: lambda _: Bound(prefill), decode_atom.id: lambda _: Bound(decode)}
+        replacements = {key: providers[key] for key in impact["changed_atoms"] if key in providers}
+        self._changing_policy = True
+        try:
+            result = self.atoms.apply(
+                target, base_identity=base_identity, replacements=replacements, quiesce=quiesce,
+                verify=lambda values: verify(values["sched.prefill@1"], values["sched.decode@1"]),
+                before_commit=self.block_manager.invalidate_idle_prefixes,
+            )
+            if result["action"] != "no_change":
+                self.atom_plan = self.atoms.plan
+                self.prefill_policy = self.atoms.get("sched.prefill@1")
+                self.decode_policy = self.atoms.get("sched.decode@1")
+                result["action"] = "empty_policy_rebind"
+            return result
+        finally:
+            self._changing_policy = False
+            if not self.atoms.ready:
+                self.policy_failed = True
+            else:
+                self.atom_plan = self.atoms.plan
+                self.prefill_policy = self.atoms.get("sched.prefill@1")
+                self.decode_policy = self.atoms.get("sched.decode@1")
 
     def is_finished(self):
-        return not self.waiting and not self.running
+        return self.request_state.empty()
 
     def add(self, seq: Sequence):
+        self.atoms._check_owner()
+        if self._changing_policy or not self.atoms.ready or self.policy_failed:
+            raise RuntimeError("scheduler admission is closed")
         self.waiting.append(seq)
 
     def schedule(self) -> tuple[list[Sequence], bool]:
+        self.atoms._check_owner()
+        if self._changing_policy:
+            raise RuntimeError("scheduler admission is closed during policy change")
+        if self.policy_failed:
+            raise RuntimeError("scheduler policy failed; discard candidate and restart")
         scheduled_seqs = []
         num_batched_tokens = 0
 
@@ -39,27 +153,41 @@ class Scheduler:
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
-            if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
+            try:
+                amount = checked_admission(self.prefill_policy, PrefillSnapshot(remaining, num_tokens, len(scheduled_seqs)))
+            except Exception:
+                # No mutation for this admission. Earlier valid admissions in this
+                # batch may exist; never continue a failed candidate.
+                self.policy_failed = True
+                raise
+            if amount == 0:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
-            seq.num_scheduled_tokens = min(num_tokens, remaining)
+            seq.num_scheduled_tokens = amount
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
             scheduled_seqs.append(seq)
+            if seq.num_cached_tokens + amount < seq.num_tokens:
+                # Custom policies may cap a chunk below the remaining budget.
+                # A partially processed head must not be scheduled again in this step.
+                break
 
         if scheduled_seqs:
             return scheduled_seqs, True
 
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self.running.popleft()
+            seq = self._select(self.running)
+            self.running.remove(seq)
             while not self.block_manager.can_append(seq):
                 if self.running:
-                    self.preempt(self.running.pop())
+                    victim = self._select(self.running, preempt=True)
+                    self.running.remove(victim)
+                    self.preempt(victim)
                 else:
                     self.preempt(seq)
                     break
@@ -72,13 +200,32 @@ class Scheduler:
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 
+    def _select(self, candidates, *, preempt=False):
+        try:
+            return checked_selection(self.decode_policy, candidates, preempt=preempt)
+        except Exception:
+            self.policy_failed = True
+            raise
+
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
+    def cancel(self, seq: Sequence):
+        self.atoms._check_owner()
+        if seq.is_finished:
+            return
+        queue = self.waiting if seq.status == SequenceStatus.WAITING else self.running
+        queue.remove(seq)
+        self.block_manager.deallocate(seq)
+        seq.status = SequenceStatus.FINISHED
+
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
+        self.atoms._check_owner()
+        if self._changing_policy:
+            raise RuntimeError("scheduler admission is closed during policy change")
         for seq, token_id in zip(seqs, token_ids):
             self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens

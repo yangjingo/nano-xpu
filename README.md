@@ -4,14 +4,23 @@
 
 # Nano-XPU
 
-**A lightweight LLM inference runtime, evolving toward heterogeneous, stage-disaggregated serving.**
+**Agent-Native. Under 12K Lines (design budget). Built to Evolve.**
 
 Nano-XPU is a lightweight LLM inference runtime forked from
-[nano-vllm](https://github.com/GeeeekExplorer/nano-vllm). It keeps a compact,
-readable codebase for fast offline inference **today**, and is evolving toward
-**heterogeneous serving** — letting accelerators from different vendors and
-hardware generations collaboratively serve one model through stage-disaggregated
-architectures such as PD, EPD, and AFD.
+[nano-vllm](https://github.com/GeeeekExplorer/nano-vllm), designed to make
+inference systems easy for agents and humans to understand, modify, verify,
+and continuously improve.
+
+Our design priorities are Agent First, Keep It Nano (a hard target of at most
+12,000 lines of first-party production code), Easy by Default, and Vendor over
+Reinvention. PD, EPD, AFD and heterogeneous hardware are research scenarios
+for validating architectural evolvability. The target and proposed verification
+gates are described in [RFC-0003](docs/rfcs/0003-agent-native-evolution.md); the fixed candidate `9788856` was audited at 6,607 nonblank first-party production/build/config lines.
+
+Two follow-on design proposals exercise the shared Atom Core after its
+acceptance gates: [KV Data Plane](docs/rfcs/0004-composable-kv-data-plane.md) (Mooncake / NIXL /
+MFlashKV) and [Execution Plane](docs/rfcs/0005-composable-execution-plane.md) (DeepInfer-inspired
+GPU/NPU vendor operators). Both are proposals, not shipped features.
 
 > 🚧 Cross-vendor / cross-generation disaggregation (PD · EPD · AFD) is on the
 > roadmap, not yet implemented. The current release ships the nano-vllm
@@ -22,7 +31,7 @@ architectures such as PD, EPD, and AFD.
 Available today (inherited and extended from nano-vllm):
 
 - 🚀 **Fast offline inference** — comparable inference speed to vLLM
-- 📖 **Readable codebase** — clean implementation in ~1,200 lines of Python
+- 📖 **Readable codebase** — explicit atom ownership with a 12K first-party code budget
 - ⚡ **Optimization suite** — prefix caching, tensor parallelism, chunked
   prefill, torch compilation, and CUDA graph
 - 🧱 **Plug-in model backends** — Qwen3 supported out of the box
@@ -30,11 +39,31 @@ Available today (inherited and extended from nano-vllm):
 ## Installation
 
 ```bash
-pip install git+https://github.com/yangjingo/nano-xpu.git
+pip install 'nano-xpu[cuda] @ git+https://github.com/yangjingo/nano-xpu.git'
 ```
 
 The Python package is `nanoxpu`; the distribution and CLI are `nano-xpu`.
 For existing installations, see the [package migration steps](docs/deployment.md).
+
+## CPU quick start
+
+Use Python 3.12 and a CPU build of PyTorch. Install from this checkout.
+
+```bash
+python -m pip install -r .github/ci/requirements.txt
+python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+python -m pip install -r tests/requirements-real-cpu.txt
+python -m pip install --no-deps --no-build-isolation -e .
+hf download Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f167def9a775 --local-dir ./qwen-cpu
+OMP_NUM_THREADS=4 nano-xpu generate ./qwen-cpu "The capital of France is" --max-tokens 8
+```
+
+The CPU worker uses FP32, eager execution and an explicit KV page budget
+(`--cpu-kv-blocks`, default 16). To start the real model and the pinned Router through the public CLI, use the
+[CPU deployment profile](examples/deploy.md#qwen25-cpu-合部部署) and
+[serve and curl example](examples/server.md#qwen25-cpu-启动与请求).
+See [CPU acceptance](docs/testing.md#real-qwen25-cpu-acceptance) for CI evidence.
+For direct single-rank worker access, see the [streaming curl request](examples/server.md#本机流式请求).
 
 ## Model Download
 
@@ -79,11 +108,41 @@ See `bench.py` for the benchmark script.
 | vLLM             | 133,966       | 98.37    | 1361.84               |
 | Nano-XPU         | 133,966       | 93.41    | 1434.13               |
 
+## Repository evolution
+
+Stage a reviewed Git commit, compare dependency impact, verify a candidate in
+disposable source trees, and activate a prepared deployment with a durable
+commit/abort decision. Run `nano-xpu evolve --help` for commands and see
+[RFC-0003 §4.12](docs/rfcs/0003-agent-native-evolution.md) for prerequisites and
+recovery. Whole-repository changes use a verified cold rollout, not arbitrary
+in-process module reload. Use `nano-xpu evolve distribute` to materialize the verified Git bundle on
+nodes with the updated helper; configure the matching trusted runtime environment
+and launcher before rollout. See [RFC-0003 §4.13](docs/rfcs/0003-agent-native-evolution.md). Device gates remain independent.
+
+## Inspect implemented atoms
+
+```bash
+nano-xpu inspect atoms
+```
+
+This CPU-safe command reports the built-in host, scheduler, CPU, CUDA eager, graph
+and TP execution composition plans, identity and source provenance. Use
+`nano-xpu inspect manifest PLAN.json --base BASE.json --changed-file PATH`
+for offline source-aware change analysis. The local `LLM.inspect_atoms()`
+method reports actual host/scheduler/local-worker binding states. See
+[RFC-0003 §4.11](docs/rfcs/0003-agent-native-evolution.md) for local source
+staging, empty-runtime apply and verified restart. `nano-xpu inspect change INSTANCE`
+reports the durable decision and restart identity. TP collective-bearing changes
+require a verified full group restart, not online graph recapture. It is not a device
+readiness check or a claim that all runtime components are replaceable.
+
 ## Roadmap
 
-Nano-XPU is heading toward heterogeneous, stage-disaggregated serving. The
-following directions are **planned** (not yet implemented) and welcome
-contributions:
+Nano-XPU prioritizes agent-friendly, verifiable evolution. The proposed
+evolution track introduces explicit component contracts, structured inspection,
+independent experiments, a code-budget gate, and hardware-specific Vendor
+extensions. The following architecture and hardware research directions remain
+**planned** (not yet implemented) and welcome contributions:
 
 - **Cross-vendor acceleration** — coordinate NVIDIA GPUs, Ascend NPUs, and other
   AI accelerators within one inference pipeline.
@@ -145,3 +204,7 @@ core inference engine goes to the nano-vllm project.
 ## License
 
 [MIT](LICENSE)
+
+### Atom architecture audit
+
+`nano-xpu inspect inventory` classifies every package Python source into declared atom ownership or a stable framework/contract boundary. It fails on unclassified, stale or overlapping paths. This is not device or hot-reload acceptance. The shared owner-local transaction requires verified quiescence; full distributed apply remains gated. See [RFC-0003 §4.9](docs/rfcs/0003-agent-native-evolution.md).

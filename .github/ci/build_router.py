@@ -1,15 +1,14 @@
 """Build the reviewed upstream router source on a Linux CPU runner and bind its provenance."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
 REVISION = "07c20da66c255ba65a97ab531f9fb5f60413a7d4"
 REPOSITORY = "https://github.com/vllm-project/router.git"
+LOCK_SHA256 = "02e735ae0c9c39458519bd6587003bce8cea249a8ba8742bc353dd3aa895929a"
 RUST = "1.95.0"  # Upstream .buildkite/test-ready.yml at REVISION.
 FEATURES = "serde_json/float_roundtrip"
 
@@ -39,19 +38,18 @@ def main():
     os.environ.update(CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0", CARGO_BUILD_JOBS="2")
     # HTTP KV metadata includes an f64 deadline. Preserve its exact value through
     # serde_json parsing so the decode worker can verify the registered export.
-    run("cargo", "+" + RUST, "build", "--locked", "--features", FEATURES, "--bin", "vllm-router", cwd=source)
+    from nanoxpu.native_build import build_locked_cargo
+
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source / "target/debug/vllm-router", output)
+    build = build_locked_cargo(source, output, toolchain=RUST, binary="vllm-router",
+                               lock_sha256=LOCK_SHA256, features=FEATURES, timeout=4500)
     help_text = run(str(output), "--help", capture=True).stdout
     for flag in ("--worker-urls", "--prefill", "--decode", "--vllm-pd-disaggregation", "--kv-connector",
                  "--health-check-endpoint", "--disable-retries"):
         if flag not in help_text:
             raise RuntimeError(f"built router is missing required flag {flag}")
-    with output.open("rb") as stream:
-        binary_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    receipt = {"revision": REVISION, "repository": REPOSITORY, "sha256": binary_hash,
-               "cargo_lock_sha256": hashlib.sha256((source / "Cargo.lock").read_bytes()).hexdigest(),
+    receipt = {**build, "revision": REVISION, "repository": REPOSITORY,
                "rustc": run("rustc", "+" + RUST, "--version", capture=True).stdout.strip(),
                "version": run(str(output), "--version", capture=True).stdout.strip(), "profile": "dev, debug=0",
                "features": FEATURES.split(",")}

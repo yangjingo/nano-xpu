@@ -6,7 +6,7 @@ Nano-XPU 用两份 YAML 描述一次部署：公共 profile 记录“模型和�
 
 第一次使用时，先保存下面的 `qwen3-cuda-profile.yaml`，再选择一种拓扑保存到同一目录。拓扑的 `profile` 相对路径以拓扑 YAML 所在目录为准。代码块中的节点地址、程序路径和版本占位都是示例，需要按实际环境填写；服务的启动与请求步骤接着看 [server.md](server.md)。
 
-目前本仓已验证配置规划和部分 CPU 控制路径；真实 Linux SSH/router、CUDA 模型服务和生产 NIXL/P/D 仍有未完成验收项。尤其是 P/D 配置，现在可用于规划和协议开发，不能直接视为已具备真实分离推理能力。
+Linux CI 已验证真实 SSH、Router 和 Qwen2.5 CPU worker。真实 CUDA 合部和生产 NIXL/P/D 仍有独立设备验收。
 
 ## 公共 profile
 
@@ -87,6 +87,68 @@ nano-xpu serve plan -f ./cluster-colocated.yaml
 第一次只验证一张卡时，可以删去 `c1`，保留 `c0` 和 router。两者也可以放在同一台机器上，只要地址、端口和运行环境符合配置；单 worker 仍使用 router 作为公开入口。如果把两个 workers 放到同一主机，须为它们分配不重叠的 GPU。更多卡并不自动表示多副本：同一个 worker 的 `gpus` 包含多张卡时，还会涉及该 worker 的张量并行与相应设备验收。
 
 确认配置和环境后，按[服务启动说明](server.md#qwen-配置启动)执行 `nano-xpu serve -f ./cluster-colocated.yaml`。启动成功返回的 router 地址用于发送请求，后续查询与停止使用这里的部署名 `qwen-colocated`。
+
+## Qwen2.5 CPU 合部部署
+
+准备安装了 CPU PyTorch 的 Linux 节点、Qwen2.5-0.5B-Instruct 模型权重和
+有构建凭据的 vLLM Router。运行命令和请求见 [Qwen2.5 CPU 启动与请求](server.md#qwen25-cpu-启动与请求)。
+
+将下列 profile 保存为 `qwen25-cpu-profile.yaml`。填写节点上的实际路径与干净
+checkout 的完整提交。合部模式下 `kv.expected_version` 不参与 preflight。
+
+```yaml filename=qwen25-cpu-profile.yaml
+schema_version: 1
+model_path: /models/Qwen2.5-0.5B-Instruct
+served_model_name: qwen-cpu
+runtime:
+  nano_xpu_bin: /opt/nano-xpu-venv/bin/nano-xpu
+  workdir: /opt/nano-xpu
+  expected_nano_xpu_revision: "<pin-the-runtime-checkout-commit>"
+  helper_python: /opt/nano-xpu-venv/bin/python
+ssh:
+  user: inference
+  port: 22
+  identity_file: ~/.ssh/id_ed25519
+  known_hosts_file: ~/.ssh/known_hosts
+router:
+  executable: /opt/nano-xpu/bin/vllm-router
+  source_revision: 07c20da66c255ba65a97ab531f9fb5f60413a7d4
+  policy: round_robin
+  port: 8000
+engine:
+  device: cpu
+  cpu_kv_blocks: 8
+  max_model_len: 512
+  max_num_batched_tokens: 128
+  max_num_seqs: 1
+kv:
+  expected_version: unused-in-colocated-mode
+  lease_seconds: 180
+timeouts:
+  startup_seconds: 90
+  request_seconds: 60
+  drain_seconds: 5
+```
+
+将拓扑保存为同目录的 `cluster-cpu.yaml`。此例用同一个 Linux 节点通过
+localhost SSH 启动 Worker 和 Router，`gpus: []` 表示 CPU 单 rank。
+
+```yaml filename=cluster-cpu.yaml
+schema_version: 1
+name: qwen-cpu
+profile: qwen25-cpu-profile.yaml
+mode: colocated
+router:
+  ip: 127.0.0.1
+workers:
+  - id: worker
+    role: colocated
+    ip: 127.0.0.1
+    gpus: []
+    tensor_parallel_size: 1
+    http_port: 8100
+    distributed_port: 23000
+```
 
 ## PD 部署
 

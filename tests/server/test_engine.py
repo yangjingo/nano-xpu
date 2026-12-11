@@ -108,3 +108,24 @@ def test_bad_tp_model_dimensions_fail_before_model_load(tmp_path, monkeypatch):
     monkeypatch.setitem(nanoxpu.__dict__, "LLM", LLMStub)
     with pytest.raises(ValueError, match="num_attention_heads"):
         NanoEngine(ServerConfig(str(tmp_path), tensor_parallel_size=2)).start()
+
+
+def test_abortable_completion_fences_at_step_boundary(engine):
+    from threading import Event
+    from nanoxpu.server.engine import EndedByChange
+    stop = Event()
+    seq = SimpleNamespace(is_finished=False)
+    events = []
+    engine.llm.add_request = lambda *_: seq
+    def step():
+        events.append("step")
+        stop.set()
+    def abort(value):
+        assert value is seq
+        events.append("abort")
+        seq.is_finished = True
+    engine.llm.step = step
+    engine.llm.abort_request = abort
+    with pytest.raises(EndedByChange):
+        engine.complete_abortable(request(), stop)
+    assert events == ["step", "abort"]

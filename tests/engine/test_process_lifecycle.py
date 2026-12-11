@@ -99,7 +99,7 @@ def test_watchdog_cleanup_only_targets_registered_workers():
 
 
 class FailingModelRunner:
-    def __init__(self, config, rank, events):
+    def __init__(self, config, rank, events, **kwargs):
         if rank == 0:
             assert events[0].wait(10)
             raise RuntimeError("injected rank-zero initialization failure")

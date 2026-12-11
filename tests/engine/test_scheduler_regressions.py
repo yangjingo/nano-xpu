@@ -44,6 +44,21 @@ def test_prompt_boundaries_and_chunk_budget(length):
     assert seq.completion_token_ids == [42, 42, 42]
 
 
+@pytest.mark.parametrize("prompt", [[1, 2, 3], list(range(7))])
+def test_cancel_releases_kv_after_prefill_step(prompt):
+    engine = scheduler()
+    seq = Sequence(prompt, SamplingParams(max_tokens=3))
+    engine.add(seq)
+    batch, prefill = engine.schedule()
+    engine.postprocess(batch, [42], prefill)
+    assert seq.block_table and not seq.is_finished
+    engine.cancel(seq)
+    engine.cancel(seq)
+    assert seq.is_finished and engine.is_finished()
+    assert not engine.block_manager.used_block_ids
+    assert all(block.ref_count == 0 for block in engine.block_manager.blocks)
+
+
 def test_multiple_sequences_finish_and_release_all_references():
     engine = scheduler(blocks=12, budget=8)
     sequences = [Sequence([index] * 7, SamplingParams(max_tokens=3)) for index in range(6)]

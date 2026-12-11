@@ -73,7 +73,7 @@ nano-xpu serve -f cluster.yaml
 
 首版支持一个 server 进程、一个模型、一个引擎；TP 参数接受 1–8，S0 仅验证配置传递，S1 在设备上分别验收 TP=1/2；同时仅允许一个生成请求占用引擎。额外生成请求立即返回 HTTP 429，无隐藏无界队列。健康与就绪接口仍可响应。
 
-首版提供 OpenAI 风格的有限聊天接口，仅支持文本 `system/user/assistant` 消息、单个候选 `n=1` 和 `stream=false`。不承诺完整 OpenAI SDK 兼容性。暂不提供 SSE、工具调用、多模态、鉴权、多模型路由、跨请求 continuous batching、P/D 分离或同卡资源共享调度。
+首版提供 OpenAI 风格的有限聊天接口，支持文本 `system/user/assistant` 消息和单个候选 `n=1`。单 rank 合部 worker 支持 SSE。工具调用、多模态、多模型路由和跨请求 continuous batching 是独立能力。
 
 以上是 S0 合部服务范围。当前分支按 RFC-0002 增加角色内部鉴权、部署身份与 CPU 阶段接口；这不等于提供公网访问控制或已完成真实 P/D 后端，两份 RFC 分别记录各自验收。
 
@@ -187,7 +187,7 @@ async def chat(request):
 | `GET /health` | 活动 HTTP 进程且无致命引擎故障时 200；致命故障后 503 |
 | `GET /ready` | 模型可接受请求时 200，否则 503；生成忙碌仍可返回 200，忙碌由 429 表达 |
 | `GET /v1/models` | 返回唯一 served-model-name，模型可服务前返回 503 |
-| `POST /v1/chat/completions` | 返回单个文本 completion、finish_reason、usage；首版非流式 |
+| `POST /v1/chat/completions` | JSON 返回文本、`finish_reason` 和 `usage`。单 rank 合部 worker 可用 `stream=true` 接收 SSE。 |
 
 请求样例：
 
@@ -201,7 +201,17 @@ async def chat(request):
 }
 ```
 
-请求默认 `temperature=0.6`、`max_tokens=64`、`stream=false`、`n=1`。temperature 必须有限且大于 `1e-10`；max_tokens 为正整数。messages 必须非空，content 仅支持字符串，模板产生的 prompt 不得为空。`temperature=0`、`stream=true`、`n!=1`、多模态 content、tools/stop 等未知字段均明确返回 400，不能静默忽略。
+请求默认 `temperature=0.6`、`max_tokens=64`、`stream=false`、`n=1`。
+temperature 必须有限且非负，零表示 greedy。max_tokens 为正整数。
+messages 必须非空，content 只接受字符串，模板产生的 prompt 不能为空。
+`n!=1`、多模态 content、tools/stop 等不支持的输入返回 400。
+
+SSE 使用 `chat.completion.chunk`，同一请求的分块共享一个 ID。服务先发送
+assistant 角色，然后在模型步完成后发送可解码的文本增量，最后发送
+`finish_reason` 和 `data: [DONE]`。客户端发送 `stream=true` 并使用
+`curl -N` 可以立即看到分块。收流断开时，worker 先等待当前模型步结束，
+再在引擎线程上释放该请求的 KV，最后重新接收请求。生成槽忙时返回 429 和
+`Retry-After: 1`。P/D worker 和多 rank 的流式验收另行开展。
 
 成功响应包含 `id`、`object="chat.completion"`、`created`（Unix 秒）、`model`、`choices[0].message={role:"assistant",content:...}`、`choices[0].index=0`、`finish_reason` 和 `usage`。usage 使用实际模板输入 token 数和实际生成 token 数，total 为二者之和，不用字符数估算；遇 EOS 为 `stop`，到 max_tokens 为 `length`，同时满足时优先 `stop`。
 
@@ -257,12 +267,14 @@ bash ./request-qwen.sh
 |---|---|---|---|
 | TC-01 单卡拉起 | 固定 Qwen3-0.6B 快照，按示例启动 | 模型仅加载一次，ready=200；调用返回实际文本与正确 usage | 未执行，待回填 |
 | TC-02 离线对照 | 同模型、依赖、模板、种子与采样参数，对照离线 token IDs | 确认模板输入一致；受控随机条件下比对输出，存在非确定性须定位并记录，不凭文本像样判定正确 | 未执行，待回填 |
-| TC-03 边界校验 | 空消息、错模型名、temperature=0、stream=true、未知字段、超上下文/总 KV 容量 | 按契约拒绝，下一条合法请求成功；无 Scheduler 断言 | 未执行，待回填 |
+| TC-03 边界校验 | 空消息、错模型名、负温度、非法 stream 类型、未知字段、超上下文/总 KV 容量 | 按契约拒绝，下一条合法请求成功；无 Scheduler 断言 | 未执行，待回填 |
 | TC-04 并发与断连 | 长请求运行时发第二条请求、探测健康；断开第一条连接 | 第二条 429，健康可响应；断连后至 GPU 任务完成前仍忙，随后恢复 | 未执行，待回填 |
 | TC-05 启动失败 | 不存在的模型、占用 HTTP/NCCL 端口、不可用 CUDA | 非零退出，明确报错，不报告 ready，不残留服务进程 | 未执行，待回填 |
 | TC-06 退出重启 | 正常请求后 SIGTERM，再以同端口启动 | 正常关闭无重复销毁，GPU/端口释放，可再次请求；另测活动任务超过 30 秒的退出路径 | 未执行，待回填 |
 | TC-07 执行故障 | 在引擎执行边界注入异常，补真实设备 OOM 场景 | 当前 500、后续 503，非零退出，重新启动后恢复 | 未执行，待回填 |
 | TC-08 连续请求与回归 | 连续 100 次合法请求，再运行原 example.py | 活动序列/块引用归零，无逐请求显存增长；原离线 API 正常 | 未执行，待回填 |
+
+[NVIDIA 验收脚本](../testing.md#nvidia-qwen3-验收)覆盖 TP=1/2、eager 或 CUDA Graph、真实 token 对照、HTTP、单 rank SSE 与停止重启；公开 Router 部署通过 `--cluster-config` 单独执行。脚本交付后仍需回填各运行方式的设备实测结果。
 
 验收记录包含实现 commit、GPU/显存、驱动、CUDA、Python、torch、transformers、triton、flash-attn 版本，模型与 tokenizer 快照标识、完整命令、响应与日志路径。首版无吞吐/延迟硬目标，可记录单请求端到端耗时（ms）作为后续基线，不声称性能收益。
 

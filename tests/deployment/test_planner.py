@@ -49,6 +49,19 @@ def test_one_worker_still_has_router(inputs):
     assert result.router.argv[-2:] == ["--worker-urls", result.workers[0].url]
 
 
+def test_cpu_plan_routes_colocated_worker_without_gpu_preflight(inputs):
+    inputs[0]["workers"] = inputs[0]["workers"][:1]
+    inputs[0]["workers"][0].update(gpus=[], tensor_parallel_size=1)
+    inputs[1]["engine"].update(device="cpu", cpu_kv_blocks=8)
+    result = make_plan(inputs)
+    worker, = result.workers
+    assert worker.gpus == []
+    assert worker.argv[worker.argv.index("--device") + 1] == "cpu"
+    assert worker.argv[worker.argv.index("--cpu-kv-blocks") + 1] == "8"
+    assert worker.argv[worker.argv.index("--tensor-parallel-size") + 1] == "1"
+    assert result.router.argv[-2:] == ["--worker-urls", worker.url]
+
+
 def test_argv_owns_each_value_and_maps_physical_gpus(inputs):
     node = inputs[0]["workers"][0]
     node.update(gpus=[3, 7], tensor_parallel_size=2, model_path="/models/a b;$(touch nope)")
@@ -173,3 +186,30 @@ def test_malformed_unsafe_and_boolean_version_yaml_rejected(tmp_path, text):
     source.write_text(text, encoding="utf-8")
     with pytest.raises(ValueError):
         load_config(source)
+
+
+def test_scheduler_profile_reaches_worker_command(inputs):
+    inputs[1]["engine"]["scheduler_policy"] = "greedy"
+    result = make_plan(inputs)
+    assert all(worker.argv[worker.argv.index("--scheduler-policy") + 1] == "greedy" for worker in result.workers)
+
+
+def test_launch_planner_is_a_bound_provider(inputs, monkeypatch):
+    from nanoxpu.deployment.planner import LaunchPlanner
+    seen = []
+    original = LaunchPlanner.build
+    def trace(self, config, profile):
+        seen.append(self.router_adapter.topology.mode)
+        return original(self, config, profile)
+    monkeypatch.setattr(LaunchPlanner, "build", trace)
+    assert make_plan(inputs).mode == "colocated"
+    assert seen == ["colocated"]
+
+
+def test_served_worker_tracking_reaches_cli_and_changes_cluster_identity(inputs, tmp_path):
+    from nanoxpu.server.cli import parse_config
+    default = make_plan(inputs)
+    inputs[1]["engine"]["track_trial"] = True
+    tracked = make_plan(inputs)
+    assert tracked.config_hash != default.config_hash
+    assert parse_config([str(tmp_path), *tracked.workers[0].argv[3:]]).track_trial is True

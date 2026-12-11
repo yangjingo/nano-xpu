@@ -16,6 +16,9 @@ def test_identity_read_racing_exit_does_not_hide_live_access_denial(monkeypatch,
         def __init__(self):
             self.reading_identity = False
 
+        def create_time(self):
+            return 42.0
+
         def is_running(self):
             return True
 
@@ -32,7 +35,7 @@ def test_identity_read_racing_exit_does_not_hide_live_access_denial(monkeypatch,
 
     process = Process()
     monkeypatch.setattr(state.psutil, "Process", lambda pid: process)
-    identity = {"pid": process.pid, "owner": "test-owner"}
+    identity = {"pid": process.pid, "created_at": 42.0, "owner": "test-owner"}
     if after == psutil.STATUS_RUNNING:
         with pytest.raises(psutil.AccessDenied):
             state.owned_process(identity)

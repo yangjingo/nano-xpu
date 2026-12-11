@@ -1,0 +1,2 @@
+# Declarative Unit manifest. Read as a literal, never imported.
+{"id":"cuda_gqa","kind":"logic","impl":"nanoxpu.vendor.cuda.attention.CUDAAttentionOps","provides":["attention.gqa@1"],"requires":["platform.cuda.lifecycle@1"],"capabilities":["cuda"],"tests":["tests/test_attention_atoms.py"],"sources":["nanoxpu/vendor/cuda/attention.py","nanoxpu/layers/attention_ops.py","nanoxpu/layers/attention.py"]}
