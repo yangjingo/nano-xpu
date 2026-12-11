@@ -40,6 +40,7 @@ class ChatStreamResponse(StreamingResponse):
     def __init__(self, outgoing, task, disconnect):
         self.completed = False
         self.task = task
+        self.disconnect = disconnect
 
         async def frames():
             while True:
@@ -59,7 +60,7 @@ class ChatStreamResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             if not self.completed and not self.task.done():
-                disconnect()
+                self.disconnect()
 
 
 class SchedulerChange(BaseModel):
