@@ -67,15 +67,14 @@ def durable_json(path, data):
 
 
 def read_json(path):
-    deadline = time.monotonic() + 1
-    while True:
+    for attempt in range(101):
         try:
             return json.loads(Path(path).read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
         except PermissionError:
             # The Windows CRT can report EACCES while another process replaces the ledger.
-            if os.name != "nt" or time.monotonic() >= deadline:
+            if os.name != "nt" or attempt == 100:
                 raise
             time.sleep(0.01)
 
