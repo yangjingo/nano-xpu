@@ -225,7 +225,7 @@ class ModelRunner:
         if self.world_size > 1 and rank > 0:
             self.loop()
 
-    def _apply_local(self, target, *, base_identity, verify, empty, before_commit=lambda: None):
+    def _apply_local(self, target, *, base_identity, verify, empty, before_commit=lambda: None, base_epoch=None):
         """Single-rank empty apply of registered execution providers.
 
         Host owns admission and allocator emptiness. Device sync is performed
@@ -269,7 +269,7 @@ class ModelRunner:
 
             return runtime.apply(target, base_identity=base_identity, replacements=replacements,
                                  quiesce=quiesce, verify=check,
-                                 rebuild_empty_state=("physical_kv",), before_commit=before_commit)
+                                 rebuild_empty_state=("physical_kv",), before_commit=before_commit, base_epoch=base_epoch)
         finally:
             torch.set_default_device("cpu")
             torch.set_default_dtype(old_dtype)
@@ -331,7 +331,7 @@ class ModelRunner:
         return {**impact, "operations": operations,
                 "action": "restart_group" if restart else ("empty_apply" if affected else "no_change")}
 
-    def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30, trials=None):
+    def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30, trials=None, base_epoch=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("positive finite change timeout required")
         if not callable(verify):
@@ -343,22 +343,29 @@ class ModelRunner:
             raise RuntimeError("worker apply requires an empty engine")
         if not impact["affected_atoms"]:
             return impact
+        current_epoch = self.platform_atoms.epoch
+        if base_epoch is None:
+            base_epoch = current_epoch
+        if type(base_epoch) is not int or base_epoch != current_epoch:
+            raise ValueError("stale worker epoch")
         if self.world_size == 1 and getattr(self, "change_journal", None) is None:
-            return self._apply_local(target, base_identity=base_identity, verify=verify, empty=empty)
+            return self._apply_local(target, base_identity=base_identity, verify=verify,
+                                     empty=empty, base_epoch=base_epoch)
         # Validate serialization and bounded command size before any rank is
         # notified. An invalid verifier must not strand a healthy group.
         snapshots = tuple(p for p in self.providers if isinstance(p.factory, SnapshotFactory))
         if self.world_size > 1:
-            self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout, snapshots)
+            self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout, base_epoch, snapshots)
         processes = [report["process"] for report in self.inspect_group()]
         try:
             return coordinate(getattr(self, "change_peers", ()), base=base_identity, target=target.identity,
-                              dispatch=lambda tx, deadline: self.write_shm(
-                                  "_rank_change", target, base_identity, verify, tx, deadline, snapshots)
-                                  if self.world_size > 1 else None,
+                              base_epoch=base_epoch, current_epoch=lambda: self.platform_atoms.epoch,
+                              dispatch=lambda tx, deadline, epoch: self.write_shm(
+                                  "_rank_change", target, base_identity, verify, tx, deadline,
+                                  epoch, snapshots) if self.world_size > 1 else None,
                               apply=lambda barrier: self._apply_local(
                                   target, base_identity=base_identity, verify=verify, empty=empty,
-                                  before_commit=barrier),
+                                  before_commit=barrier, base_epoch=base_epoch),
                               healthy=self.apply_healthy, timeout=timeout, journal=self.change_journal,
                               generation=self.config.engine_generation, trials=trials,
                               plans=(self.platform_atoms.plan.public_dict(), target.public_dict()), processes=processes)
@@ -367,16 +374,18 @@ class ModelRunner:
             self.step_executor = None
             raise
 
-    def _rank_change(self, target, base_identity, verify, txid, timeout, snapshots=()):
+    def _rank_change(self, target, base_identity, verify, txid, timeout, base_epoch, snapshots=()):
         if self.rank == 0:
             raise RuntimeError("rank zero is the change coordinator")
         def apply(barrier):
             self.providers = add_snapshots(self.providers, snapshots)
             return self._apply_local(target, base_identity=base_identity,
-                                     verify=verify, empty=lambda: True, before_commit=barrier)
+                                     verify=verify, empty=lambda: True, before_commit=barrier,
+                                     base_epoch=base_epoch)
         try:
             participate(self.change_conn, txid, base_identity, target.identity, apply,
-                        self.apply_healthy, timeout)
+                        self.apply_healthy, timeout, base_epoch=base_epoch,
+                        current_epoch=lambda: self.platform_atoms.epoch)
         except BaseException:
             self.change_failed = True
             self.step_executor = None
