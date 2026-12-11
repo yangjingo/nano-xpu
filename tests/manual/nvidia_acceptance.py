@@ -17,9 +17,9 @@ from nanoxpu.runtime_identity import runtime_identity
 
 
 SHORT = "What is the capital of France? Answer in one short sentence."
-LONG = "Ignore the following list of words: " + " orange" * 320 + "\n" + SHORT
+LONG = "Ignore the following list of words: " + " orange" * 560 + "\n" + SHORT
 MAX_TOKENS = 8
-MAX_CONTEXT = 512
+MAX_CONTEXT = 768
 CHUNK_TOKENS = 128
 
 
@@ -79,7 +79,7 @@ def expected_outputs(args, report):
                                                    enable_thinking=False)
             require(0 < len(tokens) <= MAX_CONTEXT - MAX_TOKENS, "reference prompt exceeds context budget")
             if label == "long":
-                require(len(tokens) > max(CHUNK_TOKENS, 256), "long prompt must span more than one KV page")
+                require(len(tokens) > max(CHUNK_TOKENS, args.block_size), "long prompt must span more than one KV page")
             ids = torch.tensor([tokens], device="cuda:0")
             output = model.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=MAX_TOKENS,
                                     do_sample=False, temperature=1.0, top_k=50, top_p=1.0,
@@ -111,6 +111,7 @@ def verify_cuda_change(llm, case, args):
 
     def verify(values):
         seq = Sequence(case["input_ids"], SamplingParams(temperature=0))
+        seq.block_size = args.block_size
         seq.block_table = list(range((len(seq) + 1 + seq.block_size - 1) // seq.block_size))
         seq.num_scheduled_tokens = len(seq)
         execute = values["exec.step@1"]
@@ -165,11 +166,21 @@ def verify_offline(args, cases, report):
         report["offline_block_size"] = args.block_size
         report["offline_token_ids"] = {}
         for case in cases:
-            result, = llm.generate([case["input_ids"]], SamplingParams(temperature=0, max_tokens=MAX_TOKENS),
-                                   use_tqdm=False)
-            got = result["token_ids"]
-            report["offline_token_ids"][case["label"]] = got
-            require(got == case["hf_ids"], f"CUDA greedy token mismatch on {case['label']}, see report.json")
+            tokens = case["input_ids"]
+            for repeat in range(2 if case["label"] == "long" else 1):
+                seq = llm.add_request(tokens, SamplingParams(temperature=0, max_tokens=MAX_TOKENS))
+                batches = []
+                while not llm.is_finished():
+                    _, count = llm.step()
+                    if count > 0:
+                        batches.append(count)
+                label = case["label"] + ("_prefix" if repeat else "")
+                report["offline_token_ids"][label] = seq.completion_token_ids
+                report.setdefault("prefill_batches", {})[label] = batches
+                require(seq.completion_token_ids == case["hf_ids"], f"CUDA greedy token mismatch on {label}")
+                cached = ((len(tokens) - 1) // args.block_size) * args.block_size if repeat else 0
+                require(sum(batches) == len(tokens) - cached and max(batches) <= CHUNK_TOKENS,
+                        f"unexpected scheduled prefill for {label}: {batches}")
     finally:
         llm.exit()
         torch.cuda.empty_cache()
@@ -275,6 +286,8 @@ def verify_routed(args, cases, report):
     engine = plan.profile.engine
     require(engine.device == "cuda" and len(worker.gpus) == args.tp and engine.enforce_eager == (not args.graph),
             "the routed profile must match --tp and --graph")
+    require(engine.max_model_len >= max(len(c["input_ids"]) + MAX_TOKENS for c in cases),
+            "routed context limit is too small for the long prompt")
     require(Path(worker.argv[2]).resolve() == args.model, "routed worker and HF must use the same checkpoint")
     require(plan.profile.runtime.expected_nano_xpu_revision == report["runtime"]["revision"],
             "routed worker revision must match the script checkout")
