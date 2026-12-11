@@ -15,15 +15,20 @@ class UnitSpec:
 
 
 class UnitServiceRef:
-    def __init__(self, runtime, contract, provider, instance):
+    def __init__(self, runtime, contract, provider, instance, consumer=None, consumer_instance=None):
         self.runtime, self.contract = runtime, contract
         self.provider, self.instance = provider, instance
+        self.consumer, self.consumer_instance = consumer, consumer_instance
 
     def get(self):
         self.runtime._check()
         if (self.runtime.states.get(self.provider) != "ACTIVE"
                 or self.runtime.instances.get(self.provider) != self.instance):
             raise RuntimeError(f"stale Unit service reference: {self.contract}")
+        if self.consumer is not None and (
+                self.runtime.states.get(self.consumer) not in ("LOADING", "ACTIVE")
+                or self.runtime.instances.get(self.consumer) != self.consumer_instance):
+            raise RuntimeError(f"stale Unit service reference: consumer {self.consumer}")
         return self.runtime.use(self.contract)
 
 
@@ -76,7 +81,8 @@ class UnitRuntime:
         effects = EffectScope()
         context = UnitContext(atom.id, instance, deps, config_store=self.config_store,
                               flags=self.flags, resources=self.resources, effects=effects,
-                              reference_factory=self.reference)
+                              reference_factory=lambda contract: self.reference(
+                                  contract, consumer=atom.id, consumer_instance=instance))
         self.instances[unit_id] = instance
         self.contexts[unit_id] = context
         self.states[unit_id] = "LOADING"
@@ -201,10 +207,15 @@ class UnitRuntime:
         self._check()
         return self.services.get(contract, default)
 
-    def reference(self, contract):
+    def reference(self, contract, *, consumer=None, consumer_instance=None):
         self.use(contract)
         provider = self.providers[contract]
-        return UnitServiceRef(self, contract, provider, self.instances[provider])
+        if consumer is not None and (
+                not consumer_instance or self.instances.get(consumer) != consumer_instance
+                or self.states.get(consumer) not in ("LOADING", "ACTIVE")):
+            raise RuntimeError("cannot create a service reference for an inactive consumer")
+        return UnitServiceRef(self, contract, provider, self.instances[provider],
+                              consumer=consumer, consumer_instance=consumer_instance)
 
     def snapshot(self):
         self._check()
