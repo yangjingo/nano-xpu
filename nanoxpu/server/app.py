@@ -1,6 +1,6 @@
 import asyncio
 from functools import partial
-import math
+from nanoxpu.server.drain import Drain, DrainPolicy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import logging
@@ -72,7 +72,7 @@ class SchedulerChange(BaseModel):
 
 
 class EngineService:
-    def __init__(self, config, factory, on_fatal, *, frontend_manifest=None, frontend_providers=()):
+    def __init__(self, config, factory, on_fatal, *, frontend_manifest=None, frontend_providers=(), drain_limits=()):
         self.config = config
         self.factory = factory
         self.on_fatal = on_fatal
@@ -83,6 +83,7 @@ class EngineService:
         self.frontend_default_plan = frontend_plan()
         self.frontend_providers = tuple(frontend_providers)
         self.frontend_factories = {
+            "drain": lambda deps: Bound(Drain(deps["frontend.gate@1"], config, drain_limits)),
             "admission_gate": lambda _: Bound(AdmissionGate()),
             "engine_executor": bind_executor,
             "request_codec": lambda _: Bound(RequestCodec(config)),
@@ -101,7 +102,11 @@ class EngineService:
         self.maintenance_task = None
         self.change_lock = asyncio.Lock()
         self.closing = False
-        self.last_drain = None
+        self.drain_ref = self.frontend_atoms.reference("frontend.drain@1")
+
+    @property
+    def last_drain(self):
+        return self.drain_ref.get().last
 
     @property
     def ready(self):
@@ -304,40 +309,15 @@ class EngineService:
         return await self._apply_engine_change("apply_scheduler_profile", profile, wait_seconds=wait_seconds, force=force,
                                                base_identity=base_identity)
 
-    async def drain(self, *, wait_seconds, force=False):
-        """Admission is already closed; do not cancel executor-owned native work."""
-        active = self.active
-        report = {"mode": "force" if force else ("wait" if wait_seconds else "refuse"),
-                  "admitted": int(active is not None and not active.done()), "outcome": "empty"}
-        self.last_drain = report
-        if not report["admitted"]:
-            return report
-        if force and self.gate.abort is None:
-            report["outcome"] = "unsupported"
-            raise RuntimeError("active request cannot be force-drained safely")
-        if not force and wait_seconds == 0:
-            report["outcome"] = "busy"
-            raise RuntimeError("service is busy")
-        if force:
-            self.gate.abort()
-        try:
-            result = await asyncio.wait_for(asyncio.shield(active), timeout=wait_seconds or 10)
-        except BaseException:
-            report["outcome"] = "interrupted"
-            if force:
-                self.fail()  # No proof that a forced request released its native resources.
-            raise
-        if self.failed:
-            report["outcome"] = "failed"
-            raise RuntimeError("engine failed during drain")
-        report["outcome"] = ("aborted" if force and isinstance(result, JSONResponse)
-                             and result.status_code == 503 and b'"ended_by_change"' in result.body else "finished")
-        return report
+    async def drain(self, units, policy, transaction=None):
+        def aborted(result):
+            return (isinstance(result, JSONResponse) and result.status_code == 503
+                    and b'"ended_by_change"' in result.body)
+        return await self.drain_ref(units, policy, fail=self.fail, aborted=aborted, transaction=transaction)
 
     async def _apply_engine_change(self, method, target, *, wait_seconds, force=False, **kwargs):
         """Trusted owner-process API; drain admitted work before engine changes."""
-        if type(force) is not bool or not math.isfinite(wait_seconds) or wait_seconds < 0:
-            raise ValueError("invalid drain mode or timeout")
+        policy = DrainPolicy.request(wait_seconds, force)
         async with self.change_lock:
             if self.closing or not self.ready or self.failed or self.config.role != "colocated":
                 raise RuntimeError("service unavailable for worker apply")
@@ -347,7 +327,22 @@ class EngineService:
             self.ready = False
             attempted = False
             try:
-                drain = await self.drain(wait_seconds=wait_seconds, force=force)
+                if method == "apply_scheduler_profile":
+                    units = {"scheduler:prefill", "scheduler:scheduler"}
+                elif method == "apply_host_atoms":
+                    units = {"host:host_step"}
+                else:
+                    plan = target if isinstance(target, Plan) else (
+                        parse_manifest(target) if isinstance(target, dict) else None)
+                    units = {"worker:*"}
+                    if plan and callable(getattr(self.engine, "plan_worker_change", None)):
+                        impact = await self.run(self.engine.plan_worker_change, plan, kwargs["base_identity"])
+                        if impact["action"] == "restart_group":
+                            raise ValueError("worker change requires restart")
+                        if not impact["affected_atoms"]:
+                            return impact
+                        units = {"worker:" + key for key in impact["affected_atoms"]}
+                drain = await self.drain(units, policy)
                 if self.closing or self.failed:
                     raise RuntimeError("service stopped during drain")
                 # Shield the owner-thread operation. Cancellation must not reopen
@@ -370,8 +365,7 @@ class EngineService:
 
     async def apply_frontend_atoms(self, target, *, base_identity, verify, wait_seconds=0, force=False):
         """Replace trusted request codec logic under the event-loop admission gate."""
-        if type(force) is not bool or not math.isfinite(wait_seconds) or wait_seconds < 0:
-            raise ValueError("invalid drain mode or timeout")
+        policy = DrainPolicy.request(wait_seconds, force)
         async with self.change_lock:
             if self.closing or not self.ready or self.failed:
                 raise RuntimeError("service unavailable for frontend apply")
@@ -390,7 +384,7 @@ class EngineService:
                 return impact
             self.ready = False
             try:
-                drain = await self.drain(wait_seconds=wait_seconds, force=force)
+                drain = await self.drain({"frontend:" + key for key in impact["affected_atoms"]}, policy)
                 if self.closing or self.failed:
                     raise RuntimeError("service stopped during drain")
                 result = self.frontend_atoms.apply(
@@ -438,7 +432,7 @@ class EngineService:
             self.frontend_atoms.close()
 
 
-def create_app(config, engine_factory, *, internal_token=None, frontend_manifest=None, frontend_providers=()):
+def create_app(config, engine_factory, *, internal_token=None, frontend_manifest=None, frontend_providers=(), drain_limits=()):
     token = os.environ.get("NANO_XPU_INTERNAL_TOKEN", "") if internal_token is None else internal_token
 
     def authorized(request):
@@ -458,7 +452,7 @@ def create_app(config, engine_factory, *, internal_token=None, frontend_manifest
     app = FastAPI(lifespan=lifespan)
     app.state.on_fatal = lambda: None
     service = EngineService(config, engine_factory, lambda: app.state.on_fatal(),
-                            frontend_manifest=frontend_manifest, frontend_providers=frontend_providers)
+                            frontend_manifest=frontend_manifest, frontend_providers=frontend_providers, drain_limits=drain_limits)
     app.state.service = service
 
     @app.exception_handler(RequestValidationError)

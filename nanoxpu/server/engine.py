@@ -157,6 +157,9 @@ class NanoEngine:
             if not seq.is_finished:
                 llm.abort_request(seq)
 
+    def plan_worker_change(self, target, base_identity):
+        return self.llm.model_runner.plan_change(target, base_identity)
+
     def apply_worker_atoms(self, target, *, base_identity, verify, base_epoch=None):
         if self.llm is None:
             raise RuntimeError("engine not initialized")
