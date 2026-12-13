@@ -41,7 +41,8 @@ class SnapshotTransfer(StrictModel):
 def git(*args):
     env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
            "GIT_TERMINAL_PROMPT": "0"}
-    return subprocess.check_output(["git", "-c", "core.hooksPath=" + os.devnull,
+    options = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+    return subprocess.check_output(["git", *options, "-c", "core.hooksPath=" + os.devnull,
                                     "-c", "protocol.file.allow=always", *map(str, args)],
                                    env=env, stderr=subprocess.PIPE, timeout=120)
 

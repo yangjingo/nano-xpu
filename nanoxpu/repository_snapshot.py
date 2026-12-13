@@ -13,7 +13,8 @@ MAX_FILES = 10000
 
 
 def git(root, *args):
-    return subprocess.check_output(["git", "-C", str(root), *args], timeout=60)
+    options = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+    return subprocess.check_output(["git", *options, "-C", str(root), *args], timeout=60)
 
 
 def digest(data):

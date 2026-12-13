@@ -49,3 +49,17 @@ def test_snapshot_helper_rejects_chunk_with_wrong_digest(tmp_path):
     with pytest.raises(ValueError, match="digest mismatch"):
         rpc("materialize")
     assert not (tmp_path / "repository-checkouts").exists()
+
+
+def test_snapshot_git_reads_objects_beyond_windows_path_limit(tmp_path):
+    from nanoxpu.repository_snapshot import git as read_git
+    from nanoxpu.deployment.node_snapshot import git as node_git
+    # The worktree fits MAX_PATH but .git/objects/xx/<hash> crosses it.
+    root = tmp_path / ("a" * max(1, 215 - len(str(tmp_path))))
+    root.mkdir(parents=True)
+    node_git("init", root)
+    (root / "fixture.py").write_bytes(b"checked = True\n")
+    node_git("-C", root, "add", "fixture.py")
+    node_git("-C", root, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+             "commit", "-qm", "fixture")
+    assert b"fixture.py" in read_git(root, "ls-tree", "-r", "HEAD")
