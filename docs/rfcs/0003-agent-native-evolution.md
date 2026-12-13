@@ -567,7 +567,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 | TC-05 Vendor | 固定设备及依赖；对照 Reference | 能力预检、数值正确和真实设备运行 | CPU Qwen3-0.6B 的 FP32 greedy token 对照通过。CUDA/NPU Vendor 设备对照开放。 |
 | TC-06 Evolution | 固定 Agent、预算、任务、验收；多轮候选 | 记录 tokens、文件数、LoC、时间、GPU hours、独立通过率 | 仓库候选与独立回归已验收。多轮 Agent 对照实验未执行。 |
 | TC-07 Failure | 注入传输超时、迟到完成、重启 | 不提前释放；候选失败不污染基线 | CPU 故障夹具和真实 GQA 候选回滚通过。真实设备传输故障验证开放。 |
-| TC-08 真实 CPU 合部 | 固定 Qwen3-0.6B 权重、localhost SSH 与 Router。公开 `serve -f` 启动后用 `curl` 发送普通和流式请求 | ready 后请求与 HF 对照一致，`serve down` 返回 STOPPED，Worker 与 Router 端口关闭 | 见当前 CI 的 `real-cpu-serve.xml` 和 `real-serve-report.json`。 |
+| TC-08 真实 CPU 合部 | 固定 Qwen3-0.6B 权重与 Router。分别通过本机 `serve MODEL --device cpu` 和 SSH `serve -f` 启动后用 `curl` 发送普通和流式请求 | ready 后请求与 HF 对照一致，`serve down` 返回 STOPPED，Worker 与 Router 端口关闭 | 见当前 CI 的 `real-cpu-serve.xml` 和各入口的 `real-serve-report.json`。 |
 
 性能实验固定模型、设备、输入、并发、预热、重复次数和统计口径；独立验收同时观察 TTFT、TPOT、goodput 与正确性。先分别测首次开发和重复优化，再判断热更新是否值得；无数据不宣称优于 vLLM/DeepInfer/RSInfer。
 

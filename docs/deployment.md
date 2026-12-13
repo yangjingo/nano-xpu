@@ -4,7 +4,16 @@ Linux CI 已验证真实 SSH、固定版本 Router 和 Qwen3 CPU worker。真实
 
 ## 配置到启动
 
-公开命令统一为 `nano-xpu serve -f cluster.yaml`。单机合部、多副本和 P/D 均从配置启动且经过 router。旧 `deploy ...` 和 `serve MODEL` 返回迁移提示；worker 入口 `_worker` 只供编排器调用。`up` 在下文仅指 Controller 的启动操作。
+单机 Linux CPU 使用 `nano-xpu serve MODEL --device cpu`，其中 MODEL 为本地模型目录。
+它生成单 Worker 合部部署计划，使用本机 Python 子进程调用同一套节点管理接口，
+不需要 YAML 或 SSH。Router 和 Worker 都只监听 `127.0.0.1`。Router 可执行文件按
+`--router-bin`、`NANO_XPU_ROUTER_BIN`、PATH 中的 `vllm-router` 依次选取，
+仍校验固定版本与二进制摘要。启动要求从干净的 Git checkout 可编辑安装。
+见[单机示例](../examples/server.md#qwen3-cpu-启动与请求)。
+
+集群使用 `nano-xpu serve -f cluster.yaml`。两种入口均经过 Router，不能混用；
+旧 `deploy ...` 和未指定设备的 `serve MODEL` 不可用。worker 入口 `_worker`
+只供编排器调用。`up` 在下文仅指 Controller 的启动操作。
 
 从 [合部拓扑](../examples/deploy.md#合部部署) 或 [P/D 拓扑](../examples/deploy.md#pd-部署) 与 [运行 profile](../examples/deploy.md#公共-profile) 开始，将文档中的 YAML 分别保存为 `cluster-colocated.yaml` / `cluster-pd.yaml` 和同目录的 `qwen3-cuda-profile.yaml`，修改实际节点、模型目录、可执行文件及版本。相对 profile 路径以拓扑 YAML 所在目录为基准。样例的版本占位允许 `plan` 展示，但 `up` 会拒绝。
 
@@ -40,7 +49,7 @@ nano-xpu serve down --name qwen-colocated
 
 ## CPU 如何验收
 
-基础 CPU 和测试 worker 的协议回归按 [CPU CI 指南](ci.md)运行。另有一条真实模型门禁，按 [CPU 配置](../examples/deploy.md#qwen3-cpu-合部部署)通过公开 `serve -f` 启动 localhost SSH、真实 Qwen3 Worker 和 Router，再用 `curl` 请求并检查 `serve down` 的状态和端口释放。复现步骤见 [CPU 启动与请求](../examples/server.md#qwen3-cpu-启动与请求)。
+基础 CPU 和测试 worker 的协议回归按 [CPU CI 指南](ci.md)运行。真实模型门禁分别使用单机命令行和 [CPU 配置](../examples/deploy.md#qwen3-cpu-合部部署) 启动 Qwen3 Worker 和 Router，通过 Router 验证普通和流式 `curl`，并检查 `serve down` 的状态和端口释放。复现步骤见 [CPU 启动与请求](../examples/server.md#qwen3-cpu-启动与请求)。
 
 CPU P/D 阶段测试使用真实 Scheduler/BlockManager 和 NumPy KV 数组，检查源块保留、目标块独立分配、复制可见后才计算、首 token/usage、错误与回收。它不能证明设备 DMA 已停止、CUDA stream 可见性、Qwen 数值正确或 NIXL 可用。完整 RFC 的设备 Gate 仍保留，详见 [RFC-0002](rfcs/0002-router-oneclick-pd.md) 和 [当前验证记录](testing.md)。
 

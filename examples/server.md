@@ -1,7 +1,7 @@
 # 服务启动与请求示例
 
 要在 Linux CPU 上启动真实模型，直接看 [Qwen3 CPU 启动与请求](#qwen3-cpu-启动与请求)。
-使用 `nano-xpu serve -f` 启动 Router 和 Worker，普通和流式 curl 均访问 Router。
+单机直接传模型目录，集群用 `-f`。普通和流式 curl 均访问 Router。
 
 下方 PowerShell 示例只用于没有权重时调试客户端，返回固定响应，不验证模型或部署。
 节点、模型和卡号来自[部署配置](deploy.md)。真实 CUDA/Qwen 服务和生产 NIXL/P/D 仍需设备验收。
@@ -95,6 +95,34 @@ equest-cpu.ps1 -Shutdown
 ## Qwen3 CPU 启动与请求
 
 先按 [README 的 CPU 安装方式](../README.md#cpu-quick-start)准备真实权重和依赖。
+以下两种方式选一种，准备好固定版本的 Router 和对应的 `.source.json`。
+
+### 方式一：单机命令行，无需 YAML 或 SSH
+
+在 Linux 上从干净的 Git checkout 可编辑安装。如果还没有固定版本的 Router，
+准备好 `rustup` 和 [Linux 构建依赖](../.github/workflows/ci.yml)，在仓库根目录
+执行一次以下命令。它会同时生成 `vllm-router` 和校验文件 `vllm-router.source.json`。
+
+```bash
+python .github/ci/build_router.py --source "$(mktemp -d)" --output "$PWD/bin/vllm-router"
+```
+
+启动时按实际位置指定 Router。若它已在 PATH，省略第一行即可。
+也可以在启动命令中指定 `--router-bin`。
+
+```bash
+export NANO_XPU_ROUTER_BIN="$PWD/bin/vllm-router"
+nano-xpu serve ./qwen-cpu --device cpu --port 8000 --detach
+```
+
+这里的 `./qwen-cpu` 是 Qwen3-0.6B 权重目录。Router 和 Worker 只监听
+`127.0.0.1`。默认部署名为 `qwen-cpu`，HTTP 模型名默认跟随部署名，可分别用
+`--name` 和 `--served-model-name` 指定。内部端口冲突时可设置 `--worker-port`
+和 `--distributed-port`，默认分别为 8100、23000。省略 `--detach` 时前台运行，
+另开终端发请求，Ctrl+C 停止。仅看计划可用 `nano-xpu serve plan ./qwen-cpu --device cpu`。
+
+### 方式二：YAML 与 SSH
+
 在仓库根目录执行以下命令，提取 [CPU profile 与拓扑](deploy.md#qwen3-cpu-合部部署)
 到新目录，避免覆盖已有配置。
 
@@ -111,12 +139,19 @@ cd "$example_dir/deployment"
 `127.0.0.1`。将[固定版本 Router](../.github/ci/build_router.py) 的路径填入
 `router.executable`，保留二进制旁边的 `.source.json`。下面通过公开入口启动
 Worker 和 Router。服务进程监听所有网卡，请在隔离的 Linux 主机上操作，限制外部访问。
-下列两个请求都发送到 Router，使用示例端口 8000。若启动结果中的 `router_url`
-不同，修改下方的 `url`。确认普通结果和流式结果后再停止服务。
 
 ```bash
 nano-xpu serve plan -f ./cluster-cpu.yaml
 nano-xpu serve -f ./cluster-cpu.yaml --detach
+```
+
+### 两种方式共用的验证与停止命令
+
+下列两个请求都发送到 Router，使用示例端口 8000。若启动结果中的 `router_url`
+不同，修改下方的 `url`。若自定义了部署名或 HTTP 模型名，分别替换
+`--name` 或 JSON 中的 `model`。确认普通结果和流式结果后再停止服务。
+
+```bash
 nano-xpu serve status --name qwen-cpu
 
 url=http://127.0.0.1:8000/v1/chat/completions

@@ -58,10 +58,22 @@ hf download Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca 
 OMP_NUM_THREADS=4 nano-xpu generate ./qwen-cpu "The capital of France is" --max-tokens 8
 ```
 
-The CPU worker uses FP32, eager execution and an explicit KV page budget
-(`--cpu-kv-blocks`, default 16). To start the real model and the pinned Router through the public CLI, use the
-[CPU deployment profile](examples/deploy.md#qwen3-cpu-合部部署) and
-[serve and curl example](examples/server.md#qwen3-cpu-启动与请求).
+On Linux with a clean editable checkout and the [pinned Router](.github/ci/build_router.py)
+on PATH (including its adjacent `.source.json` receipt), start a local Router
+and CPU Worker without YAML or SSH:
+
+```bash
+nano-xpu serve ./qwen-cpu --device cpu --detach
+curl --noproxy '*' -sS --fail-with-body http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen-cpu","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":8}'
+nano-xpu serve down --name qwen-cpu
+```
+
+Use `--router-bin /absolute/path/to/vllm-router` if the Router is not on PATH.
+Local defaults are FP32 eager, one sequence, a 512-token context and 8 KV blocks.
+For other settings use the [CPU deployment profile](examples/deploy.md#qwen3-cpu-合部部署).
+See the [serve and curl example](examples/server.md#qwen3-cpu-启动与请求) for both modes.
 See [CPU acceptance](docs/testing.md#real-qwen3-cpu-acceptance) for CI evidence.
 For direct single-rank worker access, see the [streaming curl request](examples/server.md#本机流式请求).
 
@@ -167,14 +179,12 @@ For the full stage-by-stage plan — including the Ascend-first PD path
 **[docs/roadmap.md](docs/roadmap.md)**.
 
 The serving plan is **[RFC-0001: `nano-xpu serve`, model splitting, and CPU-first
-validation](docs/rfcs/0001-serve-qwen-colocated.md)**. The CLI and HTTP service layer
-have a historical S0 record of **43 passing CPU tests**. Real Qwen inference, CUDA, and
-multi-GPU TP serving remain **unverified on hardware**. See the
-[CPU verification guide](docs/testing.md) for setup and a test-only server;
-the production CLI uses the CUDA engine and has no CPU inference fallback.
+validation](docs/rfcs/0001-serve-qwen-colocated.md)**. The
+[real Qwen3 CPU verification](docs/testing.md#real-qwen3-cpu-acceptance)
+uses an explicit CPU Worker, not an automatic fallback from CUDA.
+CUDA and multi-GPU TP serving still require separate hardware validation.
 
-Start all serving modes from a cluster configuration, including a single colocated
-worker behind the router. Prepare the profile and hosts as described in the
+For cluster deployments, prepare the profile and hosts as described in the
 [deployment guide](docs/deployment.md), save the YAML blocks from the
 [deployment examples](examples/deploy.md) into your working directory, then use:
 
@@ -186,8 +196,8 @@ nano-xpu serve logs --name qwen-colocated
 nano-xpu serve down --name qwen-colocated
 ```
 
-`deploy ...` and `serve MODEL` have been removed. Model and device options belong
-in the YAML configuration; `_worker` is an internal supervisor entry point.
+`serve MODEL --device cpu` is the single-host shortcut. Do not combine it
+with `-f`. The old `deploy` command stays retired and `_worker` is internal.
 
 For new proposals, use the [RFC template](.github/ISSUE_TEMPLATE/rfc.md) and
 the [RFC writing guide and index](docs/rfcs/README.md).

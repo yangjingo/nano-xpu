@@ -242,18 +242,26 @@ The weight SHA-256 must match `f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e3
 Both the HF reference and the service use the same chat template with
 `enable_thinking=False`. The HTTP model alias remains `qwen-cpu`.
 
-The Linux integration job also tests the public deployment command. It uses
-the example CPU profile, verifies checkout and model provenance through
-localhost SSH, then runs `nano-xpu serve -f … --detach`. After `serve status`
-reports readiness, both JSON and SSE curl requests go through the returned
+The Linux integration job tests both `nano-xpu serve MODEL --device cpu --detach`
+with the local helper and `nano-xpu serve -f … --detach` with the example CPU
+profile and localhost SSH. Both verify checkout and model provenance.
+After `serve status` reports readiness, both JSON and SSE curl requests go through the returned
 Router URL. The test checks the text and generated token count against the
 HF-verified reference. It checks the streamed text, finish reason and final
 `[DONE]` marker, calls `serve down`, and verifies both roles stopped and
 both HTTP ports closed.
-The run publishes `real-cpu-serve.xml` and `real-serve-report.json`.
+The run publishes `real-cpu-serve.xml` and a `real-serve-report.json` for each entry point.
 See the [serve and curl example](../examples/server.md#qwen3-cpu-启动与请求).
 
-[Linux CPU run 49126456529](https://github.com/yangjingo/nano-xpu/actions/runs/49126456529)
+[Linux CPU run 49128780375](https://github.com/yangjingo/nano-xpu/actions/runs/49128780375)
+tested checkout `8a2302337545f1f54872eb03cc9c01640edf5b0f` with both CLI and
+YAML entry points (2 passed, 0 skipped). In each deployment the Router and
+Worker reported ready. JSON and SSE returned `The capital of France is **Paris**`
+at the 8-token limit, matching the reference. Both streams ended with
+`[DONE]` after 8 content chunks. Each shutdown reported STOPPED and closed
+both HTTP ports.
+
+[Earlier YAML-only run 49126456529](https://github.com/yangjingo/nano-xpu/actions/runs/49126456529)
 tested checkout `5c59c4fe3cf73b941e0fa46934a252f50f42d1c4` with PyTorch 2.7.1+cpu
 and Transformers 4.57.6. The Router and Worker both reported ready. With
 `temperature=0` and `max_tokens=8`, the Router returned
