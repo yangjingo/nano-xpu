@@ -33,7 +33,7 @@ STABLE_SOURCES = {
     "nanoxpu/native_build.py": "locked native build boundary",
     "nanoxpu/evolution_cli.py": "trusted repository evolution command entry",
     "nanoxpu/deployment/evolution.py": "stable repository rollout and recovery coordinator",
-    "nanoxpu/campaign.py": "bounded CPU scheduler experiments",
+    "nanoxpu/campaign.py": "bounded CPU scheduler and provider experiments",
     "nanoxpu/doctor.py": "worker capability preflight",
     "nanoxpu/trial.py": "cold verification and trial provenance",
     "nanoxpu/config.py": "configuration contract",

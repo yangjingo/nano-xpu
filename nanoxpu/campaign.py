@@ -1,4 +1,5 @@
 """Compare scheduler configurations or trusted provider edits on a CPU engine."""
+import gc
 import json
 import os
 from pathlib import Path
@@ -60,12 +61,100 @@ def verify_candidate_step(runner, values, cases):
         scheduler.atoms.close()
 
 
-def run_campaign(model, reference, output, *, repeats, max_seqs, chunk, providers=(), atom="cpu_gqa"):
+def try_edit(llm, source, cases, baseline, matches):
+    from nanoxpu.engine.rank_change import ChangeRejected
+
+    runtime = llm.model_runner.platform_atoms
+    plan, epoch = runtime.plan.identity, runtime.epoch
+    try:
+        target = llm.stage_worker_source("cpu_gqa", source)
+    except (ValueError, SyntaxError) as exc:
+        return {"outcome": "invalid", "error": str(exc)}
+    try:
+        llm.apply_worker_atoms(target, base_identity=plan, base_epoch=epoch, base_trial=baseline,
+                               verify=lambda values: verify_candidate_step(llm.model_runner, values, cases))
+    except ChangeRejected as exc:
+        if (not llm.apply_healthy() or runtime.epoch != epoch or runtime.plan.identity != plan
+                or llm.trial_record()["identity"] != baseline or not matches()):
+            raise RuntimeError("cannot verify restored CPU baseline") from exc
+        return {"outcome": "rejected", "error": str(exc.__cause__ or exc), "baseline_verified": True}
+    if runtime.epoch != epoch + 1 or runtime.plan.identity != target.identity:
+        raise RuntimeError("candidate not committed at expected epoch")
+    if not matches():
+        return {"outcome": "token_mismatch"}
+    return {"outcome": "applied", "identity": llm.trial_record()["identity"]}
+
+
+def feedback_loop(launch, cases, prompts, params, expected, root, model, reference_hash, proposer, rounds):
+    """A trusted local script proposes one file per round. Never install a winner."""
+    from nanoxpu.source_snapshot import MAX_SOURCE_BYTES
+
+    reference = root / "reference.json"
+    history = []
+    task = {"schema_version": 1, "atom": "cpu_gqa", "rounds": rounds, "proposer_sha256": sha256_file(proposer),
+            "reference_sha256": reference_hash, "cases": len(cases)}
+    for number in range(1, rounds + 1):
+        start = perf_counter()
+        folder = root / str(number)
+        folder.mkdir()
+        llm = launch()
+        try:
+            if max(len(a) + len(b) for a, b in zip(prompts, expected)) > llm.model_runner.config.max_model_len:
+                raise ValueError("campaign exceeds checkpoint context length")
+
+            def matches():
+                llm.scheduler.block_manager.invalidate_idle_prefixes()
+                return [r["token_ids"] for r in llm.generate(prompts, params, use_tqdm=False)] == expected
+
+            identity = llm.trial_record()["identity"]
+            if (identity != task.setdefault("baseline", identity) or not matches()
+                    or sha256_file(proposer) != task["proposer_sha256"] or sha256_file(reference) != reference_hash):
+                raise RuntimeError("CPU campaign baseline or inputs changed")
+            request = {**task, "round": number, "previous": history[-1] if history else None}
+            atomic_json(folder / "request.json", request)
+            source = folder / "candidate.py"
+            with source.open("xb") as stream:
+                subprocess.run([sys.executable, str(proposer)], input=json.dumps(request).encode(),
+                               stdout=stream, check=True, timeout=60)
+            if not 0 < source.stat().st_size <= MAX_SOURCE_BYTES:
+                raise ValueError("expected a nonempty Python provider of at most 1 MiB")
+            row = {"round": number, "source_sha256": sha256_file(source),
+                   "lines": len(source.read_bytes().splitlines())}
+            row.update(try_edit(llm, source, cases, identity, matches))
+            if sha256_file(source) != row["source_sha256"] or sha256_file(reference) != reference_hash:
+                raise RuntimeError("candidate or reference changed during evaluation")
+            if row["outcome"] == "applied":
+                directory = folder / row["identity"]
+                llm.export_trial(directory)
+        finally:
+            llm.exit()
+            llm = None
+            gc.collect()
+        if row["outcome"] == "applied":
+            verified = cold_check(directory, model, reference, reference_hash, len(cases))
+            row["outcome"] = "cold_verified" if verified else "cold_failed"
+        row["elapsed_s"] = perf_counter() - start
+        history.append(row)
+        atomic_json(root / "trials.json", history)
+        if row["outcome"] == "cold_verified":
+            result = {**task, "selected": row["identity"], "tested": number, "source_sha256": row["source_sha256"]}
+            atomic_json(root / "selection.json", result)
+            return result
+    raise RuntimeError("proposal budget exhausted without a cold-verified edit")
+
+
+def run_campaign(model, reference, output, *, repeats, max_seqs, chunk, providers=(), atom="cpu_gqa",
+                 proposer=None, rounds=None):
+    if proposer is not None:
+        if providers or atom != "cpu_gqa" or not rounds or not 1 <= rounds <= 16 or not Path(proposer).is_file():
+            raise ValueError("use a trusted CPU GQA proposer with 1..16 rounds and no --provider")
+    elif rounds is not None:
+        raise ValueError("--rounds requires --proposer")
+    if repeats < 1 or max_seqs < 1 or chunk < 1:
+        raise ValueError("repeats, max-seqs and chunk must be positive")
     from nanoxpu.engine.rank_change import ChangeRejected
     from nanoxpu import LLM, SamplingParams
 
-    if repeats < 1 or max_seqs < 1 or chunk < 1:
-        raise ValueError("repeats, max-seqs and chunk must be positive")
     reference = Path(reference).resolve()
     cases, _ = read_reference(reference)
     reference = Path(output).resolve() / "reference.json"
@@ -78,9 +167,16 @@ def run_campaign(model, reference, output, *, repeats, max_seqs, chunk, provider
     atomic_json(reference, cases)
     reference_hash = sha256_file(reference)
     model = str(Path(model).resolve())
-    llm = LLM(model, device="cpu", track_trial=True, max_model_len=max(lengths),
-              max_num_seqs=max_seqs, max_num_batched_tokens=chunk,
-              cpu_kv_blocks=sum((n + 255) // 256 for n in lengths))
+
+    def launch():
+        return LLM(model, device="cpu", track_trial=True, max_model_len=max(lengths),
+                   max_num_seqs=max_seqs, max_num_batched_tokens=chunk,
+                   cpu_kv_blocks=sum((n + 255) // 256 for n in lengths))
+
+    if proposer is not None:
+        return feedback_loop(launch, cases, prompts, params, expected, root, model, reference_hash,
+                             Path(proposer).resolve(), rounds)
+    llm = launch()
     trials = []
     try:
         if max(lengths) > llm.model_runner.config.max_model_len:

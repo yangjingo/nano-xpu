@@ -28,7 +28,10 @@ if ! "$serve"; then
   python -m nanoxpu evolve campaign "$model" --reference artifacts/real-cpu-reference.json --output artifacts/real-cpu-campaign
   python -m nanoxpu evolve campaign "$model" --reference artifacts/real-cpu-reference.json --output artifacts/real-cpu-programs \
     --provider tests/manual/cpu_gqa_page_view.py --provider tests/manual/cpu_gqa_full_pages.py
+  python -m nanoxpu evolve campaign "$model" --reference artifacts/real-cpu-reference.json --output artifacts/real-cpu-feedback \
+    --proposer tests/manual/cpu_feedback.py --rounds 2
   python - <<'PYRESULT'
+import hashlib
 import json
 from pathlib import Path
 
@@ -38,6 +41,17 @@ assert len(trials) == 3 and all(row["correct"] for row in trials), trials
 winner = json.loads((root / "selection.json").read_text())["selected"]
 receipt = json.loads((root / winner / "cold.json").read_text())
 assert receipt["identity"] == winner and receipt["status"] == "cold_verified"
+
+root = Path("artifacts/real-cpu-feedback")
+bad, fixed = json.loads((root / "trials.json").read_text())
+assert bad["outcome"] == "rejected" and bad["baseline_verified"]
+assert fixed["outcome"] == "cold_verified" and fixed["source_sha256"] != bad["source_sha256"]
+assert json.loads((root / "2/request.json").read_text())["previous"] == bad
+result = json.loads((root / "selection.json").read_text())
+assert result["tested"] == 2 and result["selected"] == fixed["identity"] != result["baseline"]
+receipt = json.loads((root / "2" / result["selected"] / "cold.json").read_text())
+assert receipt["identity"] == result["selected"] and receipt["status"] == "cold_verified"
+assert receipt["cases"] == 2 and receipt["reference_sha256"] == hashlib.sha256((root / "reference.json").read_bytes()).hexdigest()
 PYRESULT
 fi
 if "$serve"; then
