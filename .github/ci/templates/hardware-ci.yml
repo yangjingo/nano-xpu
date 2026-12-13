@@ -1,18 +1,17 @@
-name: Hardware CI (draft template)
+name: Hardware CI
 
-run-name: Hardware smoke / ${{ inputs.backend }}
+run-name: Hardware check / ${{ inputs.backend }}
 on:
   workflow_dispatch:
     inputs:
       backend:
-        description: Accelerator to validate
+        description: Choose npu-probe for host-only Ascend 910B discovery, others include container smoke
         type: choice
-        options: [both, gpu, npu]
-        default: both
+        options: [npu-probe, npu, gpu, both]
+        default: npu-probe
         required: true
 
-permissions:
-  contents: read
+permissions: {}
 
 defaults:
   run:
@@ -62,17 +61,32 @@ jobs:
 
   npu:
     needs: preflight
-    if: ${{ inputs.backend == 'both' || inputs.backend == 'npu' }}
+    if: ${{ inputs.backend == 'both' || inputs.backend == 'npu' || inputs.backend == 'npu-probe' }}
     runs-on: [self-hosted, Linux, ARM64, ascend]
     timeout-minutes: 20
     concurrency:
       group: hardware-npu
       cancel-in-progress: false
     steps:
-      - name: Check Ascend host and official image
+      - name: Detect Ascend 910B on the host
+        timeout-minutes: 2
         run: |
           set -euo pipefail
-          npu-smi info
+          command -v npu-smi >/dev/null || { echo "::error::npu-smi missing from runner PATH"; exit 1; }
+          # Do not log other users' process details from the device table.
+          if ! report=$(timeout --kill-after=5s 30s npu-smi info); then
+            echo "::error::npu-smi info failed or timed out"
+            exit 1
+          fi
+          if ! grep -Eiq '^[[:space:]]*\|[[:space:]]*[0-9]+[[:space:]]+(Ascend[[:space:]]*)?910B[[:alnum:]_-]*[[:space:]|]' <<< "$report"; then
+            echo "::error::No Ascend 910B device row found in npu-smi info"
+            exit 1
+          fi
+          echo "Ascend 910B detected on host (discovery only)"
+      - name: Check Ascend official image and compute
+        if: ${{ inputs.backend == 'npu' || inputs.backend == 'both' }}
+        run: |
+          set -euo pipefail
           docker image inspect "$NPU_IMAGE" >/dev/null 2>&1 || \
             docker pull --platform linux/arm64 "$NPU_IMAGE"
           docker image inspect "$NPU_IMAGE" --format '{{.Id}} {{json .RepoDigests}}'
@@ -101,6 +115,6 @@ jobs:
           case "$BACKEND" in
             both) test "$GPU_RESULT" = success && test "$NPU_RESULT" = success ;;
             gpu)  test "$GPU_RESULT" = success && test "$NPU_RESULT" = skipped ;;
-            npu)  test "$NPU_RESULT" = success && test "$GPU_RESULT" = skipped ;;
+            npu|npu-probe) test "$NPU_RESULT" = success && test "$GPU_RESULT" = skipped ;;
             *) exit 1 ;;
           esac
