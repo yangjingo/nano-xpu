@@ -1,12 +1,39 @@
-"""Compare scheduler configurations or trusted provider edits on one real CPU engine."""
+"""Compare scheduler configurations or trusted provider edits on a CPU engine."""
+import json
+import os
 from pathlib import Path
 from statistics import median
 import subprocess
 import sys
 from time import perf_counter
+from tempfile import TemporaryDirectory
 
 from nanoxpu.deployment.state import atomic_json
 from nanoxpu.trial import read_reference
+from nanoxpu.utils.hashing import sha256_file
+
+
+def cold_check(directory, model, reference, reference_hash, count):
+    receipt = directory / "cold.json"
+    if receipt.exists():
+        raise ValueError("cold receipt already exists")
+    with TemporaryDirectory() as state:
+        run = subprocess.run([sys.executable, "-m", "nanoxpu", "evolve", "verify-trial",
+                              str(directory / "trial.json"), "--model", model, "--reference", str(reference),
+                              "--receipt", str(receipt)], capture_output=True, text=True, timeout=300,
+                             env={**os.environ, "NANO_XPU_STATE_DIR": state})
+    (directory / "cold.log").write_text(run.stdout + run.stderr, encoding="utf-8")
+    if run.returncode or not receipt.is_file():
+        return False
+    try:
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+    except ValueError:
+        return False
+    return (isinstance(data, dict) and data.get("identity") == directory.name
+            and data.get("reference_sha256") == reference_hash == sha256_file(reference)
+            and type(data.get("cases")) is int and data["cases"] == count
+            and type(data.get("pid")) is int and data["pid"] > 0 and data["pid"] != os.getpid()
+            and data.get("status") == "cold_verified")
 
 
 def verify_candidate_step(runner, values, cases):
@@ -49,6 +76,7 @@ def run_campaign(model, reference, output, *, repeats, max_seqs, chunk, provider
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=False)
     atomic_json(reference, cases)
+    reference_hash = sha256_file(reference)
     model = str(Path(model).resolve())
     llm = LLM(model, device="cpu", track_trial=True, max_model_len=max(lengths),
               max_num_seqs=max_seqs, max_num_batched_tokens=chunk,
@@ -104,11 +132,7 @@ def run_campaign(model, reference, output, *, repeats, max_seqs, chunk, provider
         llm.exit()
     for row in sorted((r for r in trials if r["correct"]), key=lambda r: r["median_s"]):
         directory = root / row["identity"]
-        run = subprocess.run([sys.executable, "-m", "nanoxpu", "evolve", "verify-trial",
-                              str(directory / "trial.json"), "--model", model, "--reference", str(reference),
-                              "--receipt", str(directory / "cold.json")], capture_output=True, text=True, timeout=300)
-        (directory / "cold.log").write_text(run.stdout + run.stderr, encoding="utf-8")
-        row["cold_verified"] = run.returncode == 0
+        row["cold_verified"] = cold_check(directory, model, reference, reference_hash, len(cases))
         atomic_json(root / "trials.json", trials)
         if row["cold_verified"]:
             result = {"selected": row["identity"], "median_s": row["median_s"], "tested": len(trials)}
