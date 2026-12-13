@@ -1,0 +1,2 @@
+# Declarative Unit manifest. Read as a literal, never imported.
+{"id":"model_weights","kind":"state","impl":"nanoxpu.engine.weights.ModelWeights","provides":["model.weights@1"],"requires":["platform.cuda.lifecycle@1","platform.device@1"],"owner":"model-runner","capabilities":["cuda"],"tests":["tests/test_weight_atom.py","tests/test_model_atom_wiring.py"],"sources":["nanoxpu/engine/weights.py","nanoxpu/models/qwen3.py","nanoxpu/utils/loader.py","nanoxpu/layers/linear.py","nanoxpu/layers/embed_head.py","nanoxpu/layers/layernorm.py","nanoxpu/layers/rotary_embedding.py"]}

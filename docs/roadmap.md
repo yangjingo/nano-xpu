@@ -1,18 +1,67 @@
 # Nano-XPU Roadmap
 
-> **面向跨代际、跨厂商加速器与阶段解耦的大模型异构推理运行时。**
+> **面向 Agent 自主开发、持续修改、独立验证与架构演进的轻量级推理运行时。**
 
-Nano-XPU 基于 [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) 演进。项目不追求一开始完整替代 vLLM 或 SGLang，而是优先形成一个：
+项目首要设计目标是 Agent 友好、持续迭代与易用性。第一方核心生产代码不超过 12,000 行是硬约束；第五阶段 9788856 静态 CI 按该口径核验为 6,607 行。PD、EPD、AFD、跨代际和跨厂商硬件是验证场景。完整提案见 [RFC-0003](rfcs/0003-agent-native-evolution.md)。
 
-- 架构清晰、易于理解和修改；
-- 最大程度复用社区已有算子与后端；
-- 能真实跑通 Ascend A2/A3 和跨厂商 PD；
-- 数据协议可验证、后端可扩展；
-- 适合作为异构推理研究与工程验证底座；
+| 优先级 | 设计方向 | 验收依据 |
+| --- | --- | --- |
+| P0 | Agent First / Keep It Nano / Easy by Default | 局部变更、可执行契约、12K 预算、统一 CLI |
+| P1 | 可组合与可持续演进 | Policy/State 解耦、独立实验、证据及 Vendor 扩展点 |
+| P2 | 架构与硬件验证 | PD、EPD、AFD、同平台至跨厂商设备 Gate |
+| P3 | 持续性能优化 | 固定基线、正确性与性能评测；必要时引入受限热更新 |
 
-的轻量级推理运行时。
+核心演进主线：建立代码预算与可观测入口 → 明确组件与状态边界 → 独立评测与优化记录 → 按实测收益引入局部在线变更。架构验证主线保留原有合部 → PD → EPD → AFD 以及同代 → 跨代 → 跨厂商路径；两条主线并行，不改变既有设备 Gate。第三方算子通过固定版本 Vendor 库引入，第一方适配胶水仍计入预算。
 
-> 核心工程原则：**Nano-XPU 先成为社区算子的集成器与异构运行时，再成为性能算子的创新者。**
+### 当前 RSI 验收与下一步
+
+R5 已将 Worker 准备、候选执行和持久化决定分开，支持在旧进程全部退出后由新执行组接管。
+合部部署在停机前收集各代次的排空回执。Agent 可以用 `nano-xpu inspect contracts` 查询
+16 个作用域内的声明、依赖和测试。参见 [R5 分项验收](testing.md#r5-acceptance)。
+真实多机 SSH 故障恢复、NCCL、GPU/NPU、P/D 仍需单独验证。
+
+真实 CPU 路径覆盖运行中替换 GQA、回滚、保留模型与 KV、按试验身份归档及独立冷启动数值验证。CPU CI 比较两种调度策略和两个并发上限，并在固定配置下比较内置 GQA 与两个不同的页读取实现，保留逐轮时间和独立冷验收据。详见 [RFC-0003 §4.15](rfcs/0003-agent-native-evolution.md#415-第九阶段运行身份冷验证和设备变更)。
+
+内置 GQA 的运行身份包含 KernelCatalog 锁；切换源码后，通过候选源码摘要重建。HTTP 服务通过动态 Unit 注册表启动实际引擎和能力检查；调度与设备执行仍沿用具备事务 Apply 的 Bindings。
+
+### R6：CPU 上的多轮代码实验
+
+**先证明 Agent 提交的修改能被独立验证，再评估 Agent 能否自主改进代码。** 固定 Linux CPU、单 rank、Qwen3-0.6B、FP32 greedy 和 HF 参考。任务限于一个 CPU GQA 文件。正确性不按耗时排名，实验选择不修改服务或 Git 基线。
+
+| 顺序与依赖 | 负责组件和交付 | 验收条件 |
+| --- | --- | --- |
+| R6.1，依赖 R5 | Campaign 核对独立冷验收据（本次） | 只接受新进程的成功收据；身份、参考摘要、用例数任一不符都不得入选 |
+| R6.2，依赖 6.1 | Campaign 向受信提案脚本反馈上轮结果（本次） | 固定轮数上限；错误候选被拒，原计划、epoch、试验身份和 token 全部恢复才继续；预算耗尽不生成选择记录 |
+| R6.3，依赖 6.2 | Linux CI 运行[两轮真实模型实验](testing.md#cpu-feedback)（本次） | 首轮故障注入，次轮依赖拒绝原因和回滚证明；修正后独立重建，短、长、批量和重复前缀逐 token 一致 |
+| R6.4，依赖 6.3 | 外部编码 Agent 对照实验（待做） | 先确定允许使用的 Agent、模型版本、令牌与时间上限；同一任务比较无反馈与带反馈组，另留不参与提案的测试集，记录每轮 token、文件、行数、时间、独立通过率和失败原因 |
+| R6.5，依赖 6.4 | 扩展到其他逻辑组件（待做） | 每个组件先声明状态所有者、可替换条件和独立参考，再验证错误注入、回滚与重启；框架和 native 变更仍需冷重启 |
+
+设备路径独立运行单卡 eager、单卡 Graph、双卡 eager 和双卡 Graph，保存 HF 对照、Apply/rollback 日志及设备元数据，最后用公开部署入口复验。真实多机恢复、GPU/NPU P/D 和完整 A0 继续单独验收。[CUDA 测试矩阵](testing.md#cuda-rsi-验收顺序)
+
+### Atom Core 第七阶段（Unit Runtime 与 NodeAgent）
+
+新增独立 Unit 声明、真实依赖实例指纹与失效句柄、可撤销算子绑定、多文件 Provider 版本及节点 Git bundle 物化。详见 [RFC-0003 §4.13](rfcs/0003-agent-native-evolution.md)。上一轮 9949d6f 完整 CI 通过；51263ed 398 CPU 通过，5caeac1 Static 7,611 行通过；最新节点与设备验收仍开放。
+
+### Atom Core 第八阶段（真实模型 CPU 与配置绑定）
+
+历史基线 Qwen2.5-0.5B-Instruct 已在 FP32 CPU 上完成 CLI、HTTP、greedy token
+对照、分页 KV、长 prompt 分块和前缀复用。真实 GQA 候选通过核验后提交，
+失败候选恢复前一实现，兼容权重和物理 KV 缓冲区保持原实例。
+配置按 live、plan、startup 三种读取时机处理。CI 增加固定模型与依赖的
+CPU 验收。当前使用 Qwen3-0.6B，分别通过 `serve MODEL --device cpu` 和 `serve -f` 启动，验证 Router 上的普通与流式 `curl`、停止与端口释放。见 [RFC-0003 §4.14](rfcs/0003-agent-native-evolution.md)
+及 [运行方法](testing.md#real-qwen3-cpu-acceptance)。
+CUDA/NPU、实际多 rank TP 和设备 P/D 仍有独立验收门槛。
+
+### 原子化底座之后的两项组合验证（设计草案）
+
+共同前置条件为 [RFC-0003 §4.5](rfcs/0003-agent-native-evolution.md#45-最小-atom-contract数据面和执行面共用的前置抽象) 的 Atom Gate A0：共享契约、显式状态所有权、组合计划、身份、独立验收和 12K 预算均需可执行证据。
+
+| 方向 | 组合实验 | 前置 |
+| --- | --- | --- |
+| [RFC-0004 · KV Data Plane](rfcs/0004-composable-kv-data-plane.md) | NIXL/Mooncake TE → Store → MFlashKV；传输、缓存与 SSD 原子独立 | A0 + 原 PD Gate；Push 单独修订协议 |
+| [RFC-0005 · Execution Plane](rfcs/0005-composable-execution-plane.md) | GPU/NPU Platform + Operator + Strategy；先 Qwen3 Dense，后 DeepSeek 模型专用算子 | A0 + 原 CUDA/Qwen Gate；专用模型/设备另行验收 |
+
+两条研究线可并行做独立 spike，完成组合验收必须依赖 A0。任何一方修改 KV layout 或模型身份时，都要通过另一方的相容性合同。此处不替换 RFC-0001/0002 的设备验收顺序，也不宣称已实现原子底座或新后端。
 
 ### 当前优先交付：Server 拉起 Qwen P/D 合部服务
 
@@ -30,9 +79,9 @@ Nano-XPU 基于 [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) 演进�
 
 ## 1. 项目定位
 
-> **让不同代际、不同厂商的 AI 加速器，在最适合的推理阶段协同工作。**
+> **让 Agent 以最小必要的系统复杂度持续推进推理架构。**
 
-项目重点不是"同一套代码分别运行在不同设备"，而是让不同硬件池共同完成同一个模型请求：
+异构研究方向仍然关注让不同硬件池共同完成同一个模型请求，例如：
 
 ```text
 Ascend A3 Prefill → Ascend A2 Decode
@@ -40,7 +89,7 @@ RTX 5090   Prefill → Ascend A2 Decode      （正确性与协议验证 Case）
 NVIDIA     Encoder → Ascend Prefill → Ascend Decode
 ```
 
-当前优先级：
+阶段解耦验证顺序：
 
 ```text
 PD → EPD → AFD

@@ -56,11 +56,27 @@ def atomic_json(path, data):
         temporary.unlink(missing_ok=True)
 
 
+def durable_json(path, data):
+    atomic_json(path, data)
+    if os.name != "nt":
+        fd = os.open(Path(path).parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def read_json(path):
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
+    for attempt in range(101):
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            # The Windows CRT can report EACCES while another process replaces the ledger.
+            if os.name != "nt" or attempt == 100:
+                raise
+            time.sleep(0.01)
 
 
 @contextmanager
@@ -107,18 +123,27 @@ def command_hash(argv):
 
 
 def process_identity(pid, owner):
-    process = psutil.Process(pid)
-    try:
-        if process.environ().get(OWNER_ENV) != owner:
-            raise RuntimeError("process ownership marker does not match")
-        return {"pid": pid, "created_at": process.create_time(), "user": process.username(),
-                "command_hash": command_hash(process.cmdline()), "owner": owner}
-    except psutil.AccessDenied:
-        # A process can exit after our status check, making /proc identity fields
-        # unreadable. Only a confirmed exit overrides denial for a live process.
-        if process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
-            raise psutil.ZombieProcess(pid) from None
-        raise
+    # /proc may deny environ/cmdline access while a process is exiting but
+    # before its status becomes ZOMBIE. Never equate AccessDenied with exit.
+    deadline = time.monotonic() + 0.5
+    while True:
+        process = psutil.Process(pid)
+        try:
+            if process.environ().get(OWNER_ENV) != owner:
+                if process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                    raise psutil.ZombieProcess(pid)
+                raise RuntimeError("process ownership marker does not match")
+            return {"pid": pid, "created_at": process.create_time(), "user": process.username(),
+                    "command_hash": command_hash(process.cmdline()), "owner": owner}
+        except psutil.AccessDenied:
+            try:
+                if process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                    raise psutil.ZombieProcess(pid) from None
+            except psutil.AccessDenied:
+                pass
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
 
 
 def owned_process(identity):
@@ -129,9 +154,31 @@ def owned_process(identity):
         process = psutil.Process(identity["pid"])
         if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
             return None
-        if process_identity(process.pid, identity["owner"]) != identity:
+        # Check creation time before reading mutable /proc fields. A mismatched
+        # live identity is never authorized, even if it has our owner marker.
+        if process.create_time() != identity["created_at"]:
             raise RuntimeError("process identity changed; refusing to signal this PID")
-        return process
+        deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                current = process_identity(process.pid, identity["owner"])
+            except (psutil.AccessDenied, RuntimeError):
+                # During exit environ may disappear before status becomes zombie.
+                if not process.is_running() or process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                    return None
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+                continue
+            if not process.is_running() or process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
+                return None
+            if current == identity:
+                return process
+            if current["created_at"] != identity["created_at"] or time.monotonic() >= deadline:
+                raise RuntimeError("process identity changed; refusing to signal this PID")
+            # cmdline can become empty while /proc still reports a live state.
+            # Wait only for a positive exit proof or an exact identity match.
+            time.sleep(0.025)
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
         return None
 
@@ -141,7 +188,11 @@ def stop_owned_tree(identity, timeout):
     if parent is None:
         return
     children = []
-    for child in parent.children(recursive=True):
+    try:
+        descendants = parent.children(recursive=True)
+    except psutil.NoSuchProcess:
+        return
+    for child in descendants:
         try:
             # Exited descendants can remain in /proc until their parent reaps
             # them; their environment may already be unreadable.
@@ -151,29 +202,34 @@ def stop_owned_tree(identity, timeout):
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             pass
     # Give the worker time to stop computation and its own TP children first.
-    parent.terminate()
     try:
+        parent.terminate()
         parent.wait(timeout=timeout)
-    except psutil.TimeoutExpired:
+    except (psutil.TimeoutExpired, psutil.NoSuchProcess):
         pass
     survivors = []
     for entry in [*children, identity]:
         process = owned_process(entry)
         if process is not None:
-            process.terminate()
+            try:
+                process.terminate()
+            except psutil.NoSuchProcess:
+                continue
             survivors.append((entry, process))
     deadline = time.monotonic() + min(timeout, 2)
     for _, process in survivors:
         try:
             process.wait(timeout=max(0, deadline - time.monotonic()))
-        except psutil.TimeoutExpired:
+        except (psutil.TimeoutExpired, psutil.NoSuchProcess):
             pass
     for entry, _ in survivors:
         process = owned_process(entry)
         if process is not None:
-            process.kill()
             try:
+                process.kill()
                 process.wait(timeout=2)
+            except psutil.NoSuchProcess:
+                continue
             except psutil.TimeoutExpired as exc:
                 # wait() cannot reap a grandchild. A zombie has stopped executing
                 # and must not prevent us from reaching its still-live parent.

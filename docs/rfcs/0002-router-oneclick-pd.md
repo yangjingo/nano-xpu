@@ -19,7 +19,7 @@
 | `colocated`，P/D 合部 | router + 一个或多个 `colocated` worker | router → 任一完整 P+D worker | CUDA TP=1，两副本转发与隔离 |
 | `disaggregated`，P/D 分离 | router + `prefill` + `decode` | router → P → KV 交接 → D | 同型号 CUDA、1P1D、两端 TP=1 |
 
-**两种模式都必须接入 vllm-router，包括单张 5090、仅一个合部 worker 的情况。** `serve -f` 必须同时管理 router 和全部 workers；router 未启动或未就绪时，整组部署不能报告成功，不提供跳过 router 的部署选项。用户调用 router 的 8000 端口；worker 的 8100 起始端口只用于内部转发、探测和调试。公开 CLI 拒绝直接 `serve MODEL`；单 worker 合部也使用同一份部署配置。
+**两种模式都必须接入 vllm-router，包括单张 5090、仅一个合部 worker 的情况。** CLI 必须同时管理 router 和全部 workers；router 未启动或未就绪时，整组部署不能报告成功，不提供跳过 router 的部署选项。用户调用 router 的 8000 端口；worker 的 8100 起始端口只用于内部转发、探测和调试。单机 CPU 可用 `serve MODEL --device cpu` 生成同一类合部计划。
 
 “合部”不表示不同模型共享一张卡。“分离”不表示只给两个完整推理服务加角色标签。首版不做 GPU/NPU 跨厂商、跨 TP KV 重分片、PP、EPD、SSE、自动扩缩容、Kubernetes 或在线切换拓扑。两种模式分别部署，不能在同一集群混填完整 worker 与 P/D 池；未来混合路由另开设计。
 
@@ -45,7 +45,7 @@
 
 ### 3.0 统一配置入口（已实现，本地 CPU 已验证）
 
-用户只使用 `nano-xpu serve -f cluster.yaml [--detach]` 启动整组服务；`serve plan -f ...` 只规划，`serve status/logs/down --name ...` 查询或停止同一个 ledger。合部与分离只由 YAML 的 mode、workers 和 profile 区分，单 worker 合部也必须经 router。旧 `deploy` 和 `serve MODEL` 不保留公开别名，返回参数错误和迁移提示，不能默默改变旧脚本的行为。
+集群用 `nano-xpu serve -f cluster.yaml [--detach]`。单机 CPU 也可显式指定 `serve MODEL --device cpu`，由 CLI 生成受限的合部配置，节点 RPC 通过本机子进程执行，仅允许回环地址。两种入口都由 Planner 规划并写入同类 ledger，`serve plan` 只规划，`serve status/logs/down --name ...` 查询或停止部署。旧 `deploy` 和未指定设备的 `serve MODEL` 仍返回参数错误。
 
 内部保持两层：`deployment/cli.py` 校验参数并调用 Controller；`server/cli.py` 解析单 worker 参数并启动 HTTP/引擎。planner 生成 `nano-xpu _worker MODEL ...`，helper 的来源检查与 controller 的模型路径提取同步改为 `_worker`。该入口不列入公开帮助，只供受控编排和明确标记的测试 harness 使用，不是鉴权边界。`runtime-info` 保留给实际导入包来源检查。配置格式和 ledger 结构不变；离线 `LLM` API 不变。
 

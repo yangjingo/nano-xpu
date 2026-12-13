@@ -1,0 +1,2 @@
+# Declarative Unit manifest. Read as a literal, never imported.
+{"id":"model_exec","kind":"logic","impl":"nanoxpu.engine.model_execution.ModelExecution","provides":["model.exec@1"],"requires":["model.weights@1","attention.gqa@1","ffn.dense@1","linear.dense@1","collective.tp@1","operator.pointwise@1","platform.device@1"],"tests":["tests/test_model_execution_atom.py"],"sources":["nanoxpu/engine/model_execution.py","nanoxpu/models/qwen3.py"]}

@@ -1,11 +1,12 @@
 import torch
 from torch import nn
-import torch.nn.functional as F
+from nanoxpu.vendor.torch_ops import TorchPointwise
 
 
 class SiluAndMul(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.pointwise_ops = TorchPointwise()
 
-    @torch.compile
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x, y = x.chunk(2, -1)
-        return F.silu(x) * y
+        return self.pointwise_ops.silu_mul(x)

@@ -183,27 +183,18 @@ tail -n 100 "$(ls -t _diag/Runner_*.log | head -1)"
 
 root 仅管理 systemd，Runner 始终由 yj 运行。最终在 GitHub Runner 页面确认 `Online / Idle`，并执行一次实际 Job。
 
-### 4. 手动硬件 CI 示例
+### 4. 手动硬件 CI
 
-以下仅为专用可信 CI 仓库中的连通性验证示例，不是本仓已启用的工作流，也不证明容器内模型推理通过。
+在专用私有仓库的 `main` 分支安装[硬件工作流模板](../.github/ci/templates/hardware-ci.yml)
+到 `.github/workflows/hardware-ci.yml`，并将目标 Runner 注册到同一仓库。
+详见[使用说明](../.github/ci/templates/README.md)。本仓的模板不会自行注册或触发。
 
-```yaml
-name: Hardware CI
-on: workflow_dispatch
-permissions:
-  contents: read
-jobs:
-  gpu:
-    runs-on: [self-hosted, Linux, X64, nvidia]
-    timeout-minutes: 5
-    steps:
-      - run: nvidia-smi
-  npu:
-    runs-on: [self-hosted, Linux, ARM64, ascend]
-    timeout-minutes: 5
-    steps:
-      - run: npu-smi info
+```bash
+gh workflow run hardware-ci.yml -R OWNER/PRIVATE-CI --ref main -f backend=npu-probe
 ```
+
+先确认 `npu` 任务在目标机器上执行、发现 910B 且 `hardware-gate` 通过。
+此模式不启动容器。另选 `backend=npu` 验证单卡张量计算。两者都不运行 PR 代码。
 
 ### 5. 常见问题
 

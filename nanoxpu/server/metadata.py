@@ -72,6 +72,7 @@ class Capabilities(StrictMetadata):
 
 def server_info(config, capabilities):
     return {"instance_id": config.instance_id, "engine_generation": config.engine_generation,
+            "drain_contract": "frontend.drain@1" if config.role == "colocated" else None,
             "cluster_id": config.cluster_id, "role": config.role, "model": config.served_model_name,
             "tensor_parallel_size": config.tensor_parallel_size,
             "capabilities": capabilities.model_dump() if capabilities is not None else None}

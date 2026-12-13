@@ -55,6 +55,13 @@ class BlockManager:
         self.used_block_ids.remove(block_id)
         self.free_block_ids.append(block_id)
 
+    def invalidate_idle_prefixes(self):
+        if self.used_block_ids or any(block.ref_count for block in self.blocks):
+            raise RuntimeError("cannot invalidate active block contents")
+        self.hash_to_block_id.clear()
+        for block in self.blocks:
+            block.update(-1, [])
+
     def can_allocate(self, seq: Sequence) -> int:
         h = -1
         num_cached_blocks = 0

@@ -41,9 +41,17 @@ class ControlFixture:
             if role_id == self.drop_reply:
                 raise OSError("reply was lost after process startup")
             return self.records[role_id]
+        if action == "drain":
+            record = self.records[role_id]
+            assert record["owner"] == payload["owner"] and record["generation"] == payload["generation"]
+            return {"contract": "frontend.drain@1", "transaction": payload["transaction"],
+                    "generation": record["generation"], "instance": record["spec"]["instance_id"],
+                    "mode": "wait", "units": ["*"], "outcome": "empty", "drain_id": "fixture"}
         if action == "stop":
             record = self.records.get(role_id)
             if record is None:
+                return {"phase": "ABSENT"}
+            if record["owner"] != payload["owner"] and record["phase"] == "STOPPED":
                 return {"phase": "ABSENT"}
             assert record["owner"] == payload["owner"]
             record["phase"] = "STOPPED"
@@ -62,6 +70,7 @@ class ControlFixture:
             record = self.records[spec.id]
             assert request.headers["authorization"] == "Bearer " + record["auth_token"]
             info = {"instance_id": spec.instance_id, "engine_generation": record["generation"],
+                    "drain_contract": "frontend.drain@1" if spec.role == "colocated" else None,
                     "cluster_id": self.plan.cluster_id, "role": spec.role, "model": self.plan.profile.served_model_name,
                     "tensor_parallel_size": 1,
                     "capabilities": {"fingerprints": FINGERPRINTS, "protocol_version": 1,
@@ -195,3 +204,26 @@ def test_restart_generations_change(tmp_path):
     controller.up()
     assert all(fixture.records[key]["generation"] != generation for key, generation in first.items())
     controller.down()
+
+
+def test_control_atom_plan_owns_ledger_and_binds_injected_transports(tmp_path):
+    controller, fixture = setup_controller(tmp_path)
+    try:
+        assert controller.control_atoms.get("control.rpc@1") is fixture
+        assert controller.control_atoms.get("control.ledger@1") is controller.ledger
+        assert controller.control_atoms.get("control.http@1").client is controller.http
+        assert {a["status"] for a in controller.runtime_snapshot()["atoms"]} == {"ACTIVE"}
+        assert controller.up()["ready"]
+        assert controller.down()["phase"] == "STOPPED"
+    finally:
+        controller.close()
+    assert controller.control_atoms.closed and not controller.http.is_closed
+    controller.http.close()
+
+
+def test_required_worker_package_is_checked_before_any_role_starts(tmp_path):
+    controller, fixture = setup_controller(tmp_path)
+    controller.plan.profile.runtime.expected_packages["torch"] = "2.7.1+cpu"
+    with pytest.raises(DeploymentError, match="requires torch"):
+        controller.up()
+    assert not fixture.records and not controller.path.exists()

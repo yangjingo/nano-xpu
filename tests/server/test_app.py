@@ -92,7 +92,7 @@ def test_routes_and_lifecycle(tmp_path):
 
 @pytest.mark.parametrize("changes", [
     {"messages": []}, {"messages": [{"role": "user", "content": ["image"]}]},
-    {"temperature": 0}, {"temperature": "0.6"}, {"temperature": True},
+    {"temperature": -0.1}, {"temperature": "0.6"}, {"temperature": True},
     {"stream": True}, {"stream": "false"}, {"n": 2}, {"n": True},
     {"max_tokens": 0}, {"max_tokens": True}, {"max_tokens": "8"},
     {"stop": ["end"]}, {"tools": []},
@@ -249,3 +249,196 @@ time.sleep(10)
     result = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=5)
     assert result.returncode == 1
     assert "shutdown timed out" in result.stderr
+
+
+def test_frontend_and_owner_thread_engine_have_actual_atom_snapshots(tmp_path):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            report = await app.state.service.runtime_snapshot()
+            assert {a["status"] for a in report["frontend"]["atoms"]} == {"ACTIVE"}
+            assert {a["status"] for a in report["engine"]["atoms"]} == {"ACTIVE"}
+            assert report["engine"]["load_order"] == ("service_engine", "service_capabilities")
+            assert app.state.service.engine is engine
+            assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
+        assert app.state.service.frontend_atoms.closed
+        assert engine.closed == 1
+    asyncio.run(scenario())
+
+
+def test_service_change_closes_admission_and_waits_for_owner_thread(tmp_path):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            calls = []
+            def apply(target, *, base_identity, verify):
+                calls.append((target, base_identity, threading.get_ident()))
+                assert not service.ready
+                assert verify({})
+                return {"action": "empty_apply"}
+            engine.apply_worker_atoms = apply
+            engine.apply_healthy = lambda: True
+            report = await service.apply_worker_atoms("candidate", base_identity="old", verify=lambda _: True)
+            assert report["action"] == "empty_apply" and service.ready
+            assert calls[0][2] == engine.calls[0][1]
+            assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
+    asyncio.run(scenario())
+
+
+def test_frontend_codec_apply_reaches_actual_http_response_and_retains_gate(tmp_path):
+    from dataclasses import replace
+    from nanoxpu.atoms import Bound, resolve
+    from nanoxpu.atom_registry import Provider
+    from nanoxpu.atom_catalog import frontend_plan
+    from nanoxpu.server.codec import RequestCodec
+    class Alternate(RequestCodec):
+        def response(self, result):
+            response = super().response(result)
+            response["object"] = "chat.completion"
+            response["provider_test"] = True
+            return response
+
+    async def scenario():
+        cfg = ServerConfig(str(tmp_path), served_model_name="qwen-test")
+        engine = TestEngine(cfg)
+        base = frontend_plan()
+        replacement = replace(next(a for a in base.atoms if a.id == "request_codec"), impl="test.alternate_codec")
+        target = resolve(tuple(replacement if a.id == replacement.id else a for a in base.atoms))
+        app = create_app(cfg, lambda _: engine,
+                         frontend_providers=(Provider(replacement, lambda _: Bound(Alternate(cfg))),))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                service = app.state.service
+                gate, executor = service.gate, service.executor
+                with pytest.raises(ValueError, match="verification failed"):
+                    await service.apply_frontend_atoms(target, base_identity=base.identity, verify=lambda _: False)
+                assert "provider_test" not in (await client.post("/v1/chat/completions", json=payload())).json()
+                report = await service.apply_frontend_atoms(target, base_identity=base.identity, verify=lambda _: True)
+                assert set(report["retained_state"]) == {"admission_gate", "engine_executor"}
+                assert service.gate is gate and service.executor is executor
+                assert (await client.post("/v1/chat/completions", json=payload())).json()["provider_test"] is True
+    asyncio.run(scenario())
+
+
+def test_authenticated_scheduler_change_and_runtime_inspection(tmp_path):
+    async def scenario():
+        cfg = ServerConfig(str(tmp_path), served_model_name="qwen-test")
+        engine = TestEngine(cfg)
+        base = "a" * 64
+        calls = []
+        def change(profile, *, base_identity):
+            assert not app.state.service.ready
+            calls.append((profile, base_identity, threading.get_ident()))
+            return {"action": "empty_policy_rebind"}
+        engine.apply_scheduler_profile = change
+        engine.apply_healthy = lambda: True
+        engine.inspect_atoms = lambda: {"scheduler": {"identity": base}}
+        app = create_app(cfg, lambda _: engine, internal_token="test-secret")
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                auth = {"Authorization": "Bearer test-secret"}
+                payload_change = {"profile": "greedy", "base_identity": base}
+                assert (await client.get("/internal/atoms")).status_code == 401
+                assert (await client.post("/internal/atoms/scheduler", json=payload_change)).status_code == 401
+                assert (await client.get("/internal/atoms", headers=auth)).json()["runtime"]["scheduler"]["identity"] == base
+                response = await client.post("/internal/atoms/scheduler", json=payload_change, headers=auth)
+                assert response.status_code == 200 and response.json()["action"] == "empty_policy_rebind"
+                assert calls == [("greedy", base, engine.calls[0][1])]
+                assert (await client.post("/internal/atoms/scheduler", json={**payload_change, "code": "x"}, headers=auth)).status_code == 409
+                assert len(calls) == 1
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["refuse", "wait", "force"])
+def test_drain_modes_keep_admission_closed_until_request_released(tmp_path, mode):
+    from nanoxpu.server.engine import EndedByChange
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            released = threading.Event()
+            engine.release.clear()
+            def complete_abortable(request, stop):
+                engine.started.set()
+                try:
+                    while not engine.release.wait(0.01):
+                        if stop.is_set():
+                            raise EndedByChange("ended by change")
+                    return engine.complete(request)
+                finally:
+                    released.set()
+            engine.complete_abortable = complete_abortable
+            def change(profile, *, base_identity):
+                assert released.is_set() and not service.ready
+                return {"action": "empty_apply"}
+            engine.apply_scheduler_profile = change
+            engine.apply_healthy = lambda: True
+            request = asyncio.create_task(client.post("/v1/chat/completions", json=payload()))
+            assert await asyncio.to_thread(engine.started.wait, 2)
+            try:
+                if mode == "refuse":
+                    with pytest.raises(RuntimeError, match="busy"):
+                        await service.apply_scheduler_profile("greedy", base_identity="old")
+                    assert service.ready and not released.is_set()
+                    engine.release.set()
+                    assert (await request).status_code == 200
+                else:
+                    applying = asyncio.create_task(service.apply_scheduler_profile(
+                        "greedy", base_identity="old", wait_seconds=2, force=mode == "force"))
+                    await asyncio.sleep(0)
+                    assert not service.ready
+                    assert (await client.get("/ready")).status_code == 503
+                    if mode == "wait":
+                        assert not released.is_set()
+                        engine.release.set()
+                    response = await request
+                    result = await applying
+                    assert result["drain_outcomes"]["outcome"] == ("aborted" if mode == "force" else "finished")
+                    assert response.status_code == (503 if mode == "force" else 200)
+                    if mode == "force":
+                        assert response.json()["error"]["code"] == "ended_by_change"
+                        assert response.headers["retry-after"] == "1"
+                    assert service.ready and not service.failed
+            finally:
+                engine.release.set()
+    asyncio.run(scenario())
+
+
+def test_force_drain_refuses_engine_without_cooperative_abort(tmp_path):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            engine.release.clear()
+            engine.apply_scheduler_profile = lambda *_args, **_kwargs: pytest.fail("must not apply")
+            engine.apply_healthy = lambda: True
+            task = asyncio.create_task(client.post("/v1/chat/completions", json=payload()))
+            assert await asyncio.to_thread(engine.started.wait, 2)
+            try:
+                with pytest.raises(RuntimeError, match="cannot be force-drained"):
+                    await service.apply_scheduler_profile("greedy", base_identity="old", force=True)
+                assert service.ready and service.active is not None
+            finally:
+                engine.release.set()
+            assert (await task).status_code == 200
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_drain_timeout_does_not_cancel_owner_thread_or_apply(tmp_path, force):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            engine.release.clear()
+            engine.complete_abortable = lambda request, stop: engine.complete(request)
+            engine.apply_scheduler_profile = lambda *_a, **_kw: pytest.fail("must not apply")
+            engine.apply_healthy = lambda: True
+            request = asyncio.create_task(client.post("/v1/chat/completions", json=payload()))
+            assert await asyncio.to_thread(engine.started.wait, 2)
+            try:
+                with pytest.raises(TimeoutError):
+                    await service.apply_scheduler_profile("greedy", base_identity="old",
+                                                          wait_seconds=0.01, force=force)
+                assert service.active is not None and not service.active.done()
+                assert service.failed is force and service.ready is not force
+            finally:
+                engine.release.set()
+            await request
+    asyncio.run(scenario())

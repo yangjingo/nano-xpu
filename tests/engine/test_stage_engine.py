@@ -51,6 +51,16 @@ def headers():
     return {"Authorization": "Bearer test-token", "X-Request-Id": uuid.uuid4().hex}
 
 
+def test_stage_closes_nested_scheduler_after_lease_cleanup(tmp_path):
+    async def scenario():
+        async with pair(tmp_path) as state:
+            assert state.p.scheduler.atoms.ready and state.d.scheduler.atoms.ready
+        for stage in (state.p, state.d):
+            assert stage.scheduler.atoms.closed
+            assert stage.atoms.closed
+    asyncio.run(scenario())
+
+
 
 
 @pytest.mark.parametrize("length,budget", [(1, 1), (1, 3), (3, 3), (4, 1), (4, 3), (5, 3), (9, 3), (17, 5)])
@@ -221,3 +231,54 @@ def test_compute_failure_without_fence_keeps_owned_blocks(tmp_path, role):
             await app.state.service.run(engine.tick)
             assert not engine.quarantine and not engine.scheduler.block_manager.used_block_ids
     asyncio.run(scenario())
+
+
+def test_stage_atom_start_failure_does_not_release_model_before_connector_fence(tmp_path):
+    events = []
+
+    class Model(CPUModel):
+        def close(self):
+            events.append("model")
+            super().close()
+
+    class Connector(CPUConnector):
+        blocked = True
+
+        def start(self, config):
+            super().start(config)
+            raise RuntimeError("injected startup failure")
+
+        def close(self):
+            events.append("connector")
+            if self.blocked:
+                raise RuntimeError("startup not fenced")
+            super().close()
+
+    config = ServerConfig(str(tmp_path), served_model_name="cpu-stage", role="prefill",
+                          instance_id="p", engine_generation="p-generation", cluster_id="cluster",
+                          advertise_ip="127.0.0.1", kv_port=24000, kv_connector="nixl-pull")
+    model, connector = Model(), Connector(CPUHub())
+    engine = StageEngine(config, model, connector)
+    with pytest.raises(RuntimeError, match="startup not fenced"):
+        engine.start()
+    assert events == ["connector"] and not model.closed
+    assert not engine.started
+    connector.blocked = False
+    engine.close()
+    assert events == ["connector", "connector", "model"] and model.closed
+    assert engine.closed
+
+
+def test_stage_atom_composition_and_normal_shutdown(tmp_path):
+    config = ServerConfig(str(tmp_path), served_model_name="cpu-stage", role="prefill",
+                          instance_id="p", engine_generation="p-generation", cluster_id="cluster",
+                          advertise_ip="127.0.0.1", kv_port=24000, kv_connector="nixl-pull")
+    engine = StageEngine(config, CPUModel(), CPUConnector(CPUHub()))
+    engine.start()
+    assert [a.id for a in engine.atoms.plan.atoms] == [
+        "stage_model", "stage_scheduler", "stage_transport", "stage_quarantine", "stage_lease"]
+    assert engine.atoms.get("kv.lease@1") is engine.leases
+    assert engine.atoms.get("kv.quarantine@1") is engine.quarantine_state
+    assert engine.atoms.get("kv.transfer@1") is engine.connector
+    engine.close()
+    assert engine.closed and engine.model.closed and engine.atoms.closed

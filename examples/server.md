@@ -1,8 +1,10 @@
 # 服务启动与请求示例
 
-第一次调试服务时，往往还没有准备好模型权重和 GPU 环境，但已经需要确认客户端能否连接、请求格式是否正确，以及服务能否正常退出。为此，本页先用 CPU 测试服务走通一次“启动 → 请求 → 停止”，再说明准备好模型环境以后，怎样通过配置启动 Qwen，并把请求发送给 router。
+要在 Linux CPU 上启动真实模型，直接看 [Qwen3 CPU 启动与请求](#qwen3-cpu-启动与请求)。
+单机直接传模型目录，集群用 `-f`。普通和流式 curl 均访问 Router。
 
-CPU 示例依赖完整的 Nano-XPU checkout，使用仓库里的测试引擎生成带标记的固定响应，便于检查 HTTP 链路。Qwen 示例则通过公开的 `nano-xpu serve -f` 入口管理 router 和 workers，节点、模型和卡号来自[部署配置](deploy.md)。两条路径的用途不同：CPU 检查通过后，真实模型的输出、设备资源和跨节点链路仍需分别验证。目前真实 CUDA/Qwen 服务和生产 NIXL/P/D 尚未完成设备验收。
+下方 PowerShell 示例只用于没有权重时调试客户端，返回固定响应，不验证模型或部署。
+节点、模型和卡号来自[部署配置](deploy.md)。真实 CUDA/Qwen 服务和生产 NIXL/P/D 仍需设备验收。
 
 下面的脚本都完整保存在代码块中。按各节说明保存为对应文件名后即可运行；本目录只保留这一份文档来源。测试和 CI 也会从这些代码块提取临时文件进行检查。
 
@@ -89,6 +91,102 @@ equest-cpu.ps1 -Shutdown
 如果启动时选择了 8001 端口，使用 `-BaseUrl http://127.0.0.1:8001`。成功时会先看到 ready 的结果，再看到带测试标记的聊天 JSON；加上 `-Shutdown` 后，第一个终端的服务应正常退出。此脚本不等待启动完成，连接失败或 ready 未通过时应先回到启动终端查看日志。
 
 这里的退出端点只存在于 CPU 测试服务中。通过配置启动的 Qwen 集群使用后文的 `serve down` 停止。
+
+## Qwen3 CPU 启动与请求
+
+先按 [README 的 CPU 安装方式](../README.md#cpu-quick-start)准备真实权重和依赖。
+以下两种方式选一种，准备好固定版本的 Router 和对应的 `.source.json`。
+
+### 方式一：单机命令行，无需 YAML 或 SSH
+
+在 Linux 上从干净的 Git checkout 可编辑安装。如果还没有固定版本的 Router，
+准备好 `rustup` 和 [Linux 构建依赖](../.github/workflows/ci.yml)，在仓库根目录
+执行一次以下命令。它会同时生成 `vllm-router` 和校验文件 `vllm-router.source.json`。
+
+```bash
+python .github/ci/build_router.py --source "$(mktemp -d)" --output "$PWD/bin/vllm-router"
+```
+
+启动时按实际位置指定 Router。若它已在 PATH，省略第一行即可。
+也可以在启动命令中指定 `--router-bin`。
+
+```bash
+export NANO_XPU_ROUTER_BIN="$PWD/bin/vllm-router"
+nano-xpu serve ./qwen-cpu --device cpu --port 8000 --detach
+```
+
+这里的 `./qwen-cpu` 是 Qwen3-0.6B 权重目录。Router 和 Worker 只监听
+`127.0.0.1`。默认部署名为 `qwen-cpu`，HTTP 模型名默认跟随部署名，可分别用
+`--name` 和 `--served-model-name` 指定。内部端口冲突时可设置 `--worker-port`
+和 `--distributed-port`，默认分别为 8100、23000。省略 `--detach` 时前台运行，
+另开终端发请求，Ctrl+C 停止。仅看计划可用 `nano-xpu serve plan ./qwen-cpu --device cpu`。
+
+### 方式二：YAML 与 SSH
+
+在仓库根目录执行以下命令，提取 [CPU profile 与拓扑](deploy.md#qwen3-cpu-合部部署)
+到新目录，避免覆盖已有配置。
+
+```bash
+example_dir=$(mktemp -d)
+python tests/helpers/examples.py "$example_dir"
+git rev-parse HEAD
+cd "$example_dir/deployment"
+```
+
+编辑 `qwen3-cpu-profile.yaml`，把上面输出的完整提交号填入
+`runtime.expected_nano_xpu_revision`。核对模型目录、仓库路径、虚拟环境中的
+`nano-xpu` 与 `python`、SSH 用户和密钥路径。确认能用该账号免交互 SSH 到
+`127.0.0.1`。将[固定版本 Router](../.github/ci/build_router.py) 的路径填入
+`router.executable`，保留二进制旁边的 `.source.json`。下面通过公开入口启动
+Worker 和 Router。服务进程监听所有网卡，请在隔离的 Linux 主机上操作，限制外部访问。
+
+```bash
+nano-xpu serve plan -f ./cluster-cpu.yaml
+nano-xpu serve -f ./cluster-cpu.yaml --detach
+```
+
+### 两种方式共用的验证与停止命令
+
+下列两个请求都发送到 Router，使用示例端口 8000。若启动结果中的 `router_url`
+不同，修改下方的 `url`。若自定义了部署名或 HTTP 模型名，分别替换
+`--name` 或 JSON 中的 `model`。确认普通结果和流式结果后再停止服务。
+
+```bash
+nano-xpu serve status --name qwen-cpu
+
+url=http://127.0.0.1:8000/v1/chat/completions
+curl --noproxy '*' -sS --fail-with-body --max-time 60 \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"model":"qwen-cpu","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":8}' \
+  "$url"
+curl --noproxy '*' -N -sS --fail-with-body --max-time 60 \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"model":"qwen-cpu","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":8,"stream":true}' \
+  "$url"
+
+nano-xpu serve down --name qwen-cpu
+nano-xpu serve status --name qwen-cpu
+```
+
+启动后应看到 `RUNNING`、`ready: true`，且 Router 和 Worker 都已就绪。固定验收权重的
+普通响应为 `The capital of France is **Paris**`，生成 8 个 token，达到上限后返回
+`finish_reason: length`。想看完整回答可将两条命令的 `max_tokens` 都调到 64。
+流式响应中各段 `delta.content` 拼接后应与普通文本相同，最后收到 `data: [DONE]`。
+需要收集日志时，在停止前执行 `nano-xpu serve logs --name qwen-cpu`。
+请求失败也要执行 `down`，并确认最后一次 `status` 显示 `STOPPED`。
+
+## 本机流式请求
+
+将下面请求发给单 rank 合部 worker 的 HTTP 地址。PowerShell 示例使用
+`curl.exe -N` 禁用客户端输出缓冲。以下端口和模型名应与本机启动参数一致。
+
+```powershell
+'{"model":"qwen-cpu","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":32,"stream":true}' |
+  curl.exe -N -sS --fail-with-body -H 'Content-Type: application/json' --data-binary '@-' http://127.0.0.1:8000/v1/chat/completions
+```
+
+每条 `data:` 记录携带一个角色、文本增量或结束原因。收到
+`data: [DONE]` 后结束读取。同一个 worker 忙时会返回 `429 engine_busy`。
 
 ## Qwen 配置启动
 

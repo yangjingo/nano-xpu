@@ -31,7 +31,12 @@ from tests.helpers.http import payload
 
 
 @pytest.fixture
-def ssh_host(tmp_path, example_files):
+def runtime_checkout():
+    return committed_checkout
+
+
+@pytest.fixture
+def ssh_host(tmp_path, example_files, runtime_checkout):
     if sys.platform != "linux":
         pytest.fail("real SSH integration requires Linux")
     sshd = shutil.which("sshd") or "/usr/sbin/sshd"
@@ -92,12 +97,17 @@ LogLevel VERBOSE
                 time.sleep(0.1)
             else:
                 pytest.fail(log.read_text())
-            checkout, revision = committed_checkout(root / "checkout")
+            checkout, revision = runtime_checkout(root / "checkout")
             wrapper = root / "helper-python"
             # Both actual helper and worker must import the same clean checkout.
+            thread_env = "".join(
+                f"export {key}={shlex.quote(os.environ[key])}\n"
+                for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS") if key in os.environ
+            )
             wrapper.write_text("#!/bin/sh\n"
                                f"export NANO_XPU_STATE_DIR={shlex.quote(str(root / 'remote-state'))}\n"
                                f"export LD_LIBRARY_PATH={shlex.quote(os.environ.get('LD_LIBRARY_PATH', ''))}\n"
+                               f"{thread_env}"
                                f"cd {shlex.quote(str(checkout))} || exit 1\n"
                                f"exec {shlex.quote(sys.executable)} \"$@\"\n")
             wrapper.chmod(0o700)
@@ -291,3 +301,28 @@ def test_pd_controller_checks_capabilities_and_stops_in_order(tmp_path, ssh_host
                 controller.down()
         finally:
             controller.close()
+
+
+def test_real_ssh_distributes_verified_repository_without_starting_worker(tmp_path, ssh_host):
+    from types import SimpleNamespace
+    from nanoxpu.deployment.node_snapshot import distribute
+    from nanoxpu.repository_snapshot import stage_repository, verify_checkout
+
+    root, _, profile = ssh_host
+    source = Path(profile.runtime.workdir)
+    revision = profile.runtime.expected_nano_xpu_revision
+    snapshot = stage_repository(source, revision, tmp_path / "snapshots")
+    local = SimpleNamespace(ip="127.0.0.1")
+    plan = SimpleNamespace(name="ssh-snapshot", workers=[local], router=local)
+    executor = SSHExecutor(profile)
+    result = distribute(source, snapshot, plan, executor)
+    checkout = Path(result["nodes"]["127.0.0.1"]["checkout"])
+    assert checkout.is_relative_to(root / "remote-state" / "repository-checkouts")
+    assert verify_checkout(checkout, revision, snapshot.name) == snapshot.name
+    assert checkout != source
+    identity = subprocess.run([sys.executable, "-m", "nanoxpu", "runtime-info"], cwd=checkout,
+                              capture_output=True, text=True, check=True, timeout=15)
+    info = json.loads(identity.stdout)
+    assert info["revision"] == revision and info["clean"]
+    assert Path(info["package_root"]) == checkout / "nanoxpu"
+    assert executor.request("127.0.0.1", {"action": "status", "name": "ssh-snapshot", "role_id": "worker"})["phase"] == "ABSENT"

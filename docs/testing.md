@@ -26,7 +26,7 @@ $env:PYTHONPATH = Join-Path (Get-Location) '.cpu-deps'
 .\request-cpu.ps1 -Shutdown
 ```
 
-Linux 请求检查也先按[请求示例](../examples/server.md#qwen-请求检查)保存 `request-qwen.sh`。服务可执行 `python -m tests.helpers.cpu_server _worker . --served-model-name qwen3-0.6b`，再运行 `bash ./request-qwen.sh`。这些请求只验证 HTTP 行为；真实 Qwen 启动必须使用 [CUDA 示例](../examples/server.md#qwen-配置启动) 并另附设备证据。
+Linux 请求检查也先按[请求示例](../examples/server.md#qwen-请求检查)保存 `request-qwen.sh`。服务可执行 `python -m tests.helpers.cpu_server _worker . --served-model-name qwen3-0.6b`，再运行 `bash ./request-qwen.sh`。这些请求只验证 HTTP 行为；真实 CPU 模型的启动和请求见 [Qwen3 CPU 验收](#real-qwen3-cpu-acceptance)。CUDA 设备验收使用 [CUDA 示例](../examples/server.md#qwen-配置启动)。
 
 ## 历史 S0 记录
 
@@ -161,3 +161,295 @@ P/D controller 正向用例在测试内部注入 `cpu-test` 期望能力，与 w
 原身份读取先检查存活，再读环境与命令，进程可能在这两个步骤之间退出，Linux 的 `/proc` 字段随之变得不可读。本地独立修复 `43c70d4` 在遇到 AccessDenied 后重新读取进程状态：只有确认 zombie/dead 或进程已消失才按退出处理；仍存活时保留权限错误，不发送信号、不放宽 owner/PID 校验。四项确定性回归模拟状态检查与环境读取之间的退出，修复前 3 失败、1 通过；修复后相关 **34 项通过（24.59s）**，完整 Windows / CPython 3.12.13 基础套件 **276 项通过（91.51s）**。Ruff、compileall、actionlint 及 6 项 JUnit 校验器测试通过。
 
 新修复尚未推送，Linux 退出竞态修正结果仍待 CI。为保持 PR 范围清楚，进程修复单独准备 PR，再由 CI 与文档分支继承；不以第二轮某一分支的绿色结果覆盖另一分支已经暴露的失败。工作区证据位于 `output/pr-split-20261116/exit-race-before.xml`、`exit-race-targeted.xml`、`exit-race-cpu.xml`、`fix-pr5-cpu.log` 和 `fix-pr6-integration.log`。
+
+
+## Atom Core 第一阶段 CI（2026-12-09）
+
+实现提交：`5bfffdaddf03022ed63e3f89415d3e350ae3ed7d`。GitHub PR CI 使用合并测试提交，具体 SHA 见 Actions 日志。以下结果仅适用于该提交，不外推到后续修改。
+
+| 检查 | 结果 | 证据 |
+| --- | --- | --- |
+| static / 10K Gate | 通过，4,196 非空生产/构建配置行 | [Job](https://github.com/yangjingo/nano-xpu/actions/runs/48214732213/job/147999546981) |
+| CPU + 安装后 inspect atoms | 283 passed，无失败/错误/跳过 | [Job](https://github.com/yangjingo/nano-xpu/actions/runs/48214732213/job/147999546664) |
+| CUDA/Qwen、真实 PD/NIXL、完整 A0 | 未执行 / 未通过完整 Gate | [RFC-0003](rfcs/0003-agent-native-evolution.md) |
+
+后续源码修订须重新运行 CI；CPU fake lifecycle 不证明真实设备释放或 CUDA Graph 安全性。
+
+
+## Atom Core component refactor (2026-12-09)
+
+The previous implementation `401147b7632d0b42d54e979b9fd82e79c8002007` passed [static](https://github.com/yangjingo/nano-xpu/actions/runs/48215462572/job/148002194037) (4,244 nonblank lines) and [CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48215462572/job/148002194717) (287 passed). Subsequent component changes invalidate that evidence for the new head. Follow [PR #8 checks](https://github.com/yangjingo/nano-xpu/pull/8/checks) for fresh results. Component tests cover injected startup/close, operator wiring, physical KV views, graph invalidation and step control. No real GPU/NPU or production PD acceptance has been performed. Full A0 remains open.
+
+
+## Atom Core second-stage verification (2026-12-09)
+
+- [8f7b5e9](https://github.com/yangjingo/nano-xpu/commit/8f7b5e96769148849912f57902b43349ea60626e): [static](https://github.com/yangjingo/nano-xpu/actions/runs/48245878637/job/148104268823) passed, **4,962** nonblank production/build/config lines; [CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48245878637/job/148104268571) **325 passed**, no failures/errors/skips. Full integration is separate; newer commits require fresh CI.
+- Local CPU: PyTorch 2.10.0+cpu, FP32/BF16 x SiLU/Mul, RMSNorm, Add-RMSNorm/residual, RoPE: 8 checks passed on synchronized copies of the vendor code after the FP32 residual alias fix. The script is tests/manual/pointwise_cpu.py. Local container cannot clone GitHub due to DNS; no claim of complete local checkout regression.
+- Host composition f85e9ec adds actual host binding and CPU fake runner regression. Latest CI must be checked independently; production CUDA/NPU, TP/Graph, PD/NIXL and full A0 remain open.
+
+## 2026-12-09 第三阶段 Atom Core
+
+固定提交 `a80a138`：342 CPU passed，0 failure/error/skip；static 通过，5,463 行。`8fc91dc`：342 passed，1 failed（进程退出竞争）；`6cbc604` 新增退出竞争保护与回归测试。完整最新提交的 CI 尚需通过；旧 integration 被后续提交取消不能算通过。源码归属审计见 `nano-xpu inspect inventory`。不代表真实 CUDA/TP/Graph/PD 或全局 RSI 事务验收。
+
+## 2026-12-09 第四阶段 RSI Apply
+
+固定提交 `8c930ab`：363 CPU passed（0 failure/error/skip），Static passed，6,196 行；[CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48305565491/job/148309184668)、[Static](https://github.com/yangjingo/nano-xpu/actions/runs/48305565491/job/148309184162)。真实 CPU spawn 验证 Rank 协议，CPU provider 验证实际 Worker 入口、Host、HTTP Codec 与 Scheduler 变更。`e73497b` 的一次 Supervisor 退出竞争导致 1 failure；`b92571d` 新增对短暂 AccessDenied 的有界重试与故障测试。最新 CI 单独验收。TP collective-bearing changes、真实 CUDA Graph、PD 及完整 A0 尚未验收。
+
+## 2026-12-09 第五阶段 RSI Source / Recovery
+
+固定提交 `9788856`：**377 CPU passed**（0 failure/error/skip），Static passed，**6,607** 非空第一方生产/构建/配置行。[CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48314766356/job/148341279143)、[Static](https://github.com/yangjingo/nano-xpu/actions/runs/48314766356/job/148341278726)。测试包括可信源码版本、候选拒绝与旧版本恢复、持久化 Commit/Abort、真实 CPU 子进程存活拒绝、CPU 假设备 Host 重启验收。集成任务状态独立核查。旧提交因新推送被取消不算通过。TP 在线 collective Graph/KV 重建及真实 CUDA/PD 未验收；restart_group 是保守恢复策略，不替代设备验收。
+
+## 2026-12-09 第六阶段 Repository Evolution
+
+上一轮 [f301588 完整 CI](https://github.com/yangjingo/nano-xpu/actions/runs/48315450354) 通过。第六阶段 [28bf324 static](https://github.com/yangjingo/nano-xpu/actions/runs/48342006263/job/148439023192) 通过、7,235 行；CPU 389 passed/4 failed，旧 Process 桩缺少 create_time，00f256b 修正桩后重新验收。新增整仓 evolution stage/verify CI 步骤、真实子进程基线测试以及 Controller 故障注入测试。尚未核实最新完整 CI；未执行真实生产多节点 rollout 或 GPU/TP/PD。详见 RFC-0003 §4.12。
+
+## 2026-12-10 第七阶段 Unit Runtime / NodeAgent
+
+[9949d6f complete CI](https://github.com/yangjingo/nano-xpu/actions/runs/48342677216) passed: 393 CPU cases and repository verification gate. [51263ed CPU](https://github.com/yangjingo/nano-xpu/actions/runs/48495705546/job/148977490611) succeeded with 398 cases and repository gate. [3130afd logs](https://github.com/yangjingo/nano-xpu/actions/runs/48496241509/job/148979301843) recorded 401 passing cases but job was canceled by superseding pushes. [5caeac1 static](https://github.com/yangjingo/nano-xpu/actions/runs/48496572773/job/148980417874) passed at 7,611 lines. Latest NodeAgent distribution and localhost SSH test require fresh CI. No actual production rollout or native device validation claimed.
+
+## NVIDIA Qwen3 验收
+
+在 Linux NVIDIA 主机的干净 checkout 运行脚本。先准备与驱动匹配的 CUDA
+PyTorch、NCCL、Triton、FlashAttention，以及本地
+[Qwen3-0.6B safetensors](https://huggingface.co/Qwen/Qwen3-0.6B) 快照。
+安装仓库的 `server` 和 `deploy` extra，确保 `curl` 和 `nvidia-smi` 可用。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m tests.manual.nvidia_acceptance /models/Qwen3-0.6B \
+  --output artifacts/nvidia-tp1-eager
+```
+
+这是单卡 eager 验收。脚本先计算 Hugging Face CUDA greedy 参考，再用
+Nano-XPU 的实际 `LLM` 对比短、长输入的生成 token。随后通过真实 CUDA
+worker 和 `curl` 检查模型注册、HTTP 输出与 token 计数、单 rank SSE、
+进程停止及同端口重启。结果和失败原因都写入 `report.json`，同时保存 worker 日志。
+
+单卡 CUDA Graph 用 `--graph --output artifacts/nvidia-tp1-graph` 重跑。
+双卡 NCCL 用 `CUDA_VISIBLE_DEVICES=0,1` 和 `--tp 2 --output artifacts/nvidia-tp2-eager`。
+要把公开 `nano-xpu serve -f` 和 Router 也纳入验收，再传入
+`--cluster-config ./cluster-colocated.yaml`，并按 [部署配置](../examples/deploy.md)
+准备同一台主机上的 localhost SSH、同一权重与提交、匹配的 TP/Graph 设置
+及带来源记录的 Router。每次使用新的输出目录。
+
+合部脚本用于采集 CUDA S1 的部分证据。忙碌及故障注入、真实设备 P/D、
+跨机和其它 A0 项按各自的 RFC 条目验收。脚本在没有 NVIDIA 的开发机只做
+语法和接口检查，设备结果待 NVIDIA 主机回填。
+
+## Real Qwen3 CPU acceptance
+
+Use `Qwen/Qwen3-0.6B` at revision `c1899de289a04d12100db370d81485cdf75e47ca`.
+The weight SHA-256 must match `f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b`.
+Both the HF reference and the service use the same chat template with
+`enable_thinking=False`. The HTTP model alias remains `qwen-cpu`.
+
+The Linux integration job tests both `nano-xpu serve MODEL --device cpu --detach`
+with the local helper and `nano-xpu serve -f … --detach` with the example CPU
+profile and localhost SSH. Both verify checkout and model provenance.
+After `serve status` reports readiness, both JSON and SSE curl requests go through the returned
+Router URL. The test checks the text and generated token count against the
+HF-verified reference. It checks the streamed text, finish reason and final
+`[DONE]` marker, calls `serve down`, and verifies both roles stopped and
+both HTTP ports closed.
+The run publishes `real-cpu-serve.xml` and a `real-serve-report.json` for each entry point.
+See the [serve and curl example](../examples/server.md#qwen3-cpu-启动与请求).
+
+[Linux CPU run 49128780375](https://github.com/yangjingo/nano-xpu/actions/runs/49128780375)
+tested checkout `8a2302337545f1f54872eb03cc9c01640edf5b0f` with both CLI and
+YAML entry points (2 passed, 0 skipped). In each deployment the Router and
+Worker reported ready. JSON and SSE returned `The capital of France is **Paris**`
+at the 8-token limit, matching the reference. Both streams ended with
+`[DONE]` after 8 content chunks. Each shutdown reported STOPPED and closed
+both HTTP ports.
+
+[Earlier YAML-only run 49126456529](https://github.com/yangjingo/nano-xpu/actions/runs/49126456529)
+tested checkout `5c59c4fe3cf73b941e0fa46934a252f50f42d1c4` with PyTorch 2.7.1+cpu
+and Transformers 4.57.6. The Router and Worker both reported ready. With
+`temperature=0` and `max_tokens=8`, the Router returned
+`The capital of France is **Paris**` for both requests. The 8 SSE content
+chunks were followed by `[DONE]`. Both responses ended with `length` at the
+token limit. After shutdown both roles reported STOPPED and both HTTP ports
+refused connections. This was a single-host test using localhost SSH.
+
+Run Python 3.12 on a CPU host and install the versions in
+`tests/requirements-real-cpu.txt`, including the CPU PyTorch wheel shown in
+the README. Download the fixed checkpoint from the same quick start, then run:
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m tests.manual.real_cpu ./qwen-cpu --report real-cpu.json
+```
+
+The test uses three prompts: a short completion, a multi-page completion, and
+a chat message. Hugging Face and Nano-XPU use FP32 argmax, repetition penalty
+1.0 and the same EOS. The comparison checks every emitted token, then validates
+batched and repeated-prefix execution, an independent candidate forward before
+Apply, rejection of a candidate that throws during forward, durable decisions,
+and reference counts after requests finish. The same script launches the CLI
+and a real HTTP worker. Pass `--router PATH` to test the pinned vLLM Router
+against that worker. CI builds the Router from its reviewed Cargo.lock and
+runs the extended check on Linux.
+
+### Historical Qwen2.5-0.5B-Instruct baseline
+
+Local result on 2026-12-10, Windows x64, i7-1260P, Python 3.12.13,
+PyTorch 2.7.1+cpu, Transformers 4.57.6 and four Torch threads:
+
+| Long prompt | Prefill tokens per step | TTFT | TPOT | Output tokens/s |
+| --- | --- | --- | --- | --- |
+| Cold | 128, 128, 76 | 2,086 ms | 117 ms | 2.75 |
+| Same prefix | 76 | 540 ms | 112 ms | 6.04 |
+
+Single-request timings, one measured run per row after model warmup.
+Sampled peak RSS was 2,626 MiB. GQA Apply took 142 ms and failed-candidate
+rollback took 26 ms on those inputs. Both preserved the model and KV buffer
+objects. CLI and HTTP produced the expected text, including the chat response
+“The capital of France is Paris.” Router and native build run in the Linux
+CI job, and device acceptance remains separate.
+
+
+### CUDA RSI 验收顺序
+
+在同一个干净提交上使用本地 Qwen3-0.6B 完整权重，安装环境见上面的 NVIDIA 验收说明。
+四次运行各写独立目录。每次先核对 HF greedy token，再检查真实 Worker 的 curl 和同端口重启。
+
+```bash
+export MODEL=/models/Qwen3-0.6B
+CUDA_VISIBLE_DEVICES=0 python -m nanoxpu doctor --device cuda
+CUDA_VISIBLE_DEVICES=0 python -m tests.manual.nvidia_acceptance "$MODEL" --output artifacts/rsi-eager
+CUDA_VISIBLE_DEVICES=0 python -m tests.manual.nvidia_acceptance "$MODEL" --graph --output artifacts/rsi-graph
+CUDA_VISIBLE_DEVICES=0,1 python -m tests.manual.nvidia_acceptance "$MODEL" --tp 2 --block-size 512 --output artifacts/rsi-tp2
+CUDA_VISIBLE_DEVICES=0,1 python -m tests.manual.nvidia_acceptance "$MODEL" --tp 2 --graph --block-size 512 --output artifacts/rsi-tp2-graph
+```
+
+| 次序 | 判定条件 |
+| --- | --- |
+| 单卡 eager | 空载换 GQA 前后保持同一个权重对象；独立 HF 参考验证 prefill 和 decode。人为拒绝第二个候选后，确认 plan、epoch、KV 容量恢复，重新验证短长文本及 SSE。 |
+| 单卡 Graph | 同上，并核对变更后 Graph 实例已重建，用候选和回滚后的实现重跑生成。 |
+| 双卡 eager / Graph | 两个 rank 启动成功，直接推理使用 512-token KV 页，长输入跨过 512-token 页边界。核对 HF token、每个 prefill chunk 的实际长度、重复请求省去的完整页数。HTTP Worker 使用其默认页大小。 |
+| 公开部署 | 追加 `--cluster-config ./cluster-colocated.yaml`，配置匹配卡数及 Graph 模式，`max_model_len` 至少设为 768。保存 Router curl、down 及日志。 |
+
+部署 profile 可用 `runtime.expected_packages` 指定需要核对的版本，例如 `{torch: "2.7.1+cu128", transformers: "4.57.6"}`。
+
+每次归档 `report.json`、Worker 日志、GPU 型号、驱动、依赖版本和提交。TP collective 内故障、设备挂死恢复、P/D 传输和多机恢复需要专门的设备故障测试；以上四项分别判定。
+
+
+### 复现 CPU RSI 冷验和配置实验
+
+```bash
+export MODEL=/models/Qwen3-0.6B
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+python -m tests.manual.real_cpu "$MODEL" --report real-cpu.json --reference-output hf-reference.json
+nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output trials
+```
+
+也可固定调度参数，实测 Agent 提交的逻辑代码。以下命令比较内置 GQA、单页直接读取和连续页直接读取。
+
+```bash
+nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-trials \
+  --provider tests/manual/cpu_gqa_page_view.py --provider tests/manual/cpu_gqa_full_pages.py
+```
+
+`trials/trials.json` 保存每轮耗时与正确性；`selection.json` 引用首个冷验通过的候选。
+用 `LLM(..., track_trial=True).export_trial(path)` 归档运行中的候选后，也可单独运行
+`nano-xpu evolve verify-trial path/trial.json --model "$MODEL" --reference hf-reference.json --receipt cold.json`。
+收据要求新路径，运行环境和模型须与归档匹配。公开部署可在 profile 的 `engine` 下配置
+`track_trial: true`，在带凭据的 `GET /internal/atoms` 中读取 `runtime.trial`。
+
+
+<a id="cpu-feedback"></a>
+
+### CPU GQA 两轮反馈实验
+
+使用上方的 `MODEL`、线程设置和独立 HF 参考，在仓库根目录执行：
+
+```bash
+nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output feedback-trials \
+  --proposer tests/manual/cpu_feedback.py --rounds 2
+```
+
+只运行已经审查的本地脚本和源码，子进程不是安全沙箱。输出目录必须不存在。
+每轮从相同的内置基线启动引擎，先核对参考 token。脚本通过 stdin 接收
+`N/request.json`：版本 1、组件、基线、提案脚本和参考摘要、用例数、轮数预算、
+当前轮次和上一轮结果（首轮 `previous=null`）。脚本须在 60 秒内退出，
+stdout 只输出一个不超过 1 MiB 的 Python Provider 文件（入口 `build(deps)`）。
+仅支持 `cpu_gqa`，1 至 16 轮，不与 `--provider` 混用。该模式不按速度排名。
+
+每轮保存 `N/candidate.py`，在 `trials.json` 记录源码摘要、行数、耗时和结果。
+示例首轮注入 prefill 错误，必须看到 `rejected` 和 `baseline_verified=true`；
+第二轮脚本检查错误原因及恢复证明，才返回单页读取实现。检查
+`2/<identity>/cold.json` 中的候选身份、参考摘要和两条用例。首个通过独立冷验的
+候选写入 `selection.json` 后停止。已知拒绝或冷验不通过可继续；预算耗尽、
+脚本失败、基线漂移或无法证明恢复时非零退出，不生成选择记录。
+这只验证反馈和验收机制，不代表外部模型完成了自主代码生成，也不触发部署。
+
+### UnitRuntime registry revision
+
+`UnitRuntime.snapshot()` and `UnitRuntime.plan_snapshot()` expose `registry_epoch`, a process-local monotonic revision for Unit registration and lifecycle changes. Mutators accept optional `expected_epoch` and reject stale writes. Separately, a Worker `Bindings.epoch` is the generation-scoped execution epoch: TP Prepare/Commit/Abort/Resume messages carry `base_epoch` and `target_epoch=base_epoch+1`; every rank checks the same base before apply and the target before acknowledging commit/resume. `ChangeJournal` persists both epochs and `query_decision(txid)` returns the durable decision/phase/identity/epoch tuple. This is coordinated within one engine generation, not a permanent counter across process restarts. Regression coverage lives in `tests/test_unit_runtime.py`, `tests/test_rank_change.py` and `tests/test_change_journal.py`.
+
+
+### R5：TP epoch、KeepAlive 与 QueryDecision
+
+- `Bindings.epoch` 是 generation-scoped 执行 Epoch。TP Prepare / Commit / Abort / Resume 消息携带 `base_epoch` 与 `target_epoch=base_epoch+1`；参与者在准备前校验 base，提交后校验 target。任一 rank Epoch 不一致时拒绝候选，无法确认回到共同 base 则整组 fail-stop。
+- `coordinate()` 在慢速本地候选执行期间向参与者发送 KeepAlive；参与者在等待 Commit / Abort / Resume 时续租。确认阶段使用独立超时，避免候选准备耗时耗尽后续确认窗口。
+- `ChangeJournal.query_decision(txid)` 返回 `unknown / pending / commit / abort` 及阶段、身份和 Epoch 元数据。参与者可通过跨进程 QueryDecision RPC 查询；协调者退出时由独立进程显式冷恢复。
+- Frontend 和 Engine Apply 共用 colocated drain，支持拒绝、等待和受限协作强制中止；结果见下方 Drain 小节。排空上限、持久化回执与部署协议见下文。
+- 回归覆盖：`tests/test_rank_change.py`（提交 / 撤回、慢执行心跳、Epoch 分歧 fail-closed、Commit ACK 丢失）与 `tests/test_change_journal.py`（QueryDecision 状态及 Epoch 校验）。
+
+
+### R5 QueryDecision RPC
+
+参与者在 KeepAlive lease 超时后通过 TP pipe 发送 `query_decision(txid)`；Coordinator reader thread 从持久化 ChangeJournal 返回 `unknown/pending/commit/abort`、identity 与 base/target Epoch。`pending` 续租，`commit/abort` 遵循持久化决策，`unknown` 或查询不可达时 fail-stop。查询不能替代 Resume。协调者失联时禁止旧 rank 自行恢复。覆盖测试位于 `tests/test_rank_change.py`。
+
+
+### R5 Drain（colocated）
+
+受信 Engine/Frontend Apply 在关闭 admission 后共用 drain：默认拒绝忙请求，wait_seconds 等待自然完成，force 对支持 complete_abortable 的非流式请求在 owner-thread step 边界协作取消，经 abort_request 同步设备并释放 Scheduler/KV 状态后才返回。被变更中止的 HTTP 请求返回 503 / Retry-After / ended_by_change。成功 Apply 返回 drain_outcomes，service.last_drain 保留最近一次 drain 的内存结果。force 超时或调用中断 fail-stop；不直接取消 native executor future。不支持协作取消的非流式 engine 拒绝 force，仍可 wait/refuse。流式请求的支持范围见下文。部署排空只等待自然完成，GPU 故障恢复仍有独立门槛。
+
+
+R5 流式 Force Drain 补充：单 rank colocated SSE producer 使用 event-loop 停止信号，在途 next() 不被取消；等待 owner-thread iterator.close 完成后才允许 Apply。慢客户端的未发送帧可以丢弃，已开始 SSE 返回 ended_by_change 终止错误帧（HTTP headers 已发送，不能改写为 503；未开始的普通 HTTP 错误使用 503）。不发送虚假的 [DONE]。Wait 超时不取消旧请求；Force 超时 fail-stop。测试包含阻塞 native step、无消费者 backpressure 与 timeout。
+
+<a id="r5-acceptance"></a>
+
+### R5 事务与 Agent RSI 验收
+
+2026-12-13 本地复验提交 `b2dae8592568a2215270d380faccb292b3ef25d8`。
+
+- CPU 测试 491 项全部通过，JUnit 校验无跳过。另有 8 项 CI 脚本测试通过。
+  Ruff、compileall、atoms、inventory 检查通过，生产代码 10,240 / 12,000 行。
+- Windows x64、Python 3.12.13、PyTorch 2.7.1+cpu、4 线程。
+  Qwen2.5-0.5B-Instruct 固定 revision `7ae557604adf67be50417f59c2c2f167def9a775`。
+  冷请求 prefill 分块为 128、128、76，前缀命中后只处理 76 个 token。
+  写入 Commit 后进程退出，新进程重建目标并验证，在 epoch 1 记录 resumed。
+  独立冷验两例均通过。HTTP 和 SSE 文本一致，SSE 收到 7 个分块并正常结束。
+- Windows 应用控制阻止了锁定版 regex 原生模块及 CLI 启动器。
+  本机使用 `regex==2026.5.9` 和 `python -m nanoxpu`，未修改仓库锁定的
+  `regex==2026.12.8`。以上结果不覆盖完整锁定环境、真实多机和加速器。
+
+`python -m nanoxpu inspect contracts --scope worker/cpu/tp1 --unit cpu_gqa`
+列出声明、依赖、直接消费者、源文件影响与测试入口。省略过滤参数可获取 16 个
+作用域中的 127 个位置，覆盖 65 份字面量声明。变更共享源文件时应取所有受影响作用域
+的测试并集。稳定框架和原生依赖变更仍需重启。离线结果不提供运行实例或状态复用证明。
+
+| 边界 | 复验入口 | 通过条件 |
+| --- | --- | --- |
+| TP 准备与决定 | `tests/test_rank_change.py` | 子进程或本地拒绝准备时均未执行候选。执行后拒绝恢复基线。丢 Commit ACK 时不得回滚已决定的版本 |
+| 新组接管 | `tests/test_change_journal.py`、`tests/test_host_atoms.py`、`tests/manual/real_cpu.py` | 存活旧进程、错误代次、错误 epoch、缺 rank、错误计划均拒绝。真实 CPU 在写入 Commit 后退出，重建候选并校验独立参考，再确认 resumed |
+| 本地排空 | `tests/server/test_drain.py`、`test_app.py`、`test_stream.py` | 关闭 admission，执行前写回执。阻塞中的 Worker 按所有相关策略限制执行，超时不释放仍在执行的请求 |
+| 部署排空 | `tests/deployment/test_processes.py`、`test_evolution.py` | 真实本地 helper、supervisor 和合成 HTTP Worker 执行排空。多节点 RPC 夹具注入超时、错代及回执丢失，任一失败都不得调用 stop |
+| 注入式 P/D | `tests/engine/test_stage_engine.py`、`tests/kv` | 租约和隔离区先完成安全清理，再关闭内层 Scheduler。设备传输另验 |
+
+受信启动方可用 `create_app(..., drain_limits={"scheduler:prefill": DrainPolicy("wait", 2)})`
+限制指定 Unit 的模式与时限，类型位于 `nanoxpu.server.drain`。策略按 refuse、wait、force 递增，
+超过任一受影响 Unit 的上限都拒绝。回执位于
+`$NANO_XPU_STATE_DIR/drains/<instance>/<generation>/<drain_id>.json`。
+pending 代表未确认，empty、finished 或 aborted 仅描述排空结果，提交结果单独查变更日志。
+
+冷部署要求基线 Worker 和 SSH helper 都支持新协议，且使用同一个节点私有状态目录。
+缺少声明的旧 Worker 须先按正常停机流程更新。控制器在停止任何角色前核对所有合部
+Worker 的事务、实例和代次，超时保留原组与账本。原请求自然结束后可通过
+`evolve recover` 追认该事务并恢复基线。缺少安全证明时继续冻结。P/D 不走此流程。
+
+2026-12-13 在 Windows x64、Python 3.12.13、PyTorch 2.7.1+cpu、4 线程上，
+`1637869` 的 Qwen2.5-0.5B-Instruct 实验使用相同的长短输入和 HF 参考，每组热身一次、
+计时三次。4 组调度配置和 3 个 GQA 实现均逐 token 一致。调度组选择 greedy、并发上限 2，
+源码组选择内置 GQA。两组选中项均通过独立进程冷验。没有修改默认配置或部署候选。
+本次未执行外部 Agent 自主生成多轮代码、Linux Router/SSH 集成、真实多机恢复及设备 Gate。

@@ -1,7 +1,51 @@
 import pytest
 
-from nanoxpu.atoms import Atom, Bound
+from nanoxpu.atoms import Atom, Bound, resolve
 from nanoxpu.unit_runtime import UnitRuntime
+
+
+def test_registry_epoch_is_monotonic_and_reported_by_runtime_snapshots():
+    runtime = UnitRuntime()
+    provider = Atom("provider", "state", "provider", ("provider@1",), owner="test")
+    plan = resolve((provider,))
+
+    assert runtime.snapshot()["registry_epoch"] == 0
+
+    runtime.register(provider, lambda _: Bound("provider"), expected_epoch=0)
+    assert runtime.snapshot()["registry_epoch"] == 1
+    assert runtime.plan_snapshot(plan)["registry_epoch"] == 1
+
+    with pytest.raises(RuntimeError, match="stale Unit registry epoch"):
+        runtime.unregister("provider", expected_epoch=0)
+    assert runtime.snapshot()["registry_epoch"] == 1
+
+    runtime.unregister("provider", expected_epoch=1)
+    assert runtime.snapshot()["registry_epoch"] == 2
+
+    runtime.close()
+    assert runtime.registry_epoch == 3
+
+
+def test_registry_epoch_advances_for_failed_registration_and_retry():
+    runtime = UnitRuntime()
+    attempts = []
+    atom = Atom("unit", "logic", "unit", ("unit@1",))
+
+    def factory(_):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("initialization failed")
+        return Bound("ready")
+
+    assert runtime.register(atom, factory, expected_epoch=0) == "FAILED"
+    assert runtime.registry_epoch == 1
+    with pytest.raises(RuntimeError, match="stale Unit registry epoch"):
+        runtime.retry_failed("unit", expected_epoch=0)
+    assert runtime.states["unit"] == "FAILED"
+    assert runtime.retry_failed("unit", expected_epoch=1) == "ACTIVE"
+    assert runtime.registry_epoch == 2
+    runtime.close()
+    assert runtime.registry_epoch == 3
 
 
 def test_pending_units_activate_when_missing_provider_arrives():
