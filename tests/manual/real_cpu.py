@@ -256,7 +256,11 @@ def check_stream(client, base_url, expected):
         for line in response.iter_lines():
             if line.startswith("data: "):
                 chunks.append(line[6:])
-    assert chunks[-1] == "[DONE]"
+    return validate_stream(chunks, expected)
+
+
+def validate_stream(chunks, expected):
+    assert chunks and chunks[-1] == "[DONE]"
     events = [json.loads(item) for item in chunks[:-1]]
     choices = [event["choices"][0] for event in events]
     pieces = [choice["delta"]["content"] for choice in choices if "content" in choice["delta"]]

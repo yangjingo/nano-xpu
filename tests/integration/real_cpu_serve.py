@@ -15,7 +15,7 @@ from nanoxpu.runtime_identity import runtime_identity
 from nanoxpu.utils.hashing import sha256_file
 from tests.helpers.process import ROOT, free_port
 from tests.integration.test_ssh_controller import ssh_host  # Shared localhost SSH fixture.
-from tests.manual.real_cpu import MAX_TOKENS, MESSAGES, REVISION, WEIGHTS
+from tests.manual.real_cpu import MAX_TOKENS, MESSAGES, REVISION, WEIGHTS, validate_stream
 
 
 @pytest.fixture
@@ -76,21 +76,33 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
         assert started["ready"] and started["phase"] == "RUNNING"
         assert started["router_url"] == planned["router_url"]
         assert {item["role"] for item in started["roles"] if item["ready"]} == {"colocated", "router"}
-        assert json.loads(management("status").stdout)["ready"]
+        status = json.loads(management("status").stdout)
+        assert status["ready"] and status["phase"] == "RUNNING"
 
         request = {"model": profile.served_model_name, "messages": MESSAGES,
                    "temperature": 0, "max_tokens": MAX_TOKENS}
-        response = subprocess.run(
-            ["curl", "--noproxy", "*", "--fail-with-body", "--silent", "--show-error",
-             "--connect-timeout", "5", "--max-time", "60", "-H", "Content-Type: application/json",
-             "--data-binary", json.dumps(request), started["router_url"] + "/v1/chat/completions"],
-            capture_output=True, text=True, timeout=70,
-        )
-        assert response.returncode == 0, f"{response.stderr}\n{response.stdout}"
-        output = json.loads(response.stdout)
+
+        def curl(*, stream):
+            response = subprocess.run(
+                ["curl", "--noproxy", "*", "--fail-with-body", "--silent", "--show-error",
+                 "--no-buffer", "--connect-timeout", "5", "--max-time", "60",
+                 "-H", "Content-Type: application/json", "--write-out", "\\n%{http_code} %{content_type}",
+                 "--data-binary", json.dumps({**request, "stream": stream}),
+                 started["router_url"] + "/v1/chat/completions"],
+                capture_output=True, text=True, timeout=70,
+            )
+            assert response.returncode == 0, f"{response.stderr}\n{response.stdout}"
+            body, headers = response.stdout.rsplit("\n", 1)
+            assert headers.split(";")[0] == ("200 text/event-stream" if stream else "200 application/json")
+            return body
+
+        output = json.loads(curl(stream=False))
         assert output["model"] == profile.served_model_name
         assert output["choices"][0]["message"]["content"] == acceptance["http"]
         assert output["usage"]["completion_tokens"] == len(acceptance["hf_token_ids"][2])
+        frames = [line[5:].lstrip() for line in curl(stream=True).splitlines() if line.startswith("data:")]
+        streamed = validate_stream(frames, acceptance["http"])
+        assert streamed["finish_reason"] == output["choices"][0]["finish_reason"]
     finally:
         if DeploymentLedger(cluster.name, state).path.is_file():
             try:
@@ -110,5 +122,6 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
             connection.settimeout(1)
             assert connection.connect_ex(("127.0.0.1", port)) != 0
     evidence = {"git_revision": profile.runtime.expected_nano_xpu_revision, "model_revision": REVISION,
-                "weights_sha256": WEIGHTS, "startup": started, "curl_response": output, "shutdown": stopped}
+                "weights_sha256": WEIGHTS, "startup": started, "status": status, "curl_response": output,
+                "curl_stream": {**streamed, "done": True}, "shutdown": stopped, "ports_closed": True}
     (tmp_path / "real-serve-report.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
