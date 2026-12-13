@@ -338,19 +338,66 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 
 - `Bindings.epoch` 是 generation-scoped 执行 Epoch。TP Prepare / Commit / Abort / Resume 消息携带 `base_epoch` 与 `target_epoch=base_epoch+1`；参与者在准备前校验 base，提交后校验 target。任一 rank Epoch 不一致时拒绝候选，无法确认回到共同 base 则整组 fail-stop。
 - `coordinate()` 在慢速本地候选执行期间向参与者发送 KeepAlive；参与者在等待 Commit / Abort / Resume 时续租。确认阶段使用独立超时，避免候选准备耗时耗尽后续确认窗口。
-- `ChangeJournal.query_decision(txid)` 返回 `unknown / pending / commit / abort` 及阶段、身份和 Epoch 元数据。参与者可通过跨进程 QueryDecision RPC 查询；协调者崩溃接管尚未实现。
-- Frontend 和 Engine Apply 共用 colocated drain，支持拒绝、等待和受限协作强制中止；结果见下方 Drain 小节。按单元策略、持久化归档和跨机 drain 仍未实现。
+- `ChangeJournal.query_decision(txid)` 返回 `unknown / pending / commit / abort` 及阶段、身份和 Epoch 元数据。参与者可通过跨进程 QueryDecision RPC 查询；协调者退出时由独立进程显式冷恢复。
+- Frontend 和 Engine Apply 共用 colocated drain，支持拒绝、等待和受限协作强制中止；结果见下方 Drain 小节。排空上限、持久化回执与部署协议见下文。
 - 回归覆盖：`tests/test_rank_change.py`（提交 / 撤回、慢执行心跳、Epoch 分歧 fail-closed、Commit ACK 丢失）与 `tests/test_change_journal.py`（QueryDecision 状态及 Epoch 校验）。
 
 
 ### R5 QueryDecision RPC
 
-参与者在 KeepAlive lease 超时后通过 TP pipe 发送 `query_decision(txid)`；Coordinator reader thread 从持久化 ChangeJournal 返回 `unknown/pending/commit/abort`、identity 与 base/target Epoch。`pending` 续租，`commit/abort` 遵循持久化决策，`unknown` 或查询不可达时 fail-stop。协调者崩溃接管及 Resume 恢复编排仍未实现。覆盖测试位于 `tests/test_rank_change.py`。
+参与者在 KeepAlive lease 超时后通过 TP pipe 发送 `query_decision(txid)`；Coordinator reader thread 从持久化 ChangeJournal 返回 `unknown/pending/commit/abort`、identity 与 base/target Epoch。`pending` 续租，`commit/abort` 遵循持久化决策，`unknown` 或查询不可达时 fail-stop。查询不能替代 Resume。协调者失联时禁止旧 rank 自行恢复。覆盖测试位于 `tests/test_rank_change.py`。
 
 
 ### R5 Drain（colocated）
 
-受信 Engine/Frontend Apply 在关闭 admission 后共用 drain：默认拒绝忙请求，wait_seconds 等待自然完成，force 对支持 complete_abortable 的非流式请求在 owner-thread step 边界协作取消，经 abort_request 同步设备并释放 Scheduler/KV 状态后才返回。被变更中止的 HTTP 请求返回 503 / Retry-After / ended_by_change。成功 Apply 返回 drain_outcomes，service.last_drain 保留最近一次 drain 的内存结果。force 超时或调用中断 fail-stop；不直接取消 native executor future。不支持协作取消的非流式 engine 拒绝 force，仍可 wait/refuse。流式请求的支持范围见下文。该切片不承诺跨机 Drain 或 GPU 故障恢复。
+受信 Engine/Frontend Apply 在关闭 admission 后共用 drain：默认拒绝忙请求，wait_seconds 等待自然完成，force 对支持 complete_abortable 的非流式请求在 owner-thread step 边界协作取消，经 abort_request 同步设备并释放 Scheduler/KV 状态后才返回。被变更中止的 HTTP 请求返回 503 / Retry-After / ended_by_change。成功 Apply 返回 drain_outcomes，service.last_drain 保留最近一次 drain 的内存结果。force 超时或调用中断 fail-stop；不直接取消 native executor future。不支持协作取消的非流式 engine 拒绝 force，仍可 wait/refuse。流式请求的支持范围见下文。部署排空只等待自然完成，GPU 故障恢复仍有独立门槛。
 
 
 R5 流式 Force Drain 补充：单 rank colocated SSE producer 使用 event-loop 停止信号，在途 next() 不被取消；等待 owner-thread iterator.close 完成后才允许 Apply。慢客户端的未发送帧可以丢弃，已开始 SSE 返回 ended_by_change 终止错误帧（HTTP headers 已发送，不能改写为 503；未开始的普通 HTTP 错误使用 503）。不发送虚假的 [DONE]。Wait 超时不取消旧请求；Force 超时 fail-stop。测试包含阻塞 native step、无消费者 backpressure 与 timeout。
+
+<a id="r5-acceptance"></a>
+
+### R5 事务与 Agent RSI 验收
+
+2026-12-13 本地复验提交 `b2dae8592568a2215270d380faccb292b3ef25d8`。
+
+- CPU 测试 491 项全部通过，JUnit 校验无跳过。另有 8 项 CI 脚本测试通过。
+  Ruff、compileall、atoms、inventory 检查通过，生产代码 10,240 / 12,000 行。
+- Windows x64、Python 3.12.13、PyTorch 2.7.1+cpu、4 线程。
+  Qwen2.5-0.5B-Instruct 固定 revision `7ae557604adf67be50417f59c2c2f167def9a775`。
+  冷请求 prefill 分块为 128、128、76，前缀命中后只处理 76 个 token。
+  写入 Commit 后进程退出，新进程重建目标并验证，在 epoch 1 记录 resumed。
+  独立冷验两例均通过。HTTP 和 SSE 文本一致，SSE 收到 7 个分块并正常结束。
+- Windows 应用控制阻止了锁定版 regex 原生模块及 CLI 启动器。
+  本机使用 `regex==2026.5.9` 和 `python -m nanoxpu`，未修改仓库锁定的
+  `regex==2026.12.8`。以上结果不覆盖完整锁定环境、真实多机和加速器。
+
+`python -m nanoxpu inspect contracts --scope worker/cpu/tp1 --unit cpu_gqa`
+列出声明、依赖、直接消费者、源文件影响与测试入口。省略过滤参数可获取 16 个
+作用域中的 127 个位置，覆盖 65 份字面量声明。变更共享源文件时应取所有受影响作用域
+的测试并集。稳定框架和原生依赖变更仍需重启。离线结果不提供运行实例或状态复用证明。
+
+| 边界 | 复验入口 | 通过条件 |
+| --- | --- | --- |
+| TP 准备与决定 | `tests/test_rank_change.py` | 子进程或本地拒绝准备时均未执行候选。执行后拒绝恢复基线。丢 Commit ACK 时不得回滚已决定的版本 |
+| 新组接管 | `tests/test_change_journal.py`、`tests/test_host_atoms.py`、`tests/manual/real_cpu.py` | 存活旧进程、错误代次、错误 epoch、缺 rank、错误计划均拒绝。真实 CPU 在写入 Commit 后退出，重建候选并校验独立参考，再确认 resumed |
+| 本地排空 | `tests/server/test_drain.py`、`test_app.py`、`test_stream.py` | 关闭 admission，执行前写回执。阻塞中的 Worker 按所有相关策略限制执行，超时不释放仍在执行的请求 |
+| 部署排空 | `tests/deployment/test_processes.py`、`test_evolution.py` | 真实本地 helper、supervisor 和合成 HTTP Worker 执行排空。多节点 RPC 夹具注入超时、错代及回执丢失，任一失败都不得调用 stop |
+| 注入式 P/D | `tests/engine/test_stage_engine.py`、`tests/kv` | 租约和隔离区先完成安全清理，再关闭内层 Scheduler。设备传输另验 |
+
+受信启动方可用 `create_app(..., drain_limits={"scheduler:prefill": DrainPolicy("wait", 2)})`
+限制指定 Unit 的模式与时限，类型位于 `nanoxpu.server.drain`。策略按 refuse、wait、force 递增，
+超过任一受影响 Unit 的上限都拒绝。回执位于
+`$NANO_XPU_STATE_DIR/drains/<instance>/<generation>/<drain_id>.json`。
+pending 代表未确认，empty、finished 或 aborted 仅描述排空结果，提交结果单独查变更日志。
+
+冷部署要求基线 Worker 和 SSH helper 都支持新协议，且使用同一个节点私有状态目录。
+缺少声明的旧 Worker 须先按正常停机流程更新。控制器在停止任何角色前核对所有合部
+Worker 的事务、实例和代次，超时保留原组与账本。原请求自然结束后可通过
+`evolve recover` 追认该事务并恢复基线。缺少安全证明时继续冻结。P/D 不走此流程。
+
+2026-12-13 在 Windows x64、Python 3.12.13、PyTorch 2.7.1+cpu、4 线程上，
+`1637869` 的 Qwen2.5-0.5B-Instruct 实验使用相同的长短输入和 HF 参考，每组热身一次、
+计时三次。4 组调度配置和 3 个 GQA 实现均逐 token 一致。调度组选择 greedy、并发上限 2，
+源码组选择内置 GQA。两组选中项均通过独立进程冷验。没有修改默认配置或部署候选。
+本次未执行外部 Agent 自主生成多轮代码、Linux Router/SSH 集成、真实多机恢复及设备 Gate。

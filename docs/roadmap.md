@@ -15,6 +15,11 @@
 
 ### 当前 RSI 验收与下一步
 
+R5 已将 Worker 准备、候选执行和持久化决定分开，支持在旧进程全部退出后由新执行组接管。
+合部部署在停机前收集各代次的排空回执。Agent 可以用 `nano-xpu inspect contracts` 查询
+16 个作用域内的声明、依赖和测试。参见 [R5 分项验收](testing.md#r5-acceptance)。
+真实多机 SSH 故障恢复、NCCL、GPU/NPU、P/D 仍需单独验证。
+
 真实 CPU 路径覆盖运行中替换 GQA、回滚、保留模型与 KV、按试验身份归档及独立冷启动数值验证。CPU CI 比较两种调度策略和两个并发上限，并在固定配置下比较内置 GQA 与两个不同的页读取实现，保留逐轮时间和独立冷验收据。详见 [RFC-0003 §4.15](rfcs/0003-agent-native-evolution.md#415-第九阶段运行身份冷验证和设备变更)。
 
 内置 GQA 的运行身份包含 KernelCatalog 锁；切换源码后，通过候选源码摘要重建。HTTP 服务通过动态 Unit 注册表启动实际引擎和能力检查；调度与设备执行仍沿用具备事务 Apply 的 Bindings。

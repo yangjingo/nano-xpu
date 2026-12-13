@@ -4,7 +4,7 @@
 - 实施状态：Atom 组合、配置绑定、受限 Apply、源码快照、整仓候选和部署恢复已落地。真实 CPU 合部验收覆盖公开 `serve -f`。
 - 验证状态：`483573b` 基线通过 405 项基础 CPU、19 项 Router/SSH 和真实 Qwen2.5 CPU 专项。公开 `serve -f` 加 `curl` 的单独用例见 §7 TC-08，结果见 [PR #8 当前 CI](https://github.com/yangjingo/nano-xpu/pull/8/checks)。完整 A0 开放。
 - 作者 / 维护人：根据项目讨论整理；维护人待确认。
-- 创建 / 更新日期：2026-12-07 / 2026-12-10。
+- 创建 / 更新日期：2026-12-07 / 2026-12-13。
 - 历史问题分析基线：yangjingo/nano-xpu@69b7f92b3e5bc37042add731ee172883c5c8e204，main；未读取本地未提交工作区。
 - 关联：[Roadmap](../roadmap.md)、[RFC-0001](0001-serve-qwen-colocated.md)、[RFC-0002](0002-router-oneclick-pd.md)、[RFC-0004](0004-composable-kv-data-plane.md)、[RFC-0005](0005-composable-execution-plane.md)、[Synapse 图文调研 PR #26](https://github.com/yangjingo/Synapse/pull/26)。
 - 反馈对象：项目维护者；重点确认代码预算统计范围、插件边界、变更控制与设备验收顺序。
@@ -515,12 +515,21 @@ startup 字段、通用配置钩子及任意 Provider 配置重绑定仍未覆�
 
 - **实验层**。在真实 LLM 上设置 `track_trial=True`，启动时记录源文件、依赖与锁文件、设备、模型及 tokenizer 指纹。`trial_record()` 绑定 Host/Scheduler/Worker 组合、有效配置和实际 KV 容量。变更日志关联基线与候选试验身份，调用方传 `base_trial` 可拒绝配置已经漂移的提案。`export_trial(directory)` 归档所选 Python Provider；独立进程从该归档重建，身份一致且每个 greedy token 与外部参考一致才写冷验收据。
 - **控制面**。单文件和包均在 stage 时检查显式跨组件导入、可见的模块状态、工厂直接读取的依赖和直接构造 Graph 的代码。声明和运行时依赖映射共同约束 Provider。Python 的动态分派尚不能通过这项检查获得全程序隔离证明。
-- **执行面**。Graph 声明模型执行的 by-value 和 KV 的 by-address 依赖，每次 replay 前核验实例、存储地址和分配代次。Planner 输出需要重载、重建或重启的操作。跨 rank 准备阶段核对实际完成步数、代号、plan 和 generation-scoped Bindings Epoch；Prepare/Commit/Abort/Resume 消息携带 base/target epoch，所有 rank 必须从同一 base epoch 提交到 base+1，否则拒绝并冻结执行组。ChangeJournal 持久化 base/target epoch，并提供按 txid 查询的 QueryDecision。该 Epoch 在同一 engine generation 内跨 TP ranks 一致，不是跨重启的永久计数器。Coordinator KeepAlive 已在本地候选执行期间续租，并覆盖 Commit/Abort 确认阶段；参与者等待决策或 Resume 时接受心跳。Lease 超时后，参与者通过独立 QueryDecision 消息向协调者查询；协调者 reader thread 从 ChangeJournal 返回 unknown/pending/commit/abort 及身份/Epoch，pending 续租、commit/abort 按持久化决策处理，unknown 或查询不可达时 fail-stop。该机制不包含协调者崩溃接管，参与者仍需等待 Resume；当前 Apply 将本地候选执行和校验作为 Prepared ACK 的前置条件，尚未拆成独立可调度的 Prepare / Execute 两阶段。Frontend AdmissionGate 已在 Engine Apply 前关闭新请求入口，支持忙时拒绝或按 wait_seconds 等待当前请求；受限协作强制中止及内存结果已实现；按单元策略和持久化 drain_outcomes 归档仍开放。两 rank 的单次、已暂停事务另有有界 TLA+ 模型；启用双轮屏障时遍历 46 个不同状态，去掉全员确认后能产生提前恢复的反例。模型未覆盖所有 Python 执行及 NCCL 故障。CPU 注入可验证拒绝路径，GPU 重录和 NCCL 恢复需要设备结果。
-- **Drain 进展补充**。Colocated Engine/Frontend Apply 已接入拒绝、等待及受限协作 force drain；单 rank SSE 等待在途 step 和 iterator 关闭后才释放 admission。成功 Apply 返回 `drain_outcomes`，最近结果仅保存在内存。按单元 drain 策略、持久化归档和跨机 drain 仍开放。实现及测试范围见 [R5 Drain](../testing.md#r5-draincolocated)。
+- **执行面**。Graph 声明模型执行的 by-value 和 KV 的 by-address 依赖，每次 replay 前核验实例、存储地址和分配代次。Planner 输出需要重载、重建或重启的操作。跨 rank 准备阶段核对实际完成步数、代号、plan 和 generation-scoped Bindings Epoch；Prepare/Commit/Abort/Resume 消息携带 base/target epoch，所有 rank 必须从同一 base epoch 提交到 base+1，否则拒绝并冻结执行组。ChangeJournal 持久化 base/target epoch，并提供按 txid 查询的 QueryDecision。该 Epoch 在同一 engine generation 内跨 TP ranks 一致，不是跨重启的永久计数器。Coordinator KeepAlive 已在本地候选执行期间续租，并覆盖 Commit/Abort 确认阶段；参与者等待决策或 Resume 时接受心跳。Lease 超时后，参与者通过独立 QueryDecision 消息向协调者查询；协调者 reader thread 从 ChangeJournal 返回 unknown/pending/commit/abort 及身份/Epoch，pending 续租、commit/abort 按持久化决策处理，unknown 或查询不可达时 fail-stop。Worker 等待所有 rank 完成准备后才允许 Execute，所有候选验证通过后才允许决定 Commit。协调者崩溃后由新进程按 §4.16 冷恢复。两 rank 的单次、已暂停事务另有有界 TLA+ 模型；启用双轮屏障时遍历 46 个不同状态，去掉全员确认后能产生提前恢复的反例。模型未覆盖所有 Python 执行及 NCCL 故障。CPU 注入可验证拒绝路径，GPU 重录和 NCCL 恢复需要设备结果。
+- **Drain 进展补充**。Colocated Engine/Frontend Apply 已接入拒绝、等待及受限协作 force drain；单 rank SSE 等待在途 step 和 iterator 关闭后才释放 admission。成功 Apply 返回 `drain_outcomes`，并按实例和代次持久化。实现及测试范围见 [R5 Drain](../testing.md#r5-draincolocated)。
 - **Unit 与配置**。Host 和 Scheduler 共享配置存储，Worker 在自己的进程内记录实际读取配置的 Unit、实例及阶段。绑定时可获取依赖句柄；提供者重新绑定后，旧句柄会拒绝访问。HTTP 服务在引擎所属线程中先注册能力检查，再注册真实引擎 Unit。引擎完成启动后激活等待中的检查，两者就绪才开放请求。动态注册表另有依赖恢复和失败重试测试；Scheduler 与 Worker 执行计划仍由 Bindings 管理。
 - **算子身份**。内置 CPU/CUDA GQA 从 KernelCatalog 选择并锁定实现。运行快照、Apply 目标和冷验使用计划实际选中的锁；替换为源码候选时，归档中的源文件摘要标识该实现。
 - **优化回路**。`evolve campaign` 使用相同权重与独立 token 参考，枚举内置调度策略和并发上限。每组清除空闲前缀、热身一次，记录每轮耗时。按中位耗时依次冷验数值正确的候选，首个通过者写入选择记录。外部 Agent 可重复传 `--provider`，在固定配置下提交代码候选；每次提交前通过真实 Scheduler/Step 检查完整参考序列。CI 另比较两个采用不同 KV 读法的 CPU GQA 源码，长期自主 GPU kernel 实验仍开放。
 - **节点与设备**。沿用 SSH 快照物化、Cargo 锁定构建及部署恢复。部署 profile 可通过 `runtime.expected_packages` 指定 Worker 依赖版本，控制器在启动任何角色前比对每个节点实际解释器报告的包版本。真实多机原生环境一致性、任意 CUDA 扩展重载、collective 内原地迁移、任意可变 GPU 状态 refit 和故障恢复仍需实现或设备验收。CUDA 四项门禁的命令及通过条件见 [设备测试](../testing.md#cuda-rsi-验收顺序)。
+
+### 4.16 R5 事务与 Agent 验收（2026-12-13）
+
+1. Worker 的 Prepare 检查原计划、epoch、候选工厂、设备同步与空载证明。收齐 Prepared 后才发送 Execute。收齐 Executed 并完成本地校验后写 Commit，所有 rank 确认决定后才能发送 Resume。低层协议为既有调用保留单屏障兼容入口，ModelRunner 传入显式 prepare。
+2. 协调者退出后，受信调用方用 `LLM.recover_group(model, instance_id=..., txid=..., verify=..., **options)` 发起冷恢复。要求完整进程记录、旧组退出、相同 TP 规模和可重建计划。Commit 选目标，Abort 或未决定的 Apply 选基线。新组报告必须逐 rank 匹配进程、代次、epoch、计划及健康状态。独立验证通过才记录 resumed。存活 rank 不自行接管，恢复不保留旧 KV 或权重。
+3. 合部服务使用 `frontend.drain@1` 限制各 Unit 可申请的排空方式和时限。`node.drain@1` 通过 SSH helper 将排空请求写入目标代次的私有状态目录。控制器逐节点核对回执，缺失时保留部署、事务和所有权，禁止启动候选。共享目录须由部署用户独占。跨节点只支持等待后冷重启。
+4. `inspect contracts` 展示离线契约。源文件变化可能同时影响多个 Unit。静态归属、动态执行、独立冷验和设备验证各有单独的结果。参见 [R5 验收](../testing.md#r5-acceptance)。
+
+本地 `b2dae85` 上 491 项 CPU 测试通过，真实 Qwen 模型完成进程崩溃后接管与独立冷验。设备和多机验收仍开放。
 
 ## 5. 备选方案与取舍
 
@@ -572,7 +581,7 @@ T3-02/03/04/08 可并行推进；不应阻塞现有设备验收。AFD 异步/MoE
 
 ## 9. 评审结论与交付回填
 
-方案待评审。组件改造与验收边界见 §4.7–4.15，任务和实测记录见 §6–7。完整 A0、真实 GPU/NPU/TP/P/D、真实多机变更、EPD、远端 AFD 和多轮 Agent 对照实验仍开放。
+方案待评审。组件改造与验收边界见 §4.7–4.16，任务和实测记录见 §6–7。完整 A0、真实 GPU/NPU/TP/P/D、真实多机变更、EPD、远端 AFD 和多轮 Agent 对照实验仍开放。
 
 ## 10. 参考资料
 

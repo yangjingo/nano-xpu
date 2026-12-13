@@ -123,10 +123,16 @@ and launcher before rollout. See [RFC-0003 §4.13](docs/rfcs/0003-agent-native-e
 
 ```bash
 nano-xpu inspect atoms
+nano-xpu inspect contracts --scope worker/graph/tp2 --unit cuda_graph
+nano-xpu inspect inventory
 ```
 
-This CPU-safe command reports the built-in host, scheduler, CPU, CUDA eager, graph
-and TP execution composition plans, identity and source provenance. Use
+These CPU-safe commands report composition plans, source ownership and contract
+dependencies. Omit both filters from `inspect contracts` to enumerate all scopes.
+Each entry includes the literal manifest, direct consumers, and conservative
+source impact with required tests. Shared files can affect multiple units.
+See [R5 recovery and acceptance](docs/testing.md#r5-acceptance) for the
+generation and admission checks required before a cold rollout. Use
 `nano-xpu inspect manifest PLAN.json --base BASE.json --changed-file PATH`
 for offline source-aware change analysis. The local `LLM.inspect_atoms()`
 method reports actual host/scheduler/local-worker binding states. See
