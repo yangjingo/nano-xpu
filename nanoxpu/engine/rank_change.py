@@ -29,7 +29,7 @@ def _check_epoch(epoch, expected):
 
 
 def _receive_control(connection, txid, base, target, base_epoch, target_epoch,
-                     timeout, *, awaiting_decision):
+                     timeout, *, awaiting_decision, resuming=False):
     deadline = monotonic() + timeout
     while True:
         try:
@@ -46,22 +46,25 @@ def _receive_control(connection, txid, base, target, base_epoch, target_epoch,
             decision, identity, query_base, query_target = message[2:]
             if decision == "unknown":
                 raise ChangeUncertain("coordinator decision is unknown; keep rank fenced")
-            if (query_base, query_target) != (base_epoch, target_epoch):
+            if (type(query_base) is not int or type(query_target) is not int
+                    or (query_base, query_target) != (base_epoch, target_epoch)):
                 raise ChangeUncertain("QueryDecision epoch does not match transaction")
-            if decision == "pending" and identity == base:
+            if decision == "pending" and identity == base and not resuming:
                 deadline = monotonic() + timeout
                 continue
-            if decision == "commit" and identity == target:
+            if decision == "commit" and identity == target and (awaiting_decision or resuming):
                 if awaiting_decision:
                     return (txid, "commit", target, target_epoch)
                 deadline = monotonic() + timeout
                 continue
             if decision == "abort" and identity == base:
-                if awaiting_decision:
+                if not resuming:
                     return (txid, "abort", base, base_epoch)
                 deadline = monotonic() + timeout
                 continue
             raise ChangeUncertain("QueryDecision identity or state is inconsistent")
+        if not isinstance(message, tuple) or not message or type(message[-1]) is not int:
+            raise ChangeUncertain("malformed rank control message")
         if message in ((txid, "heartbeat", base_epoch), (txid, "heartbeat", target_epoch)):
             deadline = monotonic() + timeout
             continue
@@ -69,7 +72,7 @@ def _receive_control(connection, txid, base, target, base_epoch, target_epoch,
 
 
 def participate(connection, txid, base, target, apply, healthy, timeout, *,
-                base_epoch, current_epoch):
+                base_epoch, current_epoch, prepare=None):
     """Prepare on a rank owner thread and obey the coordinator's durable decision."""
     if type(base_epoch) is not int or base_epoch < 0 or not callable(current_epoch):
         raise ValueError("valid base epoch and epoch reader are required")
@@ -80,7 +83,7 @@ def participate(connection, txid, base, target, apply, healthy, timeout, *,
     def before_commit():
         nonlocal decision
         _check_epoch(current_epoch(), base_epoch)
-        connection.send((txid, "prepared", target, base_epoch))
+        connection.send((txid, "executed" if prepare is not None else "prepared", target, base_epoch))
         decision = _receive_control(connection, txid, base, target, base_epoch,
                                     target_epoch, timeout, awaiting_decision=True)
         if decision == (txid, "abort", base, base_epoch):
@@ -90,6 +93,18 @@ def participate(connection, txid, base, target, apply, healthy, timeout, *,
 
     try:
         _check_epoch(current_epoch(), base_epoch)
+        if prepare is not None:
+            if prepare() is not True or healthy(base) is not True:
+                raise ChangeRejected("rank preflight rejected")
+            _check_epoch(current_epoch(), base_epoch)
+            connection.send((txid, "prepared", target, base_epoch))
+            decision = _receive_control(connection, txid, base, target, base_epoch,
+                                        target_epoch, timeout, awaiting_decision=False)
+            if decision == (txid, "abort", base, base_epoch):
+                raise ChangeRejected("coordinator rejected prepare")
+            if decision != (txid, "execute", target, base_epoch):
+                raise ChangeUncertain("invalid execute barrier")
+            decision = None
         apply(before_commit)
         _check_epoch(current_epoch(), target_epoch)
         if decision != (txid, "commit", target, target_epoch) or not healthy(target):
@@ -116,14 +131,14 @@ def participate(connection, txid, base, target, apply, healthy, timeout, *,
     identity, epoch = (target, target_epoch) if committed else (base, base_epoch)
     connection.send((txid, "committed" if committed else "aborted", identity, epoch))
     if _receive_control(connection, txid, base, target, base_epoch, target_epoch,
-                        timeout, awaiting_decision=False) != (txid, "resume", identity, epoch):
+                        timeout, awaiting_decision=False, resuming=True) != (txid, "resume", identity, epoch):
         raise ChangeUncertain("rank did not receive matching resume")
     connection.send((txid, "resumed", identity, epoch))
 
 
 def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, apply,
                healthy, timeout=30, journal=None, generation="", plans=None,
-               processes=(), trials=None):
+               processes=(), trials=None, prepare=None):
     """Run in rank zero's owner thread; all ranks must cross one epoch fence.
 
     Prepare/commit acknowledgements are multiplexed with QueryDecision requests.
@@ -161,6 +176,7 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
             if (isinstance(message, tuple) and len(message) == 3
                     and message[0] == txid and message[1] == "query_decision"):
                 try:
+                    _check_epoch(message[2], base_epoch)
                     state = journal.query_decision(txid) if journal is not None else {"decision": "unknown"}
                 except Exception:
                     state = {"decision": "unknown"}
@@ -172,6 +188,8 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
                     return
             else:
                 queues[index].put(message)
+                if isinstance(message, tuple) and message[:2] == (txid, "resumed"):
+                    return
 
     def start_readers():
         for index in range(len(peers)):
@@ -199,7 +217,7 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
         deadline = monotonic() + timeout
         for index in range(len(peers)):
             message = next_message(index, deadline)
-            if message != (txid, phase, identity, epoch):
+            if message != (txid, phase, identity, epoch) or type(message[-1]) is not int:
                 raise ChangeRejected(f"rank did not acknowledge {phase} at epoch {epoch}")
 
     def start_heartbeat():
@@ -230,7 +248,7 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
 
     def before_commit():
         nonlocal committed
-        gather("prepared", target, base_epoch)
+        gather("executed" if prepare is not None else "prepared", target, base_epoch)
         _check_epoch(current_epoch(), base_epoch)
         # Once the decision may reach a peer, never attempt distributed abort.
         committed = True
@@ -243,6 +261,12 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
         dispatched = True
         dispatch(txid, timeout, base_epoch)
         start_heartbeat()
+        if prepare is not None:
+            if prepare() is not True or healthy(base) is not True:
+                raise ChangeRejected("coordinator preflight rejected")
+            gather("prepared", target, base_epoch)
+            _check_epoch(current_epoch(), base_epoch)
+            broadcast("execute", target, base_epoch)
         result = apply(before_commit)
         _check_epoch(current_epoch(), target_epoch)
         if not committed:
@@ -268,9 +292,10 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
                 deadline = monotonic() + timeout
                 while True:
                     message = next_message(index, deadline)
-                    if message == (txid, "aborted", base, base_epoch):
+                    if message == (txid, "aborted", base, base_epoch) and type(message[-1]) is int:
                         break
                     if message not in ((txid, "prepared", target, base_epoch),
+                                       (txid, "executed", target, base_epoch),
                                        (txid, "rejected", base, base_epoch)):
                         raise ChangeUncertain("invalid abort acknowledgement")
             _check_epoch(current_epoch(), base_epoch)

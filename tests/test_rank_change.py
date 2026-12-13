@@ -18,20 +18,78 @@ def build():
     return runtime, old, new, obj
 
 
-def peer_main(conn, reject, result_conn):
+def peer_main(conn, reject, result_conn, prepare_ok=None, started=None):
     runtime, old, new, state = build()
+    if started is not None:
+        started.set()
     txid, timeout, base_epoch = conn.recv()
     def apply(barrier):
+        if prepare_ok is not None:
+            result_conn.send("executing")
         return runtime.apply(new, base_identity=old.identity, base_epoch=base_epoch,
                              replacements={"logic": lambda _: Bound("new")},
                              quiesce=lambda: True, verify=lambda _: not reject, before_commit=barrier)
     participate(conn, txid, old.identity, new.identity, apply,
                 lambda identity: runtime.ready and runtime.plan.identity == identity,
-                timeout, base_epoch=base_epoch, current_epoch=lambda: runtime.epoch)
+                timeout, base_epoch=base_epoch, current_epoch=lambda: runtime.epoch,
+                prepare=None if prepare_ok is None else lambda: prepare_ok)
     result_conn.send((runtime.get("logic@1"), runtime.get("state@1") is state, runtime.epoch))
     result_conn.close()
     runtime.close()
     conn.close()
+
+
+@pytest.mark.parametrize("rejection", ["local", "peer", "execute", None])
+def test_prepare_barrier_precedes_every_rank_execution(tmp_path, rejection):
+    from nanoxpu.change_journal import ChangeJournal
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe()
+    result, writer = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=peer_main, args=(child, rejection == "execute", writer, rejection != "peer"))
+    process.start()
+    writer.close()
+    child.close()
+    runtime, old, new, _ = build()
+    journal = ChangeJournal(tmp_path / "decision.json")
+    executed = []
+
+    def apply(barrier):
+        executed.append(True)
+        return runtime.apply(new, base_identity=old.identity, base_epoch=0,
+                             replacements={"logic": lambda _: Bound("new")},
+                             quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
+
+    def run():
+        return coordinate([parent], base=old.identity, target=new.identity, base_epoch=0,
+                          current_epoch=lambda: runtime.epoch,
+                          dispatch=lambda *args: parent.send(args), prepare=lambda: rejection != "local",
+                          apply=apply, healthy=lambda identity: runtime.ready and runtime.plan.identity == identity,
+                          timeout=5, journal=journal)
+
+    try:
+        if rejection:
+            with pytest.raises(ChangeRejected):
+                run()
+        else:
+            assert run()["epoch"] == 1
+        assert result.poll(5)
+        if rejection in ("execute", None):
+            assert executed and result.recv() == "executing"
+        else:
+            assert not executed
+        assert result.poll(5)
+        assert result.recv() == (("old", True, 0) if rejection else ("new", True, 1))
+        process.join(5)
+        assert process.exitcode == 0
+        assert journal.read()["phase"] == "resumed"
+        assert journal.read()["decision"] == ("abort" if rejection else "commit")
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(5)
+        runtime.close()
+        result.close()
+        parent.close()
 
 
 @pytest.mark.parametrize("reject", [False, True])
@@ -88,7 +146,8 @@ def test_coordinator_keepalive_extends_prepared_rank_lease():
     ctx = mp.get_context("spawn")
     parent, child = ctx.Pipe()
     result_parent, result_child = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=peer_main, args=(child, False, result_child))
+    started = ctx.Event()
+    process = ctx.Process(target=peer_main, args=(child, False, result_child, None, started))
     process.start()
     child.close()
     result_child.close()
@@ -103,6 +162,8 @@ def test_coordinator_keepalive_extends_prepared_rank_lease():
                              quiesce=lambda: True, verify=lambda _: True, before_commit=barrier)
 
     try:
+        # The lease covers the transaction, not spawning an interpreter on Windows.
+        assert started.wait(5)
         result = coordinate(
             [parent], base=old.identity, target=new.identity, base_epoch=base_epoch,
             current_epoch=lambda: runtime.epoch,

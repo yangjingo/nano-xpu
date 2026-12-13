@@ -334,6 +334,21 @@ class ModelRunner:
         return {**impact, "operations": operations,
                 "action": "restart_group" if restart else ("empty_apply" if affected else "no_change")}
 
+    def _prepare_change(self, target, base, providers, empty):
+        runtime = self.platform_atoms
+        runtime._check_owner()
+        if not self.apply_healthy(base) or empty() is not True:
+            return False
+        select_factories(self.default_plan, self.default_factories, selected=target, alternatives=providers)
+        if self._change_impact(target)["action"] != "empty_apply":
+            return False
+        try:
+            runtime.get("platform.device@1").synchronize()
+        except BaseException:
+            self.change_failed = True
+            raise
+        return True
+
     def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30, trials=None, base_epoch=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("positive finite change timeout required")
@@ -363,6 +378,7 @@ class ModelRunner:
         try:
             return coordinate(getattr(self, "change_peers", ()), base=base_identity, target=target.identity,
                               base_epoch=base_epoch, current_epoch=lambda: self.platform_atoms.epoch,
+                              prepare=lambda: self._prepare_change(target, base_identity, self.providers, empty),
                               dispatch=lambda tx, deadline, epoch: self.write_shm(
                                   "_rank_change", target, base_identity, verify, tx, deadline,
                                   epoch, snapshots) if self.world_size > 1 else None,
@@ -380,6 +396,10 @@ class ModelRunner:
     def _rank_change(self, target, base_identity, verify, txid, timeout, base_epoch, snapshots=()):
         if self.rank == 0:
             raise RuntimeError("rank zero is the change coordinator")
+        def prepare():
+            providers = add_snapshots(self.providers, snapshots)
+            return self._prepare_change(target, base_identity, providers, lambda: True)
+
         def apply(barrier):
             self.providers = add_snapshots(self.providers, snapshots)
             return self._apply_local(target, base_identity=base_identity,
@@ -388,7 +408,7 @@ class ModelRunner:
         try:
             participate(self.change_conn, txid, base_identity, target.identity, apply,
                         self.apply_healthy, timeout, base_epoch=base_epoch,
-                        current_epoch=lambda: self.platform_atoms.epoch)
+                        current_epoch=lambda: self.platform_atoms.epoch, prepare=prepare)
         except BaseException:
             self.change_failed = True
             self.step_executor = None
