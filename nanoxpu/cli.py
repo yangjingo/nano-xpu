@@ -15,11 +15,22 @@ def main(argv=None):
         record = journal.read()
         print(json.dumps({"record": record, "recovery_identity": journal.recovery_target()}, sort_keys=True))
         return
+    if argv[:2] == ["inspect", "contracts"]:
+        from nanoxpu.atom_inventory import contracts
+        parser = argparse.ArgumentParser(prog="nano-xpu inspect contracts")
+        parser.add_argument("--scope")
+        parser.add_argument("--unit")
+        args = parser.parse_args(argv[2:])
+        try:
+            print(json.dumps(contracts(args.scope, args.unit), sort_keys=True))
+        except ValueError as exc:
+            parser.error(str(exc))
+        return
     if argv == ["inspect", "inventory"]:
         from nanoxpu.atom_inventory import inventory
         report = inventory()
         print(json.dumps(report, sort_keys=True))
-        if report["unclassified"] or report["stale"] or report["overlap"]:
+        if report["unclassified"] or report["stale"] or report["overlap"] or report["incomplete"]:
             raise SystemExit(1)
         return
     if argv == ["inspect", "atoms"]:
@@ -95,6 +106,7 @@ def main(argv=None):
     inspect = commands.add_parser("inspect", help="Inspect implemented atom contracts")
     sub = inspect.add_subparsers(dest="inspect_command", required=True)
     sub.add_parser("atoms")
+    sub.add_parser("contracts", help="Inspect offline Unit dependencies, sources and required tests")
     sub.add_parser("change", help="Read the durable decision and restart target for an instance")
     sub.add_parser("inventory", help="Audit atom-owned and stable framework source boundaries")
     sub.add_parser("manifest", help="Validate or compare a JSON atom plan without importing providers")

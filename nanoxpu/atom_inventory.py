@@ -4,6 +4,9 @@ This is a source-boundary check, not proof of functional or hot-reload coverage.
 Stable framework changes require restart rather than self-replacement.
 """
 from pathlib import Path
+from dataclasses import asdict, replace
+from nanoxpu.atoms import change_plan
+from nanoxpu.atom_manifest import read_unit
 
 from nanoxpu.atom_catalog import (
     control_plan, cpu_execution_plan, cuda_execution_plan, frontend_plan, host_plan, node_plan,
@@ -74,14 +77,18 @@ def inventory(root=None):
     actual = {p.relative_to(root).as_posix() for p in (root / "nanoxpu").rglob("*.py")}
     owners = {}
     plans = scope_plans()
+    incomplete = []
     for scope, plan in plans.items():
         for atom in plan.atoms:
+            if not atom.sources or not atom.tests:
+                incomplete.append(f"{scope}:{atom.id}")
             for source in atom.sources:
                 owners.setdefault(source, set()).add(f"{scope}:{atom.id}")
     declared = set(owners) | set(STABLE_SOURCES)
     return {
         "scope": "source-boundary-audit",
         "plans": sorted(plans),
+        "incomplete": sorted(incomplete),
         "source_count": len(actual),
         "atom_owned_count": len(actual & set(owners)),
         "stable_count": len(actual & set(STABLE_SOURCES)),
@@ -91,3 +98,32 @@ def inventory(root=None):
         "atom_owners": {k: sorted(v) for k, v in sorted(owners.items())},
         "stable_sources": STABLE_SOURCES,
     }
+
+
+def contracts(scope=None, unit=None):
+    """Resolve builtin contracts without executing factories or inferring live state."""
+    manifests = {name: read_unit(name) for name in UNIT_NAMES}
+    rows = {}
+    for name, plan in scope_plans().items():
+        if scope is not None and name != scope:
+            continue
+        providers = {c: a.id for a in plan.atoms for c in a.provides}
+        for atom in plan.atoms:
+            if unit is not None and unit != atom.id:
+                continue
+            matches = [key for key, decl in manifests.items()
+                       if decl == atom or (decl.impl.startswith("injected.") and
+                                          replace(decl, impl=atom.impl) == atom)]
+            if len(matches) != 1 or not atom.sources or not atom.tests:
+                raise ValueError(f"{name}:{atom.id} missing unique declaration, sources or tests")
+            manifest = f"nanoxpu/units/{matches[0]}.py"
+            impact = change_plan(plan, plan, changed_files=atom.sources)
+            rows[f"{name}:{atom.id}"] = {
+                "scope": name, "plan_identity": plan.identity, "manifest": manifest,
+                "definition": asdict(atom), "providers": {c: providers[c] for c in atom.requires},
+                "consumers": sorted(a.id for a in plan.atoms if set(a.requires).intersection(atom.provides)),
+                "source_impact": impact,
+            }
+    if not rows:
+        raise ValueError("unknown scope or unit")
+    return {"schema_version": 1, "scope": "offline-contracts", "units": rows}
