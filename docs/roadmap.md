@@ -32,12 +32,12 @@ R5 已将 Worker 准备、候选执行和持久化决定分开，支持在旧进
 
 ### Atom Core 第八阶段（真实模型 CPU 与配置绑定）
 
-Qwen2.5-0.5B-Instruct 已在 FP32 CPU 上完成 CLI、HTTP、greedy token
+历史基线 Qwen2.5-0.5B-Instruct 已在 FP32 CPU 上完成 CLI、HTTP、greedy token
 对照、分页 KV、长 prompt 分块和前缀复用。真实 GQA 候选通过核验后提交，
 失败候选恢复前一实现，兼容权重和物理 KV 缓冲区保持原实例。
 配置按 live、plan、startup 三种读取时机处理。CI 增加固定模型与依赖的
-CPU 验收，Router 集成增加公开 `serve -f` 启动、真实 `curl`、停止与端口释放门禁。见 [RFC-0003 §4.14](rfcs/0003-agent-native-evolution.md)
-及 [运行方法](testing.md#real-qwen25-cpu-acceptance)。
+CPU 验收。当前使用 Qwen3-0.6B，Router 集成增加公开 `serve -f` 启动、真实 `curl`、停止与端口释放门禁。见 [RFC-0003 §4.14](rfcs/0003-agent-native-evolution.md)
+及 [运行方法](testing.md#real-qwen3-cpu-acceptance)。
 CUDA/NPU、实际多 rank TP 和设备 P/D 仍有独立验收门槛。
 
 ### 原子化底座之后的两项组合验证（设计草案）

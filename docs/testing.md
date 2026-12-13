@@ -26,7 +26,7 @@ $env:PYTHONPATH = Join-Path (Get-Location) '.cpu-deps'
 .\request-cpu.ps1 -Shutdown
 ```
 
-Linux 请求检查也先按[请求示例](../examples/server.md#qwen-请求检查)保存 `request-qwen.sh`。服务可执行 `python -m tests.helpers.cpu_server _worker . --served-model-name qwen3-0.6b`，再运行 `bash ./request-qwen.sh`。这些请求只验证 HTTP 行为；真实 CPU 模型的启动和请求见 [Qwen2.5 CPU 验收](#real-qwen25-cpu-acceptance)。CUDA 设备验收使用 [CUDA 示例](../examples/server.md#qwen-配置启动)。
+Linux 请求检查也先按[请求示例](../examples/server.md#qwen-请求检查)保存 `request-qwen.sh`。服务可执行 `python -m tests.helpers.cpu_server _worker . --served-model-name qwen3-0.6b`，再运行 `bash ./request-qwen.sh`。这些请求只验证 HTTP 行为；真实 CPU 模型的启动和请求见 [Qwen3 CPU 验收](#real-qwen3-cpu-acceptance)。CUDA 设备验收使用 [CUDA 示例](../examples/server.md#qwen-配置启动)。
 
 ## 历史 S0 记录
 
@@ -235,16 +235,32 @@ worker 和 `curl` 检查模型注册、HTTP 输出与 token 计数、单 rank SS
 跨机和其它 A0 项按各自的 RFC 条目验收。脚本在没有 NVIDIA 的开发机只做
 语法和接口检查，设备结果待 NVIDIA 主机回填。
 
-## Real Qwen2.5 CPU acceptance
+## Real Qwen3 CPU acceptance
+
+Use `Qwen/Qwen3-0.6B` at revision `c1899de289a04d12100db370d81485cdf75e47ca`.
+The weight SHA-256 must match `f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b`.
+Both the HF reference and the service use the same chat template with
+`enable_thinking=False`. The HTTP model alias remains `qwen-cpu`.
 
 The Linux integration job also tests the public deployment command. It uses
 the example CPU profile, verifies checkout and model provenance through
-localhost SSH, then runs `nano-xpu serve -f … --detach`. A `curl` request
-goes through the Router to the real model. The test checks the text and token
-count against the direct worker response already compared with HF, calls
-`serve down`, and verifies the stopped roles and closed Worker/Router ports.
+localhost SSH, then runs `nano-xpu serve -f … --detach`. After `serve status`
+reports readiness, both JSON and SSE curl requests go through the returned
+Router URL. The test checks the text and generated token count against the
+HF-verified reference. It checks the streamed text, finish reason and final
+`[DONE]` marker, calls `serve down`, and verifies both roles stopped and
+both HTTP ports closed.
 The run publishes `real-cpu-serve.xml` and `real-serve-report.json`.
-See the [serve and curl example](../examples/server.md#qwen25-cpu-启动与请求).
+See the [serve and curl example](../examples/server.md#qwen3-cpu-启动与请求).
+
+[Linux CPU run 49126456529](https://github.com/yangjingo/nano-xpu/actions/runs/49126456529)
+tested checkout `5c59c4fe3cf73b941e0fa46934a252f50f42d1c4` with PyTorch 2.7.1+cpu
+and Transformers 4.57.6. The Router and Worker both reported ready. With
+`temperature=0` and `max_tokens=8`, the Router returned
+`The capital of France is **Paris**` for both requests. The 8 SSE content
+chunks were followed by `[DONE]`. Both responses ended with `length` at the
+token limit. After shutdown both roles reported STOPPED and both HTTP ports
+refused connections. This was a single-host test using localhost SSH.
 
 Run Python 3.12 on a CPU host and install the versions in
 `tests/requirements-real-cpu.txt`, including the CPU PyTorch wheel shown in
@@ -254,7 +270,7 @@ the README. Download the fixed checkpoint from the same quick start, then run:
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m tests.manual.real_cpu ./qwen-cpu --report real-cpu.json
 ```
 
-The test uses three prompts: a short completion, a 332-token completion, and
+The test uses three prompts: a short completion, a multi-page completion, and
 a chat message. Hugging Face and Nano-XPU use FP32 argmax, repetition penalty
 1.0 and the same EOS. The comparison checks every emitted token, then validates
 batched and repeated-prefix execution, an independent candidate forward before
@@ -263,6 +279,8 @@ and reference counts after requests finish. The same script launches the CLI
 and a real HTTP worker. Pass `--router PATH` to test the pinned vLLM Router
 against that worker. CI builds the Router from its reviewed Cargo.lock and
 runs the extended check on Linux.
+
+### Historical Qwen2.5-0.5B-Instruct baseline
 
 Local result on 2026-12-10, Windows x64, i7-1260P, Python 3.12.13,
 PyTorch 2.7.1+cpu, Transformers 4.57.6 and four Torch threads:
@@ -309,7 +327,7 @@ CUDA_VISIBLE_DEVICES=0,1 python -m tests.manual.nvidia_acceptance "$MODEL" --tp 
 ### 复现 CPU RSI 冷验和配置实验
 
 ```bash
-export MODEL=/models/Qwen2.5-0.5B-Instruct
+export MODEL=/models/Qwen3-0.6B
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
 python -m tests.manual.real_cpu "$MODEL" --report real-cpu.json --reference-output hf-reference.json
 nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output trials

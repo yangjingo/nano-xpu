@@ -1,8 +1,10 @@
 # 服务启动与请求示例
 
-第一次调试服务时，往往还没有准备好模型权重和 GPU 环境，但已经需要确认客户端能否连接、请求格式是否正确，以及服务能否正常退出。为此，本页先用 CPU 测试服务走通一次“启动 → 请求 → 停止”，再说明准备好模型环境以后，怎样通过配置启动 Qwen，并把请求发送给 router。
+要在 Linux CPU 上启动真实模型，直接看 [Qwen3 CPU 启动与请求](#qwen3-cpu-启动与请求)。
+使用 `nano-xpu serve -f` 启动 Router 和 Worker，普通和流式 curl 均访问 Router。
 
-CPU 示例依赖完整的 Nano-XPU checkout，使用仓库里的测试引擎生成带标记的固定响应，便于检查 HTTP 链路。Qwen 示例则通过公开的 `nano-xpu serve -f` 入口管理 router 和 workers，节点、模型和卡号来自[部署配置](deploy.md)。两条路径的用途不同：CPU 检查通过后，真实模型的输出、设备资源和跨节点链路仍需分别验证。目前真实 CUDA/Qwen 服务和生产 NIXL/P/D 尚未完成设备验收。
+下方 PowerShell 示例只用于没有权重时调试客户端，返回固定响应，不验证模型或部署。
+节点、模型和卡号来自[部署配置](deploy.md)。真实 CUDA/Qwen 服务和生产 NIXL/P/D 仍需设备验收。
 
 下面的脚本都完整保存在代码块中。按各节说明保存为对应文件名后即可运行；本目录只保留这一份文档来源。测试和 CI 也会从这些代码块提取临时文件进行检查。
 
@@ -132,7 +134,8 @@ nano-xpu serve status --name qwen-cpu
 ```
 
 启动后应看到 `RUNNING`、`ready: true`，且 Router 和 Worker 都已就绪。固定验收权重的
-普通响应应包含 `Paris`，最多生成 8 个 token。
+普通响应为 `The capital of France is **Paris**`，生成 8 个 token，达到上限后返回
+`finish_reason: length`。想看完整回答可将两条命令的 `max_tokens` 都调到 64。
 流式响应中各段 `delta.content` 拼接后应与普通文本相同，最后收到 `data: [DONE]`。
 需要收集日志时，在停止前执行 `nano-xpu serve logs --name qwen-cpu`。
 请求失败也要执行 `down`，并确认最后一次 `status` 显示 `STOPPED`。
