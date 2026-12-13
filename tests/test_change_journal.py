@@ -2,6 +2,49 @@ import pytest
 from nanoxpu.change_journal import ChangeJournal
 
 
+def _lost_coordinator(path, decision):
+    from nanoxpu.change_journal import process_stamp
+    journal = ChangeJournal(path)
+    journal.begin("tx", "old", "new", generation="lost", base_epoch=7,
+                  target_epoch=8, processes=[process_stamp()])
+    if decision:
+        journal.decide("tx", decision)
+    # Exit without a Resume ACK.
+
+
+@pytest.mark.parametrize("decision", [None, "abort", "commit"])
+def test_fresh_coordinator_requires_generation_epoch_and_rank_witness(tmp_path, decision):
+    import multiprocessing
+    from nanoxpu.change_journal import process_stamp
+    journal = ChangeJournal(tmp_path / "lost.json")
+    process = multiprocessing.get_context("spawn").Process(
+        target=_lost_coordinator, args=(journal.path, decision))
+    process.start()
+    process.join(10)
+    assert process.exitcode == 0
+    identity, epoch = ("new", 8) if decision == "commit" else ("old", 7)
+    before = journal.read()
+    with pytest.raises(RuntimeError, match="transaction changed"):
+        journal.prepare_restart(identity=identity, generation="fresh", stopped=lambda: True,
+                                expected={**before, "txid": "other"})
+    journal.prepare_restart(identity=identity, generation="fresh", stopped=lambda: True, expected=before)
+    report = dict(rank=0, generation="fresh", plan_identity=identity, ready=True,
+                  epoch=epoch, process=process_stamp(), change_failed=False)
+    def resume(reports):
+        journal.accept_restart(identity=identity, generation="fresh", verified=lambda: True,
+                               epoch=epoch, reports=reports)
+    for invalid in [[], [report, report], *[[dict(report, **bad)] for bad in (
+            {"generation": "lost"}, {"epoch": True}, {"rank": False}, {"ready": 1},
+            {"change_failed": True}, {"process": before["processes"][0]}, {"plan_identity": "wrong"})]]:
+        with pytest.raises(RuntimeError, match="rank proof"):
+            resume(invalid)
+        assert journal.read()["phase"] == "recovering"
+    resume([report])
+    assert journal.read()["decision"] == (decision or "abort")
+    assert journal.read()["phase"] == "resumed"
+    assert journal.read()["processes"] == [process_stamp()]
+
+
 def test_query_decision_exposes_durable_epoch_and_rejects_wrong_transaction(tmp_path):
     journal = ChangeJournal(tmp_path / "change.json")
     assert journal.query_decision("missing")["decision"] == "unknown"

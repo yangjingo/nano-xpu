@@ -25,9 +25,31 @@ from nanoxpu.deployment.state import state_root
 
 class LLMEngine:
 
+    @classmethod
+    def recover_group(cls, model, *, instance_id, txid, verify, **options):
+        """Take over a lost coordinator in a fresh process, never on surviving ranks."""
+        from nanoxpu.engine.identity import new_identity
+        journal = ChangeJournal.for_instance(instance_id)
+        previous = journal.read()
+        if (not previous or previous["txid"] != txid or previous["phase"] == "resumed"
+                or previous["mode"] != "apply" or not callable(verify)):
+            raise ValueError("expected an unresolved apply and independent recovery verifier")
+        world = options.get("tensor_parallel_size", 1)
+        if (not previous["generation"] or previous.get("base_epoch") is None
+                or len(previous["processes"]) != world or not previous.get("plans")):
+            raise ValueError("recovery requires complete recorded group and plan evidence")
+        def stopped():
+            require_stopped(previous["processes"])
+            require_stopped(previous.get("recovery_processes", ()))
+            return True
+        stopped()
+        return cls(model, instance_id=instance_id, engine_generation=new_identity(),
+                   recovery_stopped=stopped, recovery_verify=verify, recovery_record=previous,
+                   restart_candidate=False, **options)
+
     def __init__(self, model, *, worker_manifest=None, worker_providers=(),
                  host_manifest=None, host_providers=(), worker_snapshot_store=None, recovery_stopped=None,
-                 recovery_verify=None, restart_candidate=False, track_trial=False, **kwargs):
+                 recovery_verify=None, recovery_record=None, restart_candidate=False, track_trial=False, **kwargs):
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
@@ -40,6 +62,8 @@ class LLMEngine:
         worker_options = {}
         journal = ChangeJournal.for_instance(config.instance_id)
         previous = journal.read()
+        if recovery_record is not None and previous != recovery_record:
+            raise RuntimeError("recovery transaction changed before startup")
         recovering = previous is not None and previous["phase"] != "resumed"
         if previous is not None and not recovering:
             require_stopped(previous.get("processes", ()))
@@ -77,7 +101,7 @@ class LLMEngine:
             if selected is None:
                 raise RuntimeError("recovery requires a reconstructible selected manifest")
             journal.prepare_restart(identity=selected.identity, generation=config.engine_generation,
-                                    stopped=recovery_stopped, candidate=restart_candidate)
+                                    stopped=recovery_stopped, candidate=restart_candidate, expected=previous)
         Sequence.block_size = config.kvcache_block_size
         self.workers = WorkerProcesses()
         self.ps = self.workers.processes
@@ -153,17 +177,11 @@ class LLMEngine:
                 identity = worker_options["selected_plan"].identity
                 reports = self.model_runner.inspect_group()
                 epoch = worker_options.get("initial_epoch", 0)
-                def verified():
-                    if len(reports) != config.tensor_parallel_size or any(
-                        report["rank"] != rank or not report["ready"] or
-                        report["generation"] != config.engine_generation or
-                        report["plan_identity"] != identity or report.get("epoch") != epoch
-                        for rank, report in enumerate(reports)
-                    ):
-                        return False
-                    return recovery_verify(self.model_runner, reports) is True
+                if len(reports) != config.tensor_parallel_size:
+                    raise RuntimeError("incomplete recovery rank set")
                 journal.accept_restart(identity=identity, generation=config.engine_generation,
-                                       verified=verified, epoch=reports[0].get("epoch") if reports else None)
+                                       verified=lambda: recovery_verify(self.model_runner, reports),
+                                       epoch=epoch, reports=reports)
         except BaseException:
             # Retain original bounded child-process cleanup if runner startup
             # or a dependent close fails. Do not claim device state is fenced.

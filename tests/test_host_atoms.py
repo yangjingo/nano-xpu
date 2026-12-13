@@ -97,6 +97,32 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
     assert llm.host_atoms.closed and not llm.workers.processes
 
 
+def test_recover_group_requires_stopped_coordinator_and_matching_txid(tmp_path, monkeypatch):
+    import pytest
+    from nanoxpu.change_journal import ChangeJournal, process_stamp
+    from nanoxpu.atom_catalog import cpu_execution_plan
+    monkeypatch.setenv("NANO_XPU_STATE_DIR", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(multiprocessing=mp))
+    monkeypatch.setitem(sys.modules, "torch.multiprocessing", mp)
+    monkeypatch.setitem(sys.modules, "tqdm.auto", SimpleNamespace(tqdm=None))
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=None))
+    monkeypatch.setitem(sys.modules, "nanoxpu.engine.model_runner", SimpleNamespace(ModelRunner=None))
+    path = Path(__file__).parents[1] / "nanoxpu/engine/llm_engine.py"
+    spec = importlib.util.spec_from_file_location("test_recovery", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    journal = ChangeJournal.for_instance("worker")
+    base = cpu_execution_plan()
+    journal.begin("tx", base.identity, base.identity, generation="old",
+                  processes=[process_stamp()], plans=[base.public_dict()] * 2, base_epoch=2, target_epoch=3)
+    recover = module.LLMEngine.recover_group
+    with pytest.raises(ValueError, match="unresolved apply"):
+        recover("model", instance_id="worker", txid="wrong", verify=lambda *_: True)
+    with pytest.raises(RuntimeError, match="still alive"):
+        recover("model", instance_id="worker", txid="tx", verify=lambda *_: True)
+    assert journal.read()["phase"] == "pending"
+
+
 def test_host_restart_acceptance_uses_durable_plan_and_real_constructor(tmp_path, monkeypatch):
     """Use actual Host composition and CPU fake device runner, not a model claim."""
     import pytest

@@ -124,12 +124,14 @@ class ChangeJournal:
             raise ValueError("durable recovery manifest identity mismatch")
         return plan
 
-    def prepare_restart(self, *, identity, generation, stopped, candidate=False):
+    def prepare_restart(self, *, identity, generation, stopped, candidate=False, expected=None):
         """Authorize a fresh group while retaining the unresolved durable decision."""
         with file_lock(self.lock):
             record = self.read()
             if record is None:
                 raise RuntimeError("no durable transaction to recover")
+            if expected is not None and record != expected:
+                raise RuntimeError("recovery transaction changed before takeover")
             if not generation or generation in (record["generation"], record.get("recovery_generation")):
                 raise ValueError("recovery requires a new process generation")
             if candidate and (record.get("mode") != "restart" or record["decision"] is not None
@@ -142,6 +144,8 @@ class ChangeJournal:
                 raise RuntimeError("restart requires positive stop proof")
             require_stopped(record.get("processes", ()))
             require_stopped(record.get("recovery_processes", ()))
+            if not candidate and record["decision"] is None and record["mode"] == "apply":
+                record["decision"] = "abort"
             record.update(phase="recovering", recovery_generation=generation,
                           recovery_identity=identity, recovery_candidate=candidate,
                           recovery_processes=[process_stamp()])
@@ -155,7 +159,7 @@ class ChangeJournal:
             record["recovery_processes"].append(stamp)
             self._write(record)
 
-    def accept_restart(self, *, identity, generation, verified, epoch=None):
+    def accept_restart(self, *, identity, generation, verified, epoch=None, reports=None):
         with file_lock(self.lock):
             record = self.read()
             if (record is None or record["phase"] != "recovering"
@@ -165,6 +169,16 @@ class ChangeJournal:
             expected_epoch = record.get("target_epoch") if decision == "commit" else record.get("base_epoch")
             if expected_epoch is not None and (type(epoch) is not int or epoch != expected_epoch):
                 raise RuntimeError("restart acceptance epoch does not match durable decision")
+            if reports is not None:
+                if not reports or len(reports) != len(record["recovery_processes"]):
+                    raise RuntimeError("incomplete recovery rank proofs")
+                for rank, (report, stamp) in enumerate(zip(reports, record["recovery_processes"])):
+                    if (type(report.get("rank")) is not int or report["rank"] != rank
+                            or report.get("ready") is not True or report.get("change_failed", False) is not False
+                            or report.get("generation") != generation or report.get("plan_identity") != identity
+                            or type(report.get("epoch")) is not int or report["epoch"] != epoch
+                            or (record["processes"] and report.get("process") != stamp)):
+                        raise RuntimeError("invalid recovery rank proof")
             if verified() is not True:
                 raise RuntimeError("restart verification rejected")
             if record["decision"] is None:
