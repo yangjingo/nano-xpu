@@ -83,6 +83,64 @@ def run_steps(llm, tokens, expected):
             "output_tokens_per_s": len(expected) / elapsed, "sampled_peak_rss_mib": rss / 2**20}
 
 
+def interrupt_commit(model, source, options, case):
+    """Fault injection in a disposable CPU process after durable Commit, before Resume."""
+    from nanoxpu.campaign import verify_candidate_step
+    llm = LLM(model, **options)
+    runner = llm.model_runner
+    target = llm.stage_worker_source("cpu_gqa", source)
+    journal = runner.change_journal
+    decide = journal.decide
+
+    def crash(txid, decision):
+        decide(txid, decision)
+        if decision == "commit":
+            os._exit(73)
+
+    journal.decide = crash
+    llm.apply_worker_atoms(target, base_identity=runner.platform_atoms.plan.identity,
+                           verify=lambda values: verify_candidate_step(runner, values, [case]))
+    raise AssertionError("fault injection did not run")
+
+
+def exercise_takeover(root, model, case):
+    import multiprocessing
+    from nanoxpu.change_journal import ChangeJournal
+    from nanoxpu.campaign import verify_candidate_step
+    options = dict(device="cpu", instance_id="r5-takeover", max_num_seqs=1,
+                   max_model_len=512, max_num_batched_tokens=128, cpu_kv_blocks=8)
+    process = multiprocessing.get_context("spawn").Process(
+        target=interrupt_commit, args=(model, root / "candidate.py", options, case))
+    process.start()
+    try:
+        process.join(120)
+        assert process.exitcode == 73, process.exitcode
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(10)
+    journal = ChangeJournal.for_instance(options["instance_id"])
+    lost = journal.read()
+    assert lost["phase"] == "decided" and lost["decision"] == "commit"
+    assert lost["processes"][0]["pid"] == process.pid
+
+    def verify(runner, reports):
+        assert reports[0]["generation"] != lost["generation"]
+        assert reports[0]["epoch"] == 1 and reports[0]["plan_identity"] == lost["target"]
+        return verify_candidate_step(runner=runner, values={"exec.step@1": runner.step_executor}, cases=[case])
+
+    llm = LLM.recover_group(model, txid=lost["txid"], verify=verify, **options)
+    try:
+        run_steps(llm, case["input_ids"], case["expected_ids"])
+        resumed = journal.read()
+        assert resumed["phase"] == "resumed" and resumed["identity"] == lost["target"]
+        assert resumed["processes"][0]["pid"] == os.getpid()
+        return {"transaction": lost["txid"], "lost_pid": process.pid, "new_pid": os.getpid(),
+                "epoch": resumed["target_epoch"], "identity": resumed["identity"], "phase": resumed["phase"]}
+    finally:
+        llm.exit()
+
+
 def exercise_runtime(root, model, short, long, outputs):
     llm = LLM(model, device="cpu", max_num_batched_tokens=128, max_model_len=512,
               max_num_seqs=2, cpu_kv_blocks=8, track_trial=True)
@@ -268,6 +326,8 @@ def main():
         report = exercise_runtime(root, model, short, long, expected)
         gc.collect()
         refs = [{"input_ids": ids, "expected_ids": result} for ids, result in zip((short, long), expected)]
+        report["coordinator_takeover"] = exercise_takeover(root, model, refs[0])
+        gc.collect()
         reference_path = root / "reference.json"
         reference_path.write_text(json.dumps(refs), encoding="utf-8")
         if args.reference_output:

@@ -9,13 +9,13 @@ from nanoxpu.deployment.state import atomic_json
 from nanoxpu.trial import read_reference
 
 
-def verify_candidate_step(llm, values, cases):
+def verify_candidate_step(runner, values, cases):
     from nanoxpu import SamplingParams
     from nanoxpu.engine.scheduler import Scheduler
     from nanoxpu.engine.sequence import Sequence
 
     # Host Apply has emptied the allocator and invalidated every old prefix.
-    scheduler = Scheduler(llm.model_runner.config)
+    scheduler = Scheduler(runner.config)
     try:
         requests = []
         for case in cases:
@@ -71,7 +71,7 @@ def run_campaign(model, reference, output, *, repeats, max_seqs, chunk, provider
                     continue
                 try:
                     llm.apply_worker_atoms(target, base_identity=runtime.plan.identity, base_epoch=runtime.epoch,
-                                           verify=lambda values: verify_candidate_step(llm, values, cases))
+                                           verify=lambda values: verify_candidate_step(llm.model_runner, values, cases))
                 except ChangeRejected as exc:
                     trials.append({"provider": label, "target_plan": target.identity, "correct": False,
                                    "rejection": str(exc.__cause__)})
