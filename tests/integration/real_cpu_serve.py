@@ -1,4 +1,4 @@
-"""Run the installed serve command, real SSH, Qwen2.5, Router and curl in one test."""
+"""Run the installed serve command, real SSH, Qwen3, Router and curl in one test."""
 import json
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ from nanoxpu.runtime_identity import runtime_identity
 from nanoxpu.utils.hashing import sha256_file
 from tests.helpers.process import ROOT, free_port
 from tests.integration.test_ssh_controller import ssh_host  # Shared localhost SSH fixture.
-from tests.manual.real_cpu import MAX_TOKENS, MESSAGES, REVISION, WEIGHTS, validate_stream
+from tests.manual.real_cpu import MAX_TOKENS, MESSAGES, MODEL_ID, REVISION, WEIGHTS, validate_stream
 
 
 @pytest.fixture
@@ -32,7 +32,7 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
     ssh_root, _, ssh_profile = ssh_host
     model = Path(os.environ["NANO_XPU_REAL_CPU_MODEL"]).resolve()
     acceptance = json.loads(Path(os.environ["NANO_XPU_REAL_CPU_REPORT"]).read_text(encoding="utf-8"))
-    assert (acceptance["revision"], acceptance["weights_sha256"]) == (REVISION, WEIGHTS)
+    assert (acceptance["model_id"], acceptance["revision"], acceptance["weights_sha256"]) == (MODEL_ID, REVISION, WEIGHTS)
     assert sha256_file(model / "model.safetensors") == WEIGHTS
     nano_xpu = shutil.which("nano-xpu")
     assert nano_xpu, "install the nano-xpu console command"
@@ -121,7 +121,8 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
         with socket.socket() as connection:
             connection.settimeout(1)
             assert connection.connect_ex(("127.0.0.1", port)) != 0
-    evidence = {"git_revision": profile.runtime.expected_nano_xpu_revision, "model_revision": REVISION,
+    evidence = {"git_revision": profile.runtime.expected_nano_xpu_revision, "model_id": acceptance["model_id"],
+                "model_revision": REVISION,
                 "weights_sha256": WEIGHTS, "startup": started, "status": status, "curl_response": output,
                 "curl_stream": {**streamed, "done": True}, "shutdown": stopped, "ports_closed": True}
     (tmp_path / "real-serve-report.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")

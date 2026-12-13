@@ -1,4 +1,4 @@
-"""CPU acceptance with the pinned public Qwen2.5 checkpoint."""
+"""CPU acceptance with the pinned public Qwen3 checkpoint."""
 import argparse
 from contextlib import ExitStack
 import gc
@@ -23,8 +23,9 @@ from tests.helpers.process import free_port
 from tests.integration.test_router import process, wait_http
 
 
-REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
-WEIGHTS = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
+MODEL_ID = "Qwen/Qwen3-0.6B"
+REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
+WEIGHTS = "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b"
 MAX_TOKENS = 8
 PROMPT = "The capital of France is"
 MESSAGES = [{"role": "user", "content": "What is the capital of France?"}]
@@ -322,7 +323,7 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
     short = tokenizer.encode(PROMPT)
     long = tokenizer.encode("Explain what follows. " + " orange" * 320 + "\nThe capital of France is")
-    chat = tokenizer.apply_chat_template(MESSAGES, tokenize=True, add_generation_prompt=True)
+    chat = tokenizer.apply_chat_template(MESSAGES, tokenize=True, add_generation_prompt=True, enable_thinking=False)
     expected = reference(model, (short, long, chat))
     with TemporaryDirectory(prefix="nano-real-cpu-") as folder:
         root = Path(folder)
@@ -347,7 +348,7 @@ def main():
                                       text=True, timeout=90)
         assert json.loads(cli)["token_ids"] == expected[0]
         report.update(exercise_http(root, model, expected[2], tokenizer, args.router))
-    report.update(revision=REVISION, weights_sha256=WEIGHTS, torch=torch.__version__,
+    report.update(model_id=MODEL_ID, revision=REVISION, weights_sha256=WEIGHTS, torch=torch.__version__,
                   threads=torch.get_num_threads(), hf_token_ids=expected, cli=json.loads(cli))
     args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report))

@@ -16,10 +16,11 @@ python -m pip freeze > artifacts/real-cpu-installed.txt
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=120
 model=$(python - <<'PYMODEL'
 from huggingface_hub import snapshot_download
+from tests.manual.real_cpu import MODEL_ID, REVISION
 
-print(snapshot_download("Qwen/Qwen2.5-0.5B-Instruct",
-                        revision="7ae557604adf67be50417f59c2c2f167def9a775",
-                        allow_patterns=["*.json", "model.safetensors"]))
+print(snapshot_download(MODEL_ID,
+                        revision=REVISION,
+                        allow_patterns=["*.json", "model.safetensors", "chat_template.jinja"]))
 PYMODEL
 )
 python -m tests.manual.real_cpu "$model" --report artifacts/real-cpu.json --reference-output artifacts/real-cpu-reference.json "$@"

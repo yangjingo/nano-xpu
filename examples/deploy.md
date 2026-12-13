@@ -6,7 +6,7 @@ Nano-XPU 用两份 YAML 描述一次部署：公共 profile 记录“模型和�
 
 第一次使用时，先保存下面的 `qwen3-cuda-profile.yaml`，再选择一种拓扑保存到同一目录。拓扑的 `profile` 相对路径以拓扑 YAML 所在目录为准。代码块中的节点地址、程序路径和版本占位都是示例，需要按实际环境填写；服务的启动与请求步骤接着看 [server.md](server.md)。
 
-Linux CI 已验证真实 SSH、Router 和 Qwen2.5 CPU worker。真实 CUDA 合部和生产 NIXL/P/D 仍有独立设备验收。
+Linux CI 已验证真实 SSH、Router 和 Qwen3 CPU worker。真实 CUDA 合部和生产 NIXL/P/D 仍有独立设备验收。
 
 ## 公共 profile
 
@@ -88,17 +88,17 @@ nano-xpu serve plan -f ./cluster-colocated.yaml
 
 确认配置和环境后，按[服务启动说明](server.md#qwen-配置启动)执行 `nano-xpu serve -f ./cluster-colocated.yaml`。启动成功返回的 router 地址用于发送请求，后续查询与停止使用这里的部署名 `qwen-colocated`。
 
-## Qwen2.5 CPU 合部部署
+## Qwen3 CPU 合部部署
 
-准备安装了 CPU PyTorch 的 Linux 节点、Qwen2.5-0.5B-Instruct 模型权重和
-有构建凭据的 vLLM Router。运行命令和请求见 [Qwen2.5 CPU 启动与请求](server.md#qwen25-cpu-启动与请求)。
+准备安装了 CPU PyTorch 的 Linux 节点、Qwen3-0.6B 模型权重和
+有构建凭据的 vLLM Router。运行命令和请求见 [Qwen3 CPU 启动与请求](server.md#qwen3-cpu-启动与请求)。
 
-将下列 profile 保存为 `qwen25-cpu-profile.yaml`。填写节点上的实际路径与干净
+将下列 profile 保存为 `qwen3-cpu-profile.yaml`。填写节点上的实际路径与干净
 checkout 的完整提交。合部模式下 `kv.expected_version` 不参与 preflight。
 
-```yaml filename=qwen25-cpu-profile.yaml
+```yaml filename=qwen3-cpu-profile.yaml
 schema_version: 1
-model_path: /models/Qwen2.5-0.5B-Instruct
+model_path: /models/Qwen3-0.6B
 served_model_name: qwen-cpu
 runtime:
   nano_xpu_bin: /opt/nano-xpu-venv/bin/nano-xpu
@@ -136,7 +136,7 @@ localhost SSH 启动 Worker 和 Router，`gpus: []` 表示 CPU 单 rank。
 ```yaml filename=cluster-cpu.yaml
 schema_version: 1
 name: qwen-cpu
-profile: qwen25-cpu-profile.yaml
+profile: qwen3-cpu-profile.yaml
 mode: colocated
 router:
   ip: 127.0.0.1

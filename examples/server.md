@@ -90,27 +90,52 @@ equest-cpu.ps1 -Shutdown
 
 这里的退出端点只存在于 CPU 测试服务中。通过配置启动的 Qwen 集群使用后文的 `serve down` 停止。
 
-## Qwen2.5 CPU 启动与请求
+## Qwen3 CPU 启动与请求
 
-先按 [README 的 CPU 安装方式](../README.md#cpu-quick-start)准备真实权重和依赖，
-再保存 [CPU profile 与拓扑](deploy.md#qwen25-cpu-合部部署)。将 Router 构建产物
-和相邻的 `.source.json` 配置到 profile 指定的位置。下面通过公开入口启动
-Worker 和 Router，用 `curl` 请求 chat 接口，再检查状态并停止。
+先按 [README 的 CPU 安装方式](../README.md#cpu-quick-start)准备真实权重和依赖。
+在仓库根目录执行以下命令，提取 [CPU profile 与拓扑](deploy.md#qwen3-cpu-合部部署)
+到新目录，避免覆盖已有配置。
+
+```bash
+example_dir=$(mktemp -d)
+python tests/helpers/examples.py "$example_dir"
+git rev-parse HEAD
+cd "$example_dir/deployment"
+```
+
+编辑 `qwen3-cpu-profile.yaml`，把上面输出的完整提交号填入
+`runtime.expected_nano_xpu_revision`。核对模型目录、仓库路径、虚拟环境中的
+`nano-xpu` 与 `python`、SSH 用户和密钥路径。确认能用该账号免交互 SSH 到
+`127.0.0.1`。将[固定版本 Router](../.github/ci/build_router.py) 的路径填入
+`router.executable`，保留二进制旁边的 `.source.json`。下面通过公开入口启动
+Worker 和 Router。服务进程监听所有网卡，请在隔离的 Linux 主机上操作，限制外部访问。
+下列两个请求都发送到 Router，使用示例端口 8000。若启动结果中的 `router_url`
+不同，修改下方的 `url`。确认普通结果和流式结果后再停止服务。
 
 ```bash
 nano-xpu serve plan -f ./cluster-cpu.yaml
 nano-xpu serve -f ./cluster-cpu.yaml --detach
-curl --fail-with-body --silent --show-error --max-time 60 \
+nano-xpu serve status --name qwen-cpu
+
+url=http://127.0.0.1:8000/v1/chat/completions
+curl --noproxy '*' -sS --fail-with-body --max-time 60 \
   -H 'Content-Type: application/json' \
   --data-binary '{"model":"qwen-cpu","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":8}' \
-  http://127.0.0.1:8000/v1/chat/completions
-nano-xpu serve status --name qwen-cpu
+  "$url"
+curl --noproxy '*' -N -sS --fail-with-body --max-time 60 \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"model":"qwen-cpu","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":8,"stream":true}' \
+  "$url"
+
 nano-xpu serve down --name qwen-cpu
+nano-xpu serve status --name qwen-cpu
 ```
 
-固定验收权重的预期文本为 `The capital of France is Paris.`。使用不同 Router
-端口时，以服务返回的 `router_url` 为准。需要收集日志时，在停止前执行
-`nano-xpu serve logs --name qwen-cpu`。
+启动后应看到 `RUNNING`、`ready: true`，且 Router 和 Worker 都已就绪。固定验收权重的
+普通响应应包含 `Paris`，最多生成 8 个 token。
+流式响应中各段 `delta.content` 拼接后应与普通文本相同，最后收到 `data: [DONE]`。
+需要收集日志时，在停止前执行 `nano-xpu serve logs --name qwen-cpu`。
+请求失败也要执行 `down`，并确认最后一次 `status` 显示 `STOPPED`。
 
 ## 本机流式请求
 

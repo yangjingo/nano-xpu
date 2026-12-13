@@ -54,15 +54,15 @@ python -m pip install -r .github/ci/requirements.txt
 python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
 python -m pip install -r tests/requirements-real-cpu.txt
 python -m pip install --no-deps --no-build-isolation -e .
-hf download Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f167def9a775 --local-dir ./qwen-cpu
+hf download Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --local-dir ./qwen-cpu
 OMP_NUM_THREADS=4 nano-xpu generate ./qwen-cpu "The capital of France is" --max-tokens 8
 ```
 
 The CPU worker uses FP32, eager execution and an explicit KV page budget
 (`--cpu-kv-blocks`, default 16). To start the real model and the pinned Router through the public CLI, use the
-[CPU deployment profile](examples/deploy.md#qwen25-cpu-合部部署) and
-[serve and curl example](examples/server.md#qwen25-cpu-启动与请求).
-See [CPU acceptance](docs/testing.md#real-qwen25-cpu-acceptance) for CI evidence.
+[CPU deployment profile](examples/deploy.md#qwen3-cpu-合部部署) and
+[serve and curl example](examples/server.md#qwen3-cpu-启动与请求).
+See [CPU acceptance](docs/testing.md#real-qwen3-cpu-acceptance) for CI evidence.
 For direct single-rank worker access, see the [streaming curl request](examples/server.md#本机流式请求).
 
 ## Model Download

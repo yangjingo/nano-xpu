@@ -116,7 +116,7 @@ jobs:
           retention-days: 7
 
   cpu-model:
-    name: CPU Qwen2.5-0.5B acceptance
+    name: CPU Qwen3-0.6B acceptance
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -173,7 +173,7 @@ jobs:
         timeout-minutes: 15
         run: |
           python -m pytest -q tests/integration --strict-markers --junitxml=artifacts/cpu-integration.xml --basetemp=artifacts/integration-pytest
-      - name: Deploy real Qwen2.5-0.5B with serve and request it with curl
+      - name: Deploy real Qwen3-0.6B with serve and request it with curl
         run: bash .github/ci/real_cpu.sh --serve --router "$NANO_XPU_ROUTER_BIN"
       - name: Reject empty or skipped integration results
         if: ${{ always() }}
