@@ -105,7 +105,7 @@ class RuntimeProfile(StrictModel):
     model_path: str
     served_model_name: str = Field(min_length=1)
     runtime: Runtime
-    ssh: SSH
+    ssh: SSH | Literal["local"]
     router: RouterProfile
     engine: EngineProfile = Field(default_factory=EngineProfile)
     kv: KVProfile
@@ -228,4 +228,6 @@ def load_config(path: str | Path) -> tuple[ClusterConfig, RuntimeProfile]:
     source = Path(path).resolve()
     config = ClusterConfig.model_validate(read_yaml(source))
     profile = RuntimeProfile.model_validate(read_yaml(source.parent / config.profile))
+    if profile.ssh == "local":
+        raise ValueError("local transport is only available with serve MODEL --device cpu")
     return config, profile

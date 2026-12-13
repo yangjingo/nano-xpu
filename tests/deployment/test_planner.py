@@ -62,6 +62,21 @@ def test_cpu_plan_routes_colocated_worker_without_gpu_preflight(inputs):
     assert result.router.argv[-2:] == ["--worker-urls", worker.url]
 
 
+def test_local_helper_rejects_remote_nodes_and_yaml(inputs, tmp_path):
+    config, profile = inputs
+    config["workers"] = config["workers"][:1]
+    config["workers"][0].update(gpus=[], tensor_parallel_size=1)
+    profile.update(ssh="local")
+    profile["engine"].update(device="cpu")
+    with pytest.raises(ValueError, match="loopback"):
+        make_plan(inputs)
+    (tmp_path / config["profile"]).write_text(yaml.safe_dump(profile))
+    path = tmp_path / "cluster.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="local transport"):
+        plan_file(path)
+
+
 def test_argv_owns_each_value_and_maps_physical_gpus(inputs):
     node = inputs[0]["workers"][0]
     node.update(gpus=[3, 7], tensor_parallel_size=2, model_path="/models/a b;$(touch nope)")

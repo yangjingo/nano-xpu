@@ -1,7 +1,8 @@
-"""SSH carries a fixed helper command; configuration is sent only as JSON stdin."""
+"""Local and SSH transports carry the same fixed helper RPC over JSON stdin."""
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 from nanoxpu.deployment.schema import RuntimeProfile, ipv4
 
@@ -13,6 +14,10 @@ class SSHExecutor:
     def command(self, ip):
         ip = ipv4(ip)
         ssh = self.profile.ssh
+        if ssh == "local":
+            if ip != "127.0.0.1":
+                raise ValueError("local helper accepts loopback only")
+            return [sys.executable, "-m", "nanoxpu.deployment.helper"]
         command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                    "-o", "ConnectTimeout=10", "-p", str(ssh.port)]
         if ssh.identity_file:
@@ -32,7 +37,7 @@ class SSHExecutor:
             response = json.loads(result.stdout)
         except (json.JSONDecodeError, TypeError) as exc:
             # Never echo stdin or arbitrary SSH banner/stderr into public logs.
-            raise RuntimeError(f"SSH helper at {ip} returned no valid response (exit {result.returncode})") from exc
+            raise RuntimeError(f"helper at {ip} returned no valid response (exit {result.returncode})") from exc
         if result.returncode or not response.get("ok"):
             raise RuntimeError(f"helper at {ip} failed: {response.get('error', 'unknown error')}")
         return response["result"]

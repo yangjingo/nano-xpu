@@ -112,6 +112,47 @@ def test_public_help_has_one_start_entry_and_no_model_imports():
             assert "serve" in run.stdout and "_worker" not in run.stdout and "deploy" not in run.stdout
 
 
+@pytest.mark.parametrize("args", [
+    ["plan", "model", "--device", "cpu", "-f", CONFIG],
+    ["-f", CONFIG, "--port", "8888"],
+    ["model", "--device", "npu"],
+    ["status", "--name", "demo", "--device", "cpu"],
+    ["plan", "model", "--device", "cpu", "--detach"],
+])
+def test_local_options_cannot_override_other_modes(args, monkeypatch):
+    monkeypatch.setattr(cli, "local_plan", lambda *_: pytest.fail("unexpected local plan"))
+    monkeypatch.setattr(cli, "plan_file", lambda *_: pytest.fail("unexpected YAML plan"))
+    with pytest.raises(SystemExit) as exc:
+        main(["serve", *args])
+    assert exc.value.code == 2
+
+
+def test_local_plan_uses_router_and_private_worker(monkeypatch):
+    from nanoxpu.deployment.ssh import SSHExecutor
+    plans = []
+    build = cli.plan
+    def capture(*args):
+        plans.append(build(*args))
+        return plans[-1]
+    monkeypatch.setattr(cli, "plan", capture)
+    runtime = dict(nano_xpu_bin="/bin/nano-xpu", workdir="/repo", expected_nano_xpu_revision="a"*40)
+    monkeypatch.setattr(cli, "local_runtime", lambda model, router: (model, router, runtime))
+    main(["serve", "plan", "/models/demo", "--device", "cpu", "--port", "8111", "--name", "demo",
+          "--router-bin", "/bin/test-router"])
+    launch, = plans
+    worker, = launch.workers
+    assert launch.router.url == "http://127.0.0.1:8111"
+    assert launch.router.argv[0] == "/bin/test-router"
+    assert launch.router.argv[-1] == worker.url and launch.profile.served_model_name == "demo"
+    assert worker.argv[2] == "/models/demo" and not worker.gpus
+    for spec in (launch.router, worker):
+        assert spec.argv[spec.argv.index("--host") + 1] == "127.0.0.1"
+    executor = SSHExecutor(launch.profile)
+    assert executor.command("127.0.0.1") == [sys.executable, "-m", "nanoxpu.deployment.helper"]
+    with pytest.raises(ValueError, match="loopback"):
+        executor.command("10.0.0.1")
+
+
 def test_doctor_rejects_impossible_profile_before_loading_torch(capsys):
     import json
     import pytest

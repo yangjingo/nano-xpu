@@ -28,8 +28,8 @@ def runtime_checkout():
     return current_checkout
 
 
-def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binary):
-    ssh_root, _, ssh_profile = ssh_host
+@pytest.mark.parametrize("entry", ["cli", "yaml"])
+def test_qwen_cpu_serve_and_curl(tmp_path, example_files, request, router_binary, entry, monkeypatch):
     model = Path(os.environ["NANO_XPU_REAL_CPU_MODEL"]).resolve()
     acceptance = json.loads(Path(os.environ["NANO_XPU_REAL_CPU_REPORT"]).read_text(encoding="utf-8"))
     assert (acceptance["model_id"], acceptance["revision"], acceptance["weights_sha256"]) == (MODEL_ID, REVISION, WEIGHTS)
@@ -37,25 +37,35 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
     nano_xpu = shutil.which("nano-xpu")
     assert nano_xpu, "install the nano-xpu console command"
 
-    cluster, profile = load_config(example_files / "deployment" / "cluster-cpu.yaml")
     ports = set()
     while len(ports) < 3:
         ports.add(free_port())
     http_port, dist_port, router_port = sorted(ports)
-    worker, = cluster.workers
-    worker = worker.model_copy(update={"http_port": http_port, "distributed_port": dist_port})
-    cluster = cluster.model_copy(update={"workers": [worker]})
-    profile = profile.model_copy(update={
-        "model_path": str(model), "ssh": ssh_profile.ssh,
-        "runtime": ssh_profile.runtime.model_copy(update={"nano_xpu_bin": nano_xpu,
-            "expected_packages": {"torch": "2.7.1+cpu", "transformers": "4.57.6"}}),
-        "engine": profile.engine.model_copy(update={"track_trial": True}),
-        "router": profile.router.model_copy(update={"executable": str(router_binary), "port": router_port}),
-    })
-    config_path = ssh_root / "cluster-cpu.yaml"
-    config_path.write_text(yaml.safe_dump(cluster.model_dump(mode="json")), encoding="utf-8")
-    (ssh_root / cluster.profile).write_text(yaml.safe_dump(profile.model_dump(mode="json")), encoding="utf-8")
-    state = ssh_root / "controller-state"
+    if entry == "cli":
+        name = served_model_name = "qwen-cpu"
+        state = tmp_path / "controller-state"
+        monkeypatch.setenv("NANO_XPU_STATE_DIR", str(tmp_path / "node-state"))
+        launch = [str(model), "--device", "cpu", "--port", str(router_port),
+                  "--worker-port", str(http_port), "--distributed-port", str(dist_port)]
+    else:
+        cluster, profile = load_config(example_files / "deployment" / "cluster-cpu.yaml")
+        name, served_model_name = cluster.name, profile.served_model_name
+        worker, = cluster.workers
+        worker = worker.model_copy(update={"http_port": http_port, "distributed_port": dist_port})
+        cluster = cluster.model_copy(update={"workers": [worker]})
+        ssh_root, _, ssh_profile = request.getfixturevalue("ssh_host")
+        profile = profile.model_copy(update={
+            "model_path": str(model), "ssh": ssh_profile.ssh,
+            "runtime": ssh_profile.runtime.model_copy(update={"nano_xpu_bin": nano_xpu,
+                "expected_packages": {"torch": "2.7.1+cpu", "transformers": "4.57.6"}}),
+            "engine": profile.engine.model_copy(update={"track_trial": True}),
+            "router": profile.router.model_copy(update={"executable": str(router_binary), "port": router_port}),
+        })
+        config_path = ssh_root / "cluster-cpu.yaml"
+        config_path.write_text(yaml.safe_dump(cluster.model_dump(mode="json")), encoding="utf-8")
+        (ssh_root / cluster.profile).write_text(yaml.safe_dump(profile.model_dump(mode="json")), encoding="utf-8")
+        state = ssh_root / "controller-state"
+        launch = ["-f", str(config_path)]
 
     def cli(*args, check=True):
         command = [nano_xpu, "serve", *args]
@@ -65,21 +75,21 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
         return result
 
     def management(action, **kwargs):
-        return cli(action, "--name", cluster.name, "--state-dir", str(state), **kwargs)
+        return cli(action, "--name", name, "--state-dir", str(state), **kwargs)
 
-    planned = json.loads(cli("plan", "-f", str(config_path)).stdout)
+    planned = json.loads(cli("plan", *launch).stdout)
     assert not planned["unresolved"]
     assert planned["router_url"] == f"http://127.0.0.1:{router_port}"
     stop = None
     try:
-        started = json.loads(cli("-f", str(config_path), "--detach", "--state-dir", str(state)).stdout)
+        started = json.loads(cli(*launch, "--detach", "--state-dir", str(state)).stdout)
         assert started["ready"] and started["phase"] == "RUNNING"
         assert started["router_url"] == planned["router_url"]
         assert {item["role"] for item in started["roles"] if item["ready"]} == {"colocated", "router"}
         status = json.loads(management("status").stdout)
         assert status["ready"] and status["phase"] == "RUNNING"
 
-        request = {"model": profile.served_model_name, "messages": MESSAGES,
+        payload = {"model": served_model_name, "messages": MESSAGES,
                    "temperature": 0, "max_tokens": MAX_TOKENS}
 
         def curl(*, stream):
@@ -87,7 +97,7 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
                 ["curl", "--noproxy", "*", "--fail-with-body", "--silent", "--show-error",
                  "--no-buffer", "--connect-timeout", "5", "--max-time", "60",
                  "-H", "Content-Type: application/json", "--write-out", "\\n%{http_code} %{content_type}",
-                 "--data-binary", json.dumps({**request, "stream": stream}),
+                 "--data-binary", json.dumps({**payload, "stream": stream}),
                  started["router_url"] + "/v1/chat/completions"],
                 capture_output=True, text=True, timeout=70,
             )
@@ -97,14 +107,14 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
             return body
 
         output = json.loads(curl(stream=False))
-        assert output["model"] == profile.served_model_name
+        assert output["model"] == served_model_name
         assert output["choices"][0]["message"]["content"] == acceptance["http"]
         assert output["usage"]["completion_tokens"] == len(acceptance["hf_token_ids"][2])
         frames = [line[5:].lstrip() for line in curl(stream=True).splitlines() if line.startswith("data:")]
         streamed = validate_stream(frames, acceptance["http"])
         assert streamed["finish_reason"] == output["choices"][0]["finish_reason"]
     finally:
-        if DeploymentLedger(cluster.name, state).path.is_file():
+        if DeploymentLedger(name, state).path.is_file():
             try:
                 logs = management("logs", check=False)
                 if logs.returncode == 0:
@@ -121,7 +131,7 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, ssh_host, router_binar
         with socket.socket() as connection:
             connection.settimeout(1)
             assert connection.connect_ex(("127.0.0.1", port)) != 0
-    evidence = {"git_revision": profile.runtime.expected_nano_xpu_revision, "model_id": acceptance["model_id"],
+    evidence = {"entry": entry, "git_revision": runtime_identity()["revision"], "model_id": acceptance["model_id"],
                 "model_revision": REVISION,
                 "weights_sha256": WEIGHTS, "startup": started, "status": status, "curl_response": output,
                 "curl_stream": {**streamed, "done": True}, "shutdown": stopped, "ports_closed": True}

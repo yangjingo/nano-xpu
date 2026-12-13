@@ -59,6 +59,11 @@ def _build_plan(config: ClusterConfig, profile: RuntimeProfile, router_adapter) 
     if not profile.runtime.expected_packages:
         profile_data["runtime"].pop("expected_packages")
     cpu = profile.engine.device == "cpu"
+    local = profile.ssh == "local"
+    if local and (not cpu or len(config.workers) != 1 or any(
+            node.ip != "127.0.0.1" or node.advertise_ip not in (None, "127.0.0.1")
+            for node in [config.router, *config.workers])):
+        raise ValueError("local transport requires one CPU worker and loopback addresses")
     if any(bool(node.gpus) == cpu for node in config.workers) or (cpu and config.mode != "colocated"):
         raise ValueError("CPU requires colocated workers with gpus: []; CUDA requires assigned GPUs")
     if not profile.engine.track_trial:
@@ -88,7 +93,7 @@ def _build_plan(config: ClusterConfig, profile: RuntimeProfile, router_adapter) 
         argv = [profile.runtime.nano_xpu_bin, "_worker", node.model_path or profile.model_path,
                 "--served-model-name", profile.served_model_name,
                 "--role", node.role, "--instance-id", instance_id,
-                "--host", "0.0.0.0", "--advertise-ip", node.advertise_ip or node.ip,
+                "--host", "127.0.0.1" if local else "0.0.0.0", "--advertise-ip", node.advertise_ip or node.ip,
                 "--port", str(http_port), "--distributed-port", str(distributed_port),
                 "--tensor-parallel-size", str(max(1, len(node.gpus)))]
         for key, value in profile.engine.model_dump().items():

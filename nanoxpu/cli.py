@@ -102,7 +102,7 @@ def main(argv=None):
     doctor.add_argument("--graph", action="store_true")
     commands.add_parser("generate", help="Generate locally with the Nano-XPU engine")
     commands.add_parser("evolve", help="Stage, verify and activate repository versions")
-    commands.add_parser("serve", help="Start from -f cluster.yaml, or plan/status/logs/down")
+    commands.add_parser("serve", help="Start MODEL --device cpu or -f cluster.yaml, or plan/status/logs/down")
     inspect = commands.add_parser("inspect", help="Inspect implemented atom contracts")
     sub = inspect.add_subparsers(dest="inspect_command", required=True)
     sub.add_parser("atoms")

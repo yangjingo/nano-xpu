@@ -6,7 +6,8 @@ class RouterAdapter:
         self.topology = topology
 
     def argv(self, profile, workers):
-        return [profile.router.executable, "--host", "0.0.0.0", "--port", str(profile.router.port),
+        host = "127.0.0.1" if profile.ssh == "local" else "0.0.0.0"
+        return [profile.router.executable, "--host", host, "--port", str(profile.router.port),
                 "--policy", profile.router.policy, "--health-check-endpoint", "/ready", "--disable-retries",
                 "--request-timeout-secs", str(profile.timeouts.request_seconds),
                 "--worker-startup-timeout-secs", str(profile.timeouts.startup_seconds),
