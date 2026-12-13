@@ -355,6 +355,32 @@ nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output gqa-tri
 `track_trial: true`，在带凭据的 `GET /internal/atoms` 中读取 `runtime.trial`。
 
 
+<a id="cpu-feedback"></a>
+
+### CPU GQA 两轮反馈实验
+
+使用上方的 `MODEL`、线程设置和独立 HF 参考，在仓库根目录执行：
+
+```bash
+nano-xpu evolve campaign "$MODEL" --reference hf-reference.json --output feedback-trials \
+  --proposer tests/manual/cpu_feedback.py --rounds 2
+```
+
+只运行已经审查的本地脚本和源码，子进程不是安全沙箱。输出目录必须不存在。
+每轮从相同的内置基线启动引擎，先核对参考 token。脚本通过 stdin 接收
+`N/request.json`：版本 1、组件、基线、提案脚本和参考摘要、用例数、轮数预算、
+当前轮次和上一轮结果（首轮 `previous=null`）。脚本须在 60 秒内退出，
+stdout 只输出一个不超过 1 MiB 的 Python Provider 文件（入口 `build(deps)`）。
+仅支持 `cpu_gqa`，1 至 16 轮，不与 `--provider` 混用。该模式不按速度排名。
+
+每轮保存 `N/candidate.py`，在 `trials.json` 记录源码摘要、行数、耗时和结果。
+示例首轮注入 prefill 错误，必须看到 `rejected` 和 `baseline_verified=true`；
+第二轮脚本检查错误原因及恢复证明，才返回单页读取实现。检查
+`2/<identity>/cold.json` 中的候选身份、参考摘要和两条用例。首个通过独立冷验的
+候选写入 `selection.json` 后停止。已知拒绝或冷验不通过可继续；预算耗尽、
+脚本失败、基线漂移或无法证明恢复时非零退出，不生成选择记录。
+这只验证反馈和验收机制，不代表外部模型完成了自主代码生成，也不触发部署。
+
 ### UnitRuntime registry revision
 
 `UnitRuntime.snapshot()` and `UnitRuntime.plan_snapshot()` expose `registry_epoch`, a process-local monotonic revision for Unit registration and lifecycle changes. Mutators accept optional `expected_epoch` and reject stale writes. Separately, a Worker `Bindings.epoch` is the generation-scoped execution epoch: TP Prepare/Commit/Abort/Resume messages carry `base_epoch` and `target_epoch=base_epoch+1`; every rank checks the same base before apply and the target before acknowledging commit/resume. `ChangeJournal` persists both epochs and `query_decision(txid)` returns the durable decision/phase/identity/epoch tuple. This is coordinated within one engine generation, not a permanent counter across process restarts. Regression coverage lives in `tests/test_unit_runtime.py`, `tests/test_rank_change.py` and `tests/test_change_journal.py`.
