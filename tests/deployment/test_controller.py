@@ -70,6 +70,7 @@ class ControlFixture:
             record = self.records[spec.id]
             assert request.headers["authorization"] == "Bearer " + record["auth_token"]
             info = {"instance_id": spec.instance_id, "engine_generation": record["generation"],
+                    "drain_contract": "frontend.drain@1" if spec.role == "colocated" else None,
                     "cluster_id": self.plan.cluster_id, "role": spec.role, "model": self.plan.profile.served_model_name,
                     "tensor_parallel_size": 1,
                     "capabilities": {"fingerprints": FINGERPRINTS, "protocol_version": 1,

@@ -146,6 +146,14 @@ def test_missing_drain_proof_freezes_rollout_before_any_stop(tmp_path, monkeypat
         assert not any(call["action"] == "stop" for call in fixture.calls)
         assert all(entry["phase"] == "RUNNING" for entry in fixture.records.values())
         fixture.request = rpc
+        ledger = base.ledger.read()
+        original = ledger["roles"][0]["generation"]
+        ledger["roles"][0]["generation"] = "replacement"
+        base.ledger.write(ledger)
+        with pytest.raises(DeploymentError, match="recorded baseline"):
+            evolution.recover(controller_factory=lambda _: pytest.fail("must not stop"), verify=lambda *_: True)
+        ledger["roles"][0]["generation"] = original
+        base.ledger.write(ledger)
         restored = evolution.recover(controller_factory=lambda data: Controller.from_record(
             data, root=tmp_path, executor=fixture, http=base.http), verify=lambda *_: True)
         assert restored["ready"] and evolution.read()["decision"] == "abort"
@@ -153,5 +161,22 @@ def test_missing_drain_proof_freezes_rollout_before_any_stop(tmp_path, monkeypat
         assert {c["transaction"] for c in fixture.calls if c["action"] == "drain"} == {record["transaction_id"]}
         base.down()
     finally:
+        candidate.close()
+        base.close()
+
+
+def test_legacy_worker_refused_before_starting_drain(tmp_path, monkeypatch):
+    base, candidate, fixture = setup(tmp_path, monkeypatch)
+    try:
+        ledger = base.ledger.read()
+        ledger["roles"][0]["metadata"].pop("drain_contract")
+        base.ledger.write(ledger)
+        evolution = RepositoryEvolution(base)
+        with pytest.raises(DeploymentError, match="drain contract"):
+            evolution.rollout(candidate, None, None, verify=lambda *_: True, verify_base=lambda *_: True)
+        assert evolution.read() is None and base.status()["ready"]
+        assert not any(call["action"] in ("drain", "stop") for call in fixture.calls)
+    finally:
+        base.down()
         candidate.close()
         base.close()

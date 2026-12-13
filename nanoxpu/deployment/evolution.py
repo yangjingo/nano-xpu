@@ -76,12 +76,21 @@ class RepositoryEvolution:
             current = self.base.ledger.read()
             if not current or current["plan"]["config_hash"] != self.base.plan.config_hash or not self.base.status()["ready"]:
                 raise DeploymentError("evolution requires a healthy recorded base")
+            workers = {entry["spec"]["id"]: entry for entry in current["roles"]
+                       if entry["spec"]["role"] == "colocated"}
+            if (set(workers) != {worker.id for worker in self.base.plan.workers}
+                    or any((entry.get("metadata") or {}).get("drain_contract") != "frontend.drain@1"
+                           for entry in workers.values())):
+                raise DeploymentError("baseline workers lack the required drain contract")
+            if self.base.plan.profile.timeouts.drain_seconds > 3600:
+                raise DeploymentError("drain timeout exceeds worker contract")
             # Validate target sources on every node without requiring idle ports.
             # Failure here leaves the serving baseline untouched.
             candidate.preflight(source_only=True, expected_snapshot=evidence["snapshot"])
             record = {"transaction_id": uuid4().hex, "phase": "pending", "decision": None,
                       "base": plan_record(self.base), "target": plan_record(candidate),
                       "drain_outcomes": {}, "drained": False,
+                      "drain_owners": {key: [entry["owner"], entry["generation"]] for key, entry in workers.items()},
                       "snapshot": evidence["snapshot"], "revision": evidence["revision"]}
             self.write(record)
             self._drain(current, record)
@@ -123,7 +132,10 @@ class RepositoryEvolution:
             if current["plan"]["config_hash"] not in allowed:
                 raise DeploymentError("recorded deployment differs from recovery transaction")
             if record.get("drained") is False:
-                if self.base.plan.public_dict() != record["base"]["plan"]:
+                if (self.base.plan.public_dict() != record["base"]["plan"]
+                        or current["plan"] != record["base"]["plan"]
+                        or record["drain_owners"] != {e["spec"]["id"]: [e["owner"], e["generation"]]
+                                                       for e in current["roles"] if e["spec"]["role"] == "colocated"}):
                     raise DeploymentError("drain recovery requires the recorded baseline")
                 self._drain(current, record)
             actual = controller_factory(current)
