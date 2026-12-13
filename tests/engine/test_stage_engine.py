@@ -51,6 +51,16 @@ def headers():
     return {"Authorization": "Bearer test-token", "X-Request-Id": uuid.uuid4().hex}
 
 
+def test_stage_closes_nested_scheduler_after_lease_cleanup(tmp_path):
+    async def scenario():
+        async with pair(tmp_path) as state:
+            assert state.p.scheduler.atoms.ready and state.d.scheduler.atoms.ready
+        for stage in (state.p, state.d):
+            assert stage.scheduler.atoms.closed
+            assert stage.atoms.closed
+    asyncio.run(scenario())
+
+
 
 
 @pytest.mark.parametrize("length,budget", [(1, 1), (1, 3), (3, 3), (4, 1), (4, 3), (5, 3), (9, 3), (17, 5)])

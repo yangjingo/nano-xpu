@@ -92,7 +92,7 @@ class StageEngine:
                 eos=model.eos, kvcache_block_size=model.layout.block_size,
                 num_kvcache_blocks=model.num_blocks,
                 scheduler_policy=self.config.scheduler_policy))
-            return Bound(self.scheduler)
+            return Bound(self.scheduler, self.scheduler.close)
 
         def bind_quarantine(deps):
             self.quarantine_state = StageQuarantine(self._release, deps["stage.model@1"].cancel_and_fence,
