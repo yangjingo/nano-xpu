@@ -54,3 +54,28 @@ def test_unit_limits_and_durable_drain_receipts(tmp_path, monkeypatch):
                 await apply()
             assert service.ready and len(calls) == 1
     asyncio.run(scenario())
+
+
+def test_worker_drain_does_not_queue_plan_probe_behind_native_work(tmp_path, monkeypatch):
+    from nanoxpu.atom_catalog import cpu_execution_plan
+    from tests.helpers.http import client_for, payload
+    monkeypatch.setenv("NANO_XPU_STATE_DIR", str(tmp_path))
+
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            engine.release.clear()
+            engine.plan_worker_change = lambda *_: pytest.fail("no inspection while busy")
+            engine.apply_worker_atoms = lambda *_a, **_k: pytest.fail("must not execute")
+            request = asyncio.create_task(client.post("/v1/chat/completions", json=payload()))
+            assert await asyncio.to_thread(engine.started.wait, 2)
+            try:
+                with pytest.raises(RuntimeError, match="busy"):
+                    await asyncio.wait_for(service.apply_worker_atoms(
+                        cpu_execution_plan(), base_identity="old", verify=lambda _: True), timeout=1)
+                assert service.last_drain["units"] == ["worker:*"]
+                assert service.ready and not request.done()
+            finally:
+                engine.release.set()
+                assert (await request).status_code == 200
+    asyncio.run(scenario())

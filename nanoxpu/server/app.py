@@ -373,7 +373,10 @@ class EngineService:
                     plan = target if isinstance(target, Plan) else (
                         parse_manifest(target) if isinstance(target, dict) else None)
                     units = {"worker:*"}
-                    if plan and callable(getattr(self.engine, "plan_worker_change", None)):
+                    # A queued owner-thread probe can itself block behind the
+                    # request we must drain. Use all worker limits while busy.
+                    if (self.active is None and plan
+                            and callable(getattr(self.engine, "plan_worker_change", None))):
                         impact = await self.run(self.engine.plan_worker_change, plan, kwargs["base_identity"])
                         if impact["action"] == "restart_group":
                             raise ValueError("worker change requires restart")
