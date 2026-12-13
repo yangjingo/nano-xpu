@@ -100,6 +100,7 @@ class EngineService:
         self.engine_atoms = None
         self.capabilities = None
         self.maintenance_task = None
+        self.drain_task = None
         self.change_lock = asyncio.Lock()
         self.closing = False
         self.drain_ref = self.frontend_atoms.reference("frontend.drain@1")
@@ -170,8 +171,45 @@ class EngineService:
     async def start(self):
         await self.run(self.initialize)
         self.ready = True
+        from nanoxpu.deployment.state import OWNER_ENV
+        if self.config.role == "colocated" and self.config.cluster_id and os.environ.get(OWNER_ENV):
+            self.drain_task = asyncio.create_task(self._watch_drain(os.environ[OWNER_ENV]))
         if callable(getattr(self.engine, "tick", None)):
             self.maintenance_task = asyncio.create_task(self.maintain())
+
+    async def _watch_drain(self, owner):
+        from nanoxpu.deployment.state import durable_json, read_json, safe_name
+        directory = self.drain_ref.get().directory
+        try:
+            while not self.closing:
+                await asyncio.sleep(0.1)
+                command = read_json(directory / "command.json")
+                if command is None:
+                    continue
+                if command["owner"] != owner or command["generation"] != self.config.engine_generation:
+                    raise RuntimeError("stale drain owner")
+                async with self.change_lock:
+                    if self.closing or self.failed or not self.ready:
+                        return
+                    self.ready = False
+                    policy = DrainPolicy("wait", command["seconds"])
+                    try:
+                        report = await self.drain({"*"}, policy, safe_name(command["transaction"]))
+                    except asyncio.TimeoutError:
+                        # Keep ownership and admission closed. Publish a proof only
+                        # after the original producer independently finishes.
+                        if self.active is not None:
+                            await asyncio.shield(self.active)
+                        if self.failed or self.closing:
+                            return
+                        report = await self.drain({"*"}, policy, command["transaction"])
+                    if not self.failed and not self.closing:
+                        durable_json(directory / "ack.json", report)
+                    return
+        except Exception:
+            # Only explicit recovery may stop this generation. Never acknowledge a timeout.
+            self.ready = False
+            logger.error("Deployment drain unconfirmed; admission remains closed")
 
     def fail(self):
         if self.gate.fail():
@@ -412,6 +450,10 @@ class EngineService:
 
     async def _close(self):
         try:
+            if self.drain_task is not None:
+                self.drain_task.cancel()
+                await asyncio.gather(self.drain_task, return_exceptions=True)
+                self.drain_task = None
             if self.maintenance_task is not None:
                 self.maintenance_task.cancel()
                 try:

@@ -122,3 +122,36 @@ def test_source_attestation_failure_does_not_stop_serving_baseline(tmp_path, mon
         base.down()
         candidate.close()
         base.close()
+
+
+@pytest.mark.parametrize("fault", ["timeout", "generation", "transaction", "outcome", "instance"])
+def test_missing_drain_proof_freezes_rollout_before_any_stop(tmp_path, monkeypatch, fault):
+    base, candidate, fixture = setup(tmp_path, monkeypatch)
+    evolution = RepositoryEvolution(base)
+    rpc = fixture.request
+    def inject(ip, payload, timeout):
+        result = rpc(ip, payload, timeout)
+        if payload["action"] == "drain" and payload["role_id"] == base.plan.workers[-1].id:
+            if fault == "timeout":
+                raise TimeoutError("lost receipt")
+            result[fault] = "unconfirmed"
+        return result
+    fixture.request = inject
+    try:
+        with pytest.raises((TimeoutError, RuntimeError), match="receipt|drain proof"):
+            evolution.rollout(candidate, None, None, verify=lambda *_: True, verify_base=lambda *_: True)
+        record = evolution.read()
+        assert record["decision"] is None and record["drained"] is False
+        assert len(record["drain_outcomes"]) == len(base.plan.workers) - 1
+        assert not any(call["action"] == "stop" for call in fixture.calls)
+        assert all(entry["phase"] == "RUNNING" for entry in fixture.records.values())
+        fixture.request = rpc
+        restored = evolution.recover(controller_factory=lambda data: Controller.from_record(
+            data, root=tmp_path, executor=fixture, http=base.http), verify=lambda *_: True)
+        assert restored["ready"] and evolution.read()["decision"] == "abort"
+        assert evolution.read()["drained"] is True
+        assert {c["transaction"] for c in fixture.calls if c["action"] == "drain"} == {record["transaction_id"]}
+        base.down()
+    finally:
+        candidate.close()
+        base.close()

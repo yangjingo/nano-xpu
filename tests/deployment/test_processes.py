@@ -87,6 +87,14 @@ def test_controller_manages_real_cpu_worker_after_helpers_exit(tmp_path, example
         assert controller.up()["ready"]
         assert len(executor.starts) == 2
         assert "CPU TEST SERVER" in controller.logs("worker")["worker"]
+        entry = next(item for item in controller.ledger.read()["roles"] if item["spec"]["id"] == "worker")
+        receipt = controller.rpc(worker, "drain", owner=entry["owner"], generation=entry["generation"],
+                                 transaction="drain1", drain_seconds=2.0)
+        assert receipt["outcome"] == "empty" and receipt["transaction"] == "drain1"
+        assert probes.client.get(worker.url + "/ready").status_code == 503
+        assert probes.client.post(worker.url + "/v1/chat/completions", json=payload()).status_code == 503
+        assert controller.rpc(worker, "drain", owner=entry["owner"], generation=entry["generation"],
+                              transaction="drain1", drain_seconds=2.0) == receipt
         assert controller.down()["phase"] == "STOPPED"
         assert all(owned_process(record["worker"]) is None for record in executor.starts)
         assert read_json(controller.path)["phase"] == "STOPPED"

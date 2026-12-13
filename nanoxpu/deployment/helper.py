@@ -21,6 +21,7 @@ from nanoxpu.atom_catalog import node_plan
 from nanoxpu.atom_registry import bind_registered
 from nanoxpu.atoms import Bound
 from nanoxpu.deployment.node_snapshot import SnapshotTransfer, snapshot_rpc
+from nanoxpu.deployment.node_drain import drain_worker
 
 
 class ProcessSpec(StrictModel):
@@ -65,7 +66,8 @@ class ProcessSpec(StrictModel):
 
 
 class HelperRequest(StrictModel):
-    action: Literal["preflight", "start", "status", "logs", "stop", "snapshot"]
+    action: Literal["preflight", "start", "status", "logs", "stop", "snapshot", "drain"]
+    transaction: str | None = None
     name: str
     role_id: str
     spec: ProcessSpec | None = None
@@ -86,6 +88,11 @@ class HelperRequest(StrictModel):
 
     @model_validator(mode="after")
     def required_fields(self):
+        if self.action == "drain":
+            for name in (self.transaction, self.owner, self.generation):
+                safe_name(name)
+        elif self.transaction is not None:
+            raise ValueError("transaction requires drain action")
         if (self.action == "snapshot") != (self.snapshot_transfer is not None):
             raise ValueError("snapshot action requires its own payload")
         if self.action in ("start", "preflight") and (self.spec is None or self.spec.id != self.role_id):
@@ -314,10 +321,11 @@ def dispatch(request: HelperRequest, root=None):
         "node_status": lambda _: Bound(status),
         "node_start": lambda deps: Bound(lambda req, path: start(req, path, status_check=deps["node.status@1"])),
         "node_stop": lambda _: Bound(stop),
+        "node_drain": lambda deps: Bound(lambda req, path: drain_worker(req, path, status=deps["node.status@1"])),
         "node_logs": lambda _: Bound(logs),
         "node_snapshot": lambda _: Bound(snapshot_rpc),
         "node_agent": lambda deps: Bound(NodeAgent(deps["node.root@1"], {
-            name: deps[f"node.{name}@1"] for name in ("preflight", "status", "start", "stop", "logs", "snapshot")
+            name: deps[f"node.{name}@1"] for name in ("preflight", "status", "start", "stop", "logs", "snapshot", "drain")
         })),
     }).start()
     try:

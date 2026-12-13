@@ -67,7 +67,7 @@ class Controller:
         return cls(plan, root=root, **kwargs)
 
     def rpc(self, target, action, **data):
-        timeout = max(30, self.plan.profile.timeouts.drain_seconds * 2 + 20) if action == "stop" else 30
+        timeout = max(30, self.plan.profile.timeouts.drain_seconds * 2 + 20) if action in ("stop", "drain") else 30
         if action == "preflight":
             timeout = max(timeout, self.plan.profile.timeouts.startup_seconds)
         return self.executor.request(target.ip, {"action": action, "name": self.plan.name, "role_id": target.id, **data}, timeout=timeout)

@@ -41,6 +41,12 @@ class ControlFixture:
             if role_id == self.drop_reply:
                 raise OSError("reply was lost after process startup")
             return self.records[role_id]
+        if action == "drain":
+            record = self.records[role_id]
+            assert record["owner"] == payload["owner"] and record["generation"] == payload["generation"]
+            return {"contract": "frontend.drain@1", "transaction": payload["transaction"],
+                    "generation": record["generation"], "instance": record["spec"]["instance_id"],
+                    "mode": "wait", "units": ["*"], "outcome": "empty", "drain_id": "fixture"}
         if action == "stop":
             record = self.records.get(role_id)
             if record is None:

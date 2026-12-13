@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from nanoxpu.deployment.controller import Controller, DeploymentError
 from nanoxpu.deployment.state import durable_json, read_json
+from nanoxpu.deployment.node_drain import require_receipt
 from nanoxpu.repository_candidate import read_receipt
 
 
@@ -31,6 +32,21 @@ class RepositoryEvolution:
         if current and current["phase"] != "STOPPED" and not controller._down(current):
             raise DeploymentError("old role cleanup not proven; evolution frozen")
 
+    def _drain(self, current, record):
+        if self.base.plan.mode != "colocated":
+            raise DeploymentError("distributed drain requires colocated workers")
+        entries = {entry["spec"]["id"]: entry for entry in current["roles"]}
+        txid = record["transaction_id"]
+        for worker in self.base.plan.workers:
+            entry = entries[worker.id]
+            generation = entry["generation"]
+            receipt = self.base.rpc(worker, "drain", owner=entry["owner"], generation=generation,
+                                    transaction=txid, drain_seconds=float(self.base.plan.profile.timeouts.drain_seconds))
+            record["drain_outcomes"][worker.id] = require_receipt(receipt, worker.instance_id, generation, txid)
+            self.write(record)
+        record["drained"] = True
+        self.write(record)
+
     def _restore(self, controller, record, verify):
         def gate(infos):
             if verify(controller, infos) is not True:
@@ -46,6 +62,8 @@ class RepositoryEvolution:
             raise ValueError("candidate and baseline verifier required")
         if self.base.path != candidate.path or self.base.plan.mode != candidate.plan.mode:
             raise ValueError("evolution requires the same cluster ledger and topology mode")
+        if self.base.plan.mode != "colocated":
+            raise DeploymentError("P/D rollout requires separate device and lease fences")
         evidence = read_receipt(snapshot, receipt)
         if evidence.get("baseline_revision") != self.base.plan.profile.runtime.expected_nano_xpu_revision:
             raise ValueError("candidate receipt must include the recorded baseline regression")
@@ -63,8 +81,10 @@ class RepositoryEvolution:
             candidate.preflight(source_only=True, expected_snapshot=evidence["snapshot"])
             record = {"transaction_id": uuid4().hex, "phase": "pending", "decision": None,
                       "base": plan_record(self.base), "target": plan_record(candidate),
+                      "drain_outcomes": {}, "drained": False,
                       "snapshot": evidence["snapshot"], "revision": evidence["revision"]}
             self.write(record)
+            self._drain(current, record)
             self._stop(self.base)
             def gate(infos):
                 if verify(candidate, infos) is not True:
@@ -76,7 +96,8 @@ class RepositoryEvolution:
                 result = candidate._up_locked(before_router=gate, expected_snapshot=evidence["snapshot"])
                 record["phase"] = "resumed"
                 self.write(record)
-                return {**result, "transaction_id": record["transaction_id"], "decision": "commit"}
+                return {**result, "transaction_id": record["transaction_id"], "decision": "commit",
+                        "drain_outcomes": record["drain_outcomes"]}
             except BaseException:
                 # A failed persistence after a commit attempt is ambiguous.
                 if record["decision"] == "commit":
@@ -101,6 +122,10 @@ class RepositoryEvolution:
             allowed = {record["base"]["plan"]["config_hash"], record["target"]["plan"]["config_hash"]}
             if current["plan"]["config_hash"] not in allowed:
                 raise DeploymentError("recorded deployment differs from recovery transaction")
+            if record.get("drained") is False:
+                if self.base.plan.public_dict() != record["base"]["plan"]:
+                    raise DeploymentError("drain recovery requires the recorded baseline")
+                self._drain(current, record)
             actual = controller_factory(current)
             try:
                 self._stop(actual)

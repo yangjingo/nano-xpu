@@ -7,7 +7,7 @@ from nanoxpu.atom_manifest import read_unit
 UNIT_NAMES = ("admission_gate", "batch", "blocks", "collective", "controller", "cpu_collective", "cpu_dense_ops", "cpu_device", "cpu_gqa", "cpu_model_weights", "cpu_physical_kv", "cpu_pointwise", "cpu_sampler", "cuda_device", "cuda_gqa", "cuda_graph", "cuda_platform", "decode", "dense_ops", "deployment_ledger", "deployment_rpc", "engine_executor", "engine_service", "host_runner", "host_scheduler", "host_step", "host_tokenizer", "host_workers", "launch_planner", "local_ffn", "model_exec", "model_weights", "node_agent", "node_logs", "node_preflight", "node_root", "node_snapshot", "node_start", "node_status", "node_stop", "physical_kv", "pointwise", "prefill", "prefill_greedy", "readiness", "request_codec", "requests", "router_adapter", "sampler", "scheduler", "service_capabilities", "service_engine", "stage_lease", "stage_model", "stage_quarantine", "stage_scheduler", "stage_transport", "step", "step_graph", "topology", "topology_pd", "tp_channel", "warmup",)
 
 
-UNIT_NAMES += ("drain",)
+UNIT_NAMES += ("drain", "node_drain")
 
 
 def unit(name, **overrides):
@@ -165,6 +165,6 @@ def planning_plan(mode):
 def node_plan():
     root = unit("node_root")
     actions = tuple(unit("node_" + name)
-                    for name in ("preflight", "status", "start", "stop", "logs", "snapshot"))
+                    for name in ("preflight", "status", "start", "stop", "logs", "snapshot", "drain"))
     agent = unit("node_agent")
     return resolve((root, *actions, agent))
