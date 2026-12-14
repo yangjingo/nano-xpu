@@ -20,7 +20,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from nanoxpu import LLM, SamplingParams
 from nanoxpu.engine.rank_change import ChangeRejected
 from nanoxpu.utils.hashing import sha256_file
-from tests.helpers.process import free_port
+from tests.helpers.process import free_port, remove_temp_log
 from tests.integration.test_router import process, wait_http
 from tests.manual.cpu_drain import exercise_drain
 
@@ -335,6 +335,7 @@ def exercise_http(root, model, expected, tokenizer, router):
                "--max-num-batched-tokens", "128", "--max-num-seqs", "1", "--cpu-kv-blocks", "8"]
     with ExitStack() as stack, httpx.Client(timeout=60, trust_env=False) as client:
         log = root / "real-worker.log"
+        stack.callback(remove_temp_log, log)
         token = secrets.token_urlsafe(32)
         command.append("--track-trial")
         worker = stack.enter_context(process(command, log, env={**os.environ, "NANO_XPU_INTERNAL_TOKEN": token}))
@@ -354,6 +355,7 @@ def exercise_http(root, model, expected, tokenizer, router):
             command = [router, "--host", "127.0.0.1", "--port", str(router_port), "--policy", "round_robin",
                        "--health-check-endpoint", "/ready", "--disable-retries", "--worker-urls", worker_url]
             log = root / "real-router.log"
+            stack.callback(remove_temp_log, log)
             child = stack.enter_context(process(command, log))
             wait_http(url, child, log, "/health")
             for _ in range(100):

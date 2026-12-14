@@ -4,12 +4,26 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from tests.helpers import ROOT as ROOT
 
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def remove_temp_log(log):
+    """After process shutdown, tolerate a briefly inherited Windows log handle."""
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            log.unlink(missing_ok=True)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
 
 
 def helper(root, payload, check=True, cwd=None):
