@@ -86,7 +86,10 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         assert llm.scheduler.atom_plan.identity == sched_base
         assert llm.apply_scheduler_profile("greedy", base_identity=sched_base)["action"] == "empty_policy_rebind"
         assert llm.scheduler.block_manager is original_blocks
+        old_step = llm.host_step.get()
         assert llm.apply_host_atoms(selected_host, base_identity=host_default.identity, verify=lambda _: True)["action"] == "empty_apply"
+        with pytest.raises(RuntimeError, match="stale service reference: consumer"):
+            old_step.run()
         assert llm.scheduler is original_scheduler
         assert llm.apply_worker_atoms(selected, base_identity=selected.identity, verify=lambda _: True)["action"] == "empty_apply"
         stale = llm.prepare_change("host", host_default, base_identity=selected_host.identity,

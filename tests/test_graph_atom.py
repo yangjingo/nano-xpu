@@ -90,3 +90,23 @@ def test_capture_requires_explicit_value_and_address_contracts():
     with pytest.raises(TypeError, match="capture_value"):
         runtime.capture_guard("cuda_graph")
     runtime.close()
+
+
+def test_old_capture_never_touches_disposed_provider_even_with_identical_value():
+    from nanoxpu.atoms import Atom, Bindings, Bound
+    op = Atom("operation", "logic", "first", ("op@1",))
+    graph = Atom("graph", "artifact", "graph", ("graph@1",), ("op@1",),
+                 owner="worker", by_value=("op@1",))
+    old = SimpleNamespace(capture_value=lambda: 1)
+    def close():
+        old.capture_value = lambda: pytest.fail("read disposed provider")
+    b = Bindings(resolve((op, graph)), {"operation": lambda _: Bound(old, close),
+                                        "graph": lambda _: Bound(object())}).start()
+    guard = b.capture_guard("graph")
+    b.apply(resolve((replace(op, impl="second"), graph)), base_identity=b.plan.identity,
+            replacements={"operation": lambda _: Bound(SimpleNamespace(capture_value=lambda: 1))},
+            quiesce=lambda: True, verify=lambda _: True)
+    with pytest.raises(RuntimeError, match="stale artifact"):
+        guard()
+    b.capture_guard("graph")()
+    b.close()

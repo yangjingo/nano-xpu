@@ -171,7 +171,8 @@ class LLMEngine:
             "host_runner": bind_runner,
             "host_tokenizer": bind_tokenizer,
             "host_scheduler": bind_scheduler,
-            "host_step": lambda deps: Bound(HostStep(deps["host.scheduler@1"], deps["host.runner@1"])),
+            "host_step": lambda deps: Bound(HostStep(deps.context.reference("host.scheduler@1"),
+                                                     deps.context.reference("host.runner@1"))),
         }
         selected_host = host_manifest if isinstance(host_manifest, Plan) else (
             parse_manifest(host_manifest) if host_manifest is not None else None)

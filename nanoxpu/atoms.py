@@ -195,6 +195,7 @@ class ServiceRef:
     provider_id: str
     instance_id: str
     consumer_instance: str | None = None
+    consumer_id: str | None = None
 
     def get(self):
         runtime = self.runtime
@@ -202,8 +203,12 @@ class ServiceRef:
         if (runtime._instances.get(self.provider_id) != self.instance_id
                 or self.provider_id not in runtime._active):
             raise RuntimeError(f"stale service reference: {self.contract}")
-        if self.consumer_instance is not None and runtime._constructing == self.consumer_instance:
-            return runtime._values[self.contract]
+        if self.consumer_instance is not None:
+            if runtime._instances.get(self.consumer_id) != self.consumer_instance:
+                raise RuntimeError(f"stale service reference: consumer {self.consumer_id}")
+            if runtime._constructing == self.consumer_instance or (
+                    runtime._verifying and self.consumer_id in runtime._active):
+                return runtime._values[self.contract]
         return runtime.get(self.contract)
 
     def __call__(self, *args, **kwargs):
@@ -242,6 +247,7 @@ class Bindings:
         self._values = {}
         self._contexts = {}
         self._constructing = None
+        self._verifying = False
         from nanoxpu.context import RuntimeFlags, ResourceLeases
         self.config_store = config_store
         self.flags = flags if flags is not None else RuntimeFlags()
@@ -282,7 +288,7 @@ class Bindings:
         effects = EffectScope()
         context = UnitContext(atom.id, instance_id, deps_values, config_store=self.config_store,
                               flags=self.flags, resources=self.resources, effects=effects,
-                              reference_factory=lambda c: ServiceRef(self, c, providers[c], instances[c], instance_id))
+                              reference_factory=lambda c: ServiceRef(self, c, providers[c], instances[c], instance_id, atom.id))
         self._contexts[atom.id] = context
         # Own the effect scope before executing factory code. If construction
         # raises after registering callbacks/leases, close() still sees them.
@@ -389,8 +395,12 @@ class Bindings:
                 for atom in target.atoms:
                     if atom.id in affected:
                         self._load(atom)
-                if verify(MappingProxyType(dict(self._values))) is not True:
-                    raise ValueError("candidate atom verification failed")
+                self._verifying = True
+                try:
+                    if verify(MappingProxyType(dict(self._values))) is not True:
+                        raise ValueError("candidate atom verification failed")
+                finally:
+                    self._verifying = False
                 before_commit()
             except BaseException:
                 # Do not reinstall the old graph unless all candidate users are fenced.
@@ -427,7 +437,7 @@ class Bindings:
         self._check_owner()
         atom = next(a for a in self.plan.atoms if a.id == atom_id)
         providers = {c: a.id for a in self.plan.atoms for c in a.provides}
-        address_ids = tuple(providers[c] for c in atom.by_address)
+        captured_ids = (atom.id, *(providers[c] for c in atom.by_address + atom.by_value))
         address_values = tuple(self._values[c] for c in atom.by_address)
         value_values = tuple(self._values[c] for c in atom.by_value)
 
@@ -444,13 +454,14 @@ class Bindings:
             return capture()
 
         def signature():
-            return (tuple(self._instances.get(i) for i in address_ids),
+            return (tuple(self._instances.get(i) for i in captured_ids),
                     tuple(storage_token(value) for value in address_values),
                     tuple(value_token(value) for value in value_values))
 
         captured = signature()
         def check():
-            if signature() != captured:
+            self._check_owner()
+            if captured[0] != tuple(self._instances.get(i) for i in captured_ids) or signature() != captured:
                 raise RuntimeError("stale artifact capture; rebuild before replay")
         return check
 
