@@ -2,7 +2,7 @@
 
 > **面向 Agent 自主开发、持续修改、独立验证与架构演进的轻量级推理运行时。**
 
-项目首要设计目标是 Agent 友好、持续迭代与易用性。第一方核心生产代码不超过 12,000 行是硬约束；第五阶段 9788856 静态 CI 按该口径核验为 6,607 行。PD、EPD、AFD、跨代际和跨厂商硬件是验证场景。完整提案见 [RFC-0003](rfcs/0003-agent-native-evolution.md)。
+项目首要设计目标是 Agent 友好、持续迭代与易用性。第一方核心生产代码不超过 12,000 行是硬约束；[合入提交 `d6bf643`](testing.md#cpu-p0-results) 按该口径核验为 11,056 行。PD、EPD、AFD、跨代际和跨厂商硬件是验证场景。完整提案见 [RFC-0003](rfcs/0003-agent-native-evolution.md)。
 
 | 优先级 | 设计方向 | 验收依据 |
 | --- | --- | --- |
@@ -18,7 +18,7 @@
 R5 在一个调度域内按代次和执行步核对 Scheduler、Host 和 Rank。Host、Scheduler、Worker
 共用准备、取消和执行入口。合部部署在停机前及恢复时核验排空回执。Agent 可用
 `nano-xpu inspect contracts` 区分共享源码变化与单个可信 Provider 替换。
-16 个作用域、65 份声明、127 个位置的契约测试见 [CPU P0 验收](testing.md#cpu-p0)。
+16 个作用域、65 份声明、127 个位置的契约测试见 [CPU P0 验收](testing.md#cpu-p0)。合入结果见 [Qwen3-0.6B CPU 复验](testing.md#cpu-p0-results)。
 真实多机 SSH 故障恢复、NCCL、GPU/NPU、P/D 仍需单独验证。
 
 真实 CPU 路径覆盖运行中替换 GQA、回滚、保留模型与 KV、按试验身份归档及独立冷启动数值验证。CPU CI 比较两种调度策略和两个并发上限，并在固定配置下比较内置 GQA 与两个不同的页读取实现，保留逐轮时间和独立冷验收据。详见 [RFC-0003 §4.15](rfcs/0003-agent-native-evolution.md#415-第九阶段运行身份冷验证和设备变更)。
@@ -31,11 +31,11 @@ R5 在一个调度域内按代次和执行步核对 Scheduler、Host 和 Rank。
 
 | 顺序与依赖 | 负责组件和交付 | 验收条件 |
 | --- | --- | --- |
-| R6.1，依赖 R5 | Campaign 核对独立冷验收据（本次） | 只接受新进程的成功收据；身份、参考摘要、用例数任一不符都不得入选 |
-| R6.2，依赖 6.1 | Campaign 向受信提案脚本反馈上轮结果（本次） | 固定轮数上限；错误候选被拒，原计划、epoch、试验身份和 token 全部恢复才继续；预算耗尽不生成选择记录 |
-| R6.3，依赖 6.2 | Linux CI 运行[两轮真实模型实验](testing.md#cpu-feedback)（本次） | 首轮故障注入，次轮依赖拒绝原因和回滚证明；修正后独立重建，短、长、批量和重复前缀逐 token 一致 |
-| R6.4，依赖 6.3 | 外部编码 Agent 对照实验（待做） | 先确定允许使用的 Agent、模型版本、令牌与时间上限；同一任务比较无反馈与带反馈组，另留不参与提案的测试集，记录每轮 token、文件、行数、时间、独立通过率和失败原因 |
-| R6.5，依赖 6.4 | 扩展到其他逻辑组件（待做） | 每个组件先声明状态所有者、可替换条件和独立参考，再验证错误注入、回滚与重启；框架和 native 变更仍需冷重启 |
+| R6.1，依赖 R5 | Campaign 核对独立冷验收据 | 只接受新进程的成功收据；身份、参考摘要、用例数任一不符都不得入选 |
+| R6.2，依赖 6.1 | Campaign 向受信提案脚本反馈上轮结果 | 固定轮数上限；错误候选被拒，原计划、epoch、试验身份和 token 全部恢复才继续；预算耗尽不生成选择记录 |
+| R6.3，依赖 6.2 | Linux CI 运行[两轮真实模型实验](testing.md#cpu-feedback) | 首轮故障注入，次轮依赖拒绝原因和回滚证明；修正后独立重建，短、长、批量和重复前缀逐 token 一致 |
+| R6.4，依赖 6.3 | [外部编码 Agent 对照实验 #15](https://github.com/yangjingo/nano-xpu/issues/15)（未验收） | 先确定允许使用的 Agent、模型版本、令牌与时间上限；同一任务比较无反馈与带反馈组，另留不参与提案的测试集，记录每轮 token、文件、行数、时间、独立通过率和失败原因 |
+| R6.5，依赖 6.4 | [扩展到其他逻辑组件 #16](https://github.com/yangjingo/nano-xpu/issues/16)（未验收） | 每个组件先声明状态所有者、可替换条件和独立参考，再验证错误注入、回滚与重启；框架和 native 变更仍需冷重启 |
 
 设备路径独立运行单卡 eager、单卡 Graph、双卡 eager 和双卡 Graph，保存 HF 对照、Apply/rollback 日志及设备元数据，最后用公开部署入口复验。真实多机恢复、GPU/NPU P/D 和完整 A0 继续单独验收。[CUDA 测试矩阵](testing.md#cuda-rsi-验收顺序)
 
@@ -66,15 +66,15 @@ CUDA/NPU、实际多 rank TP 和设备 P/D 仍有独立验收门槛。
 
 ### 当前优先交付：Server 拉起 Qwen P/D 合部服务
 
-先完成本地 CPU 服务链路验证，再通过 `nano-xpu serve -f cluster.yaml` 验收 CUDA 上的 Qwen3 P/D 合部、TP 多卡切分和 chunked prefill，随后推进多实例、Ascend 合部与 P/D 分离。具体 Issue 草案、接口、示例脚本和验收见 [RFC-0001：通过 nano-xpu serve 启动 Qwen P/D 合部服务](rfcs/0001-serve-qwen-colocated.md)。
+[本地 CPU 服务链路已验证](testing.md#cpu-p0-results)。下一步通过 `nano-xpu serve -f cluster.yaml` 验收 CUDA 上的 Qwen3 P/D 合部、TP 多卡切分和 chunked prefill，随后推进多实例、Ascend 合部与 P/D 分离。具体 Issue 草案、接口、示例脚本和验收见 [RFC-0001：通过 nano-xpu serve 启动 Qwen P/D 合部服务](rfcs/0001-serve-qwen-colocated.md)。
 
-该 RFC 方案状态仍为**草案；S0 服务层已有历史 43 项 CPU 测试，真实 Qwen/CUDA/TP 待设备验收**。当前分支继续扩充了进程清理与 Scheduler 回归，最新结果见 [CPU 验证报告](testing.md)。首版“混合部署”指 Prefill/Decode 合部执行；不代表 GPU/NPU 异构协同已经可用。RFC 的 S0–S5 为服务化交付顺序，本文件 Phase 0–5 为异构运行时演进，两者分别验收；S1 的设备门槛不能由 S0 或 CPU 部署测试替代。
+该 RFC 仍为草案。首版“混合部署”指 Prefill/Decode 合部执行；不代表 GPU/NPU 异构协同已经可用。RFC 的 S0–S5 为服务化交付顺序，本文件 Phase 0–5 为异构运行时演进，两者分别验收；S1 的设备门槛不能由 S0 或 CPU 部署测试替代。
 
 ---
 
 ### 第二个任务：统一 CLI、vllm-router 与 P/D 部署
 
-[RFC-0002](rfcs/0002-router-oneclick-pd.md) 定义将单 worker 服务和部署管理统一到配置驱动的 `nano-xpu serve`，按角色 IP/卡号一键拉起合部或分离集群；两种模式（包括单 worker 合部）都必须接入 router。RFC 已拆出 T2-01～T2-19 的依赖、代码落点与验收 Gate。当前 `feat/rfc-cpu-deployment` 工作区基于 `2d61a9c8aa6eaf7eb6a928b1331f67418b5bd79b`，已部分实现配置、进程编排、角色 HTTP、descriptor/lease 和 CPU 阶段控制，尚未提交发布。18 项真实 router/SSH Linux 集成仅完成收集，生产 NIXL/P/D 后端未实现；设备交付仍需真实 router 合部 → NIXL spike → 阶段后端 → 同机/跨机验收，不能把 CPU 结果写成真实 P/D 可用。
+[RFC-0002](rfcs/0002-router-oneclick-pd.md) 定义将单 worker 服务和部署管理统一到配置驱动的 `nano-xpu serve`，按角色 IP/卡号一键拉起合部或分离集群；两种模式（包括单 worker 合部）都必须接入 router。RFC 已拆出 T2-01～T2-19 的依赖、代码落点与验收 Gate。[Linux 合入验收](testing.md#cpu-p0-results)通过了 19 项集成测试及 2 项真实模型部署测试。P/D 的 CPU 数组复制不代表 NIXL 传输；同机与跨机设备验收仍需单独完成。
 
 本文件第 4～9 节描述长期异构目标，不代表当前接口或已交付能力。近期同型号 CUDA 的实现合同以 RFC-0002 为准：TP=1、NIXL pull、D 重算最后一枚 prompt token；不交接 P 的随机采样状态。下文跨厂商 Host Staging、采样状态和扩展布局属于后续设计，不能直接套到当前 descriptor，也不改变 Ascend/跨厂商能力的设备 Gate。
 
