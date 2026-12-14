@@ -1,6 +1,6 @@
 import atexit
 import pickle
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from time import perf_counter
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
@@ -14,14 +14,24 @@ from nanoxpu.engine.model_runner import ModelRunner
 from nanoxpu.engine.process_lifecycle import WorkerProcesses
 from nanoxpu.engine.host_step import HostStep
 from nanoxpu.execution_epoch import StepEpoch
-from nanoxpu.atoms import Bound
+from nanoxpu.atoms import Bound, Plan, change_plan
 from nanoxpu.atom_registry import bind_registered, select_factories
-from nanoxpu.atom_catalog import host_plan, worker_execution_plan
+from nanoxpu.atom_catalog import host_plan, scheduler_profile_plan, worker_execution_plan
 from nanoxpu.atom_manifest import parse_manifest
-from nanoxpu.atoms import Plan
 from nanoxpu.change_journal import ChangeJournal, process_stamp, require_stopped
 from nanoxpu.source_snapshot import restore_snapshots, add_snapshots
 from nanoxpu.deployment.state import state_root
+
+
+@dataclass(frozen=True)
+class PreparedChange:
+    scope: str
+    target: Plan | str
+    base_identity: str
+    epoch: int
+    step: StepEpoch
+    config_epoch: int
+    affected: tuple[str, ...]
 
 
 class LLMEngine:
@@ -201,7 +211,7 @@ class LLMEngine:
         self._applying = False
         self._in_step = False
         self._execution_failed = False
-        self._config_epoch = self.scheduler.context_store.epoch
+        self._prepared = None
         self._scheduler_profile = getattr(config, "scheduler_policy", "fcfs")
         atexit.register(self.exit)
 
@@ -211,6 +221,7 @@ class LLMEngine:
         if self._applying or self._in_step:
             raise RuntimeError("host is executing a step or change")
         self._closed = True
+        self._prepared = None
         atexit.unregister(self.exit)
         try:
             self.host_atoms.close()
@@ -269,32 +280,90 @@ class LLMEngine:
         self._require_serving()
         return self.model_runner.stage_source(atom_id, path, entry=entry)
 
-    def apply_worker_atoms(self, target, *, base_identity, verify, base_epoch=None, base_trial=None):
-        """Trusted local control entry; no HTTP code upload or arbitrary import."""
+    def _change_fence(self):
+        snap = self.inspect_atoms()
+        return tuple((scope["instance_id"], scope["epoch"], scope["plan_identity"],
+                      tuple(a["instance_id"] for a in scope["atoms"]))
+                     for scope in (snap["host"], snap["scheduler"], *snap["workers"]))
+
+    def prepare_change(self, scope, target, *, base_identity, verify=None, base_epoch=None, base_trial=None):
+        """Inspect one trusted change without unloading Units or opening a rank transaction."""
         self._require_serving()
+        if self._prepared is not None:
+            raise RuntimeError("another change is already prepared")
         if not self._empty_for_change():
-            raise RuntimeError("worker change requires empty healthy host")
-        if not isinstance(target, Plan):
+            raise RuntimeError(f"{scope} change requires empty healthy host")
+        if scope not in ("host", "scheduler", "worker"):
+            raise ValueError("unknown change scope")
+        if scope != "scheduler" and not callable(verify):
+            raise TypeError("independent candidate verifier required")
+        if scope == "scheduler" and verify is not None:
+            raise ValueError("scheduler profiles use the built-in verifier")
+        if scope != "scheduler" and not isinstance(target, Plan):
             target = parse_manifest(target)
-        epoch = self.model_runner.platform_atoms.epoch
-        if base_epoch is None:
-            base_epoch = epoch
-        if type(base_epoch) is not int or base_epoch != epoch:
-            raise ValueError("stale worker epoch")
-        impact = self.model_runner.plan_change(target, base_identity)
-        if impact.get("action") == "restart_group":
-            raise ValueError("use prepare_worker_restart for this change")
+        runtime = {"host": self.host_atoms, "scheduler": self.scheduler.atoms,
+                   "worker": self.model_runner.platform_atoms}[scope]
+        if base_epoch is not None and (type(base_epoch) is not int or base_epoch != runtime.epoch):
+            raise ValueError(f"stale {scope} epoch")
+        if base_identity != runtime.plan.identity:
+            raise ValueError(f"stale {scope} plan identity")
+        if scope == "worker":
+            impact = self.model_runner.plan_change(target, base_identity)
+            if impact.get("action") == "restart_group":
+                raise ValueError("use prepare_worker_restart for this change")
+        elif scope == "host":
+            select_factories(self.host_default_plan, self.host_factories,
+                             selected=target, alternatives=self.host_providers)
+            impact = change_plan(runtime.plan, target)
+            if set(impact["affected_atoms"]) - {"host_step"}:
+                raise ValueError("host ownership or scheduler changes require their own lifecycle transaction")
+        else:
+            impact = change_plan(runtime.plan, scheduler_profile_plan(target))
+        if base_trial is not None and self.trial_record()["identity"] != base_trial:
+            raise ValueError("stale trial identity")
+        ticket = PreparedChange(scope, target, base_identity, runtime.epoch, self.scheduler.step_epoch,
+                                self.scheduler.context_store.epoch, tuple(impact["affected_atoms"]))
+        self._prepared = ticket, self._change_fence(), verify, base_trial
+        return ticket
+
+    def _take_change(self, ticket):
+        self._require_serving()
+        if self._prepared is None or self._prepared[0] is not ticket:
+            raise ValueError("stale or foreign change preparation")
+        _, fence, verify, base_trial = self._prepared
+        self._prepared = None
+        return fence, verify, base_trial
+
+    def abort_change(self, ticket):
+        self._take_change(ticket)
+
+    def execute_change(self, ticket):
+        fence, verify, base_trial = self._take_change(ticket)
+        if (not self._empty_for_change() or ticket.step != self.scheduler.step_epoch
+                or ticket.config_epoch != self.scheduler.context_store.epoch or fence != self._change_fence()):
+            raise RuntimeError("stale change safe point; prepare again")
+        if base_trial is not None and self.trial_record()["identity"] != base_trial:
+            raise ValueError("stale trial identity")
+        if ticket.scope == "scheduler":
+            return self._commit_config("scheduler_policy", ticket.target, ticket.config_epoch)
+        if not ticket.affected:
+            return change_plan(ticket.target, ticket.target)
+        if ticket.scope == "host":
+            return self._execute_host(ticket.target, ticket.base_identity, verify)
+        return self._execute_worker(ticket.target, ticket.base_identity, verify, ticket.epoch)
+
+    def apply_worker_atoms(self, target, *, base_identity, verify, base_epoch=None, base_trial=None):
+        return self.execute_change(self.prepare_change("worker", target, base_identity=base_identity,
+                                   verify=verify, base_epoch=base_epoch, base_trial=base_trial))
+
+    def _execute_worker(self, target, base_identity, verify, base_epoch):
         options = {}
-        if self._trial_inputs is not None or base_trial is not None:
+        if self._trial_inputs is not None:
             from nanoxpu.trial import digest
             record = self.trial_record()
-            if base_trial is not None and record["identity"] != base_trial:
-                raise ValueError("stale trial identity")
             candidate = {**record["inputs"], "worker": target.public_dict(),
                          "kernel_locks": self.model_runner.plan_kernel_locks(target)}
             options["trials"] = {"base": record["identity"], "target": digest(candidate)}
-        if not impact["affected_atoms"]:
-            return impact
         self._applying = True
         try:
             # The new numerical implementation may differ; never reuse old
@@ -340,22 +409,12 @@ class LLMEngine:
 
     def apply_host_atoms(self, target, *, base_identity, verify):
         """Apply registered host orchestration logic while preserving owned resources."""
-        self._require_serving()
-        if not self._empty_for_change():
-            raise RuntimeError("host change requires empty healthy host")
-        if not isinstance(target, Plan):
-            target = parse_manifest(target)
-        if base_identity != self.host_atoms.plan.identity:
-            raise ValueError("stale atom plan identity")
-        from nanoxpu.atoms import change_plan
+        return self.execute_change(self.prepare_change("host", target, base_identity=base_identity, verify=verify))
+
+    def _execute_host(self, target, base_identity, verify):
         target, factories = select_factories(self.host_default_plan, self.host_factories,
                                             selected=target, alternatives=self.host_providers)
         impact = change_plan(self.host_atoms.plan, target)
-        if set(impact["affected_atoms"]) - {"host_step"}:
-            raise ValueError("host ownership or scheduler changes require their own lifecycle transaction")
-        if not impact["affected_atoms"]:
-            return impact
-        self.inspect_atoms()
         self._applying = True
         try:
             self.scheduler.block_manager.invalidate_idle_prefixes()
@@ -390,7 +449,12 @@ class LLMEngine:
             raise ValueError("unknown runtime config key")
         if decl.binding == "startup":
             raise ValueError(f"{key} requires starting a verified replacement worker")
-        self._commit_config(key, value, base_epoch)
+        if key == "scheduler_policy":
+            if type(base_epoch) is not int or base_epoch != store.epoch:
+                raise ValueError("stale config epoch")
+            self.apply_scheduler_profile(value, base_identity=self.scheduler.atom_plan.identity)
+        else:
+            self._commit_config(key, value, base_epoch)
         return self.inspect_config()
 
     def _commit_config(self, key, value, base_epoch):
@@ -406,24 +470,18 @@ class LLMEngine:
                 report = self._apply_scheduler_profile(value, base_identity=self.scheduler.atom_plan.identity)
                 return lambda: self._apply_scheduler_profile(
                     old_value, base_identity=self.scheduler.atom_plan.identity)
-        commit = store.commit(candidate, apply=apply)
-        self._config_epoch = commit.epoch
+        store.commit(candidate, apply=apply)
         self._scheduler_profile = store.values["scheduler_policy"]
         return report
 
     def apply_scheduler_profile(self, profile, *, base_identity):
-        if base_identity != self.scheduler.atom_plan.identity:
-            raise ValueError("stale policy plan identity")
-        self._require_serving()
-        return self._commit_config("scheduler_policy", profile, self._config_epoch)
+        return self.execute_change(self.prepare_change("scheduler", profile, base_identity=base_identity))
 
     def _apply_scheduler_profile(self, profile, *, base_identity):
         """Rebind a declared scheduler plan; ConfigStore owns the outer epoch."""
         self._require_serving()
         if not self._empty_for_change():
             raise RuntimeError("scheduler change requires empty healthy host")
-        self.inspect_atoms()
-        from nanoxpu.atom_catalog import scheduler_profile_plan
         from nanoxpu.engine.policy import FCFSPrefill, GreedyPrefill, PrefillSnapshot, checked_admission
         target = scheduler_profile_plan(profile)
         atom = next(a for a in target.atoms if "sched.prefill@1" in a.provides)

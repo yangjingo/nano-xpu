@@ -185,7 +185,14 @@ def exercise_runtime(root, model, short, long, outputs):
 
         at = perf_counter()
         original_trial = llm.trial_record()["identity"]
-        result = llm.apply_worker_atoms(target, base_identity=base, base_epoch=0, base_trial=original_trial, verify=verify)
+        def prepare():
+            return llm.prepare_change("worker", target, base_identity=base, base_epoch=0,
+                                      base_trial=original_trial, verify=verify)
+        ticket = prepare()
+        assert "cpu_gqa" in ticket.affected and ticket.step == runner.step_epoch
+        llm.abort_change(ticket)
+        assert runtime.plan.identity == base and runner.change_journal.read() is None
+        result = llm.execute_change(prepare())
         record = llm.trial_record()
         assert not record["inputs"]["kernel_locks"], "staged source must not claim the built-in GQA lock"
         candidate_trial = record["identity"]

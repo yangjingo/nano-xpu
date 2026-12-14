@@ -18,7 +18,7 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             assert options["providers"][0].atom == alternate
             config.num_kvcache_blocks = 16
             calls.append(("start", rank))
-            self.platform_atoms = SimpleNamespace(ready=True, epoch=0)
+            self.platform_atoms = SimpleNamespace(ready=True, epoch=0, plan=selected)
             self.step_epoch = StepEpoch(config.engine_generation, 0)
 
         def call(self, name, *args):
@@ -38,7 +38,8 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             return {"action": "empty_apply"}
 
         def inspect_group(self):
-            return [{"rank": 0, "generation": self.step_epoch.generation, "completed_steps": self.step_epoch.number}]
+            return [{"rank": 0, "generation": self.step_epoch.generation, "completed_steps": self.step_epoch.number,
+                     "instance_id": "worker", "epoch": 0, "plan_identity": selected.identity, "atoms": []}]
 
     tokenizer = SimpleNamespace(eos_token_id=-1, encode=lambda prompt: [1, 2],
                                 decode=lambda ids: str(ids))
@@ -74,14 +75,30 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         original_scheduler = llm.scheduler
         original_blocks = llm.scheduler.block_manager
         sched_base = llm.scheduler.atom_plan.identity
+        import pytest
+        pending = llm.prepare_change("scheduler", "greedy", base_identity=sched_base)
+        assert pending.scope == "scheduler" and "prefill" in pending.affected and pending.step.number == 0
+        with pytest.raises(RuntimeError, match="already prepared"):
+            llm.prepare_change("scheduler", "greedy", base_identity=sched_base)
+        llm.abort_change(pending)
+        with pytest.raises(ValueError, match="stale or foreign"):
+            llm.execute_change(pending)
+        assert llm.scheduler.atom_plan.identity == sched_base
         assert llm.apply_scheduler_profile("greedy", base_identity=sched_base)["action"] == "empty_policy_rebind"
         assert llm.scheduler.block_manager is original_blocks
         assert llm.apply_host_atoms(selected_host, base_identity=host_default.identity, verify=lambda _: True)["action"] == "empty_apply"
         assert llm.scheduler is original_scheduler
         assert llm.apply_worker_atoms(selected, base_identity=selected.identity, verify=lambda _: True)["action"] == "empty_apply"
-        llm.add_request("test", SamplingParams(max_tokens=1))
-        import pytest
+        stale = llm.prepare_change("host", host_default, base_identity=selected_host.identity,
+                                   verify=lambda _: pytest.fail("stale candidate executed"))
         config = llm.apply_config("max_num_seqs", 1, base_epoch=1)
+        with pytest.raises(RuntimeError, match="stale change safe point"):
+            llm.execute_change(stale)
+        stale = llm.prepare_change("worker", selected, base_identity=selected.identity,
+                                   verify=lambda _: pytest.fail("stale candidate executed"))
+        llm.add_request("test", SamplingParams(max_tokens=1))
+        # Live hooks are also allowed between request admission and execution.
+        assert llm.apply_config("max_num_seqs", 1, base_epoch=2) == config
         assert config["epoch"] == 2 and llm.scheduler.max_num_seqs == 1
         with pytest.raises(ValueError, match="stale config epoch"):
             llm.apply_config("max_num_seqs", 2, base_epoch=1)
@@ -90,19 +107,27 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             with pytest.raises(ValueError, match="replacement worker"):
                 llm.apply_config(key, 1, base_epoch=2)
         assert llm.inspect_config() == config
-        with pytest.raises(RuntimeError, match="empty healthy host"):
+        with pytest.raises(RuntimeError, match="already prepared"):
             llm.apply_worker_atoms(selected, base_identity=selected.identity, verify=lambda _: True)
         outputs, count = llm.step()
         assert count == 2 and outputs[0][1] == [42]
         assert llm.is_finished()
-        assert llm.inspect_atoms()["scheduler"]["completed_steps"] == 1
+        with pytest.raises(RuntimeError, match="stale change safe point"):
+            llm.execute_change(stale)
+        llm.add_request("another", SamplingParams(max_tokens=1))
+        assert llm.apply_config("max_num_seqs", 2, base_epoch=2)["epoch"] == 3
+        assert llm.scheduler.max_num_seqs == 2
+        with pytest.raises(RuntimeError, match="empty healthy host"):
+            llm.apply_worker_atoms(selected, base_identity=selected.identity, verify=lambda _: True)
+        assert llm.step()[0][0][1] == [42]
+        assert llm.inspect_atoms()["scheduler"]["completed_steps"] == 2
         llm.model_runner.step_epoch = llm.model_runner.step_epoch.next()
         with pytest.raises(RuntimeError, match="step epoch mismatch"):
             llm.apply_scheduler_profile("fcfs", base_identity=llm.scheduler.atom_plan.identity)
         assert not llm.apply_healthy()
     finally:
         llm.exit()
-    assert calls == [("start", 0), "apply", "run", "exit"]
+    assert calls == [("start", 0), "apply", "run", "run", "exit"]
     assert llm.host_atoms.closed and not llm.workers.processes
 
 
