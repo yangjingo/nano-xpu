@@ -155,7 +155,9 @@ def exercise_runtime(root, model, short, long, outputs):
               max_num_seqs=2, cpu_kv_blocks=8, track_trial=True)
     runtime, scheduler = llm.model_runner.platform_atoms, llm.scheduler.atoms
     try:
-        assert llm.model_runner.runtime_snapshot()["kernel_locks"]["gqa"]
+        locks = llm.model_runner.runtime_snapshot()["kernel_locks"]
+        assert set(locks) == {"gqa", "collective", "local_ffn", "dense_ops", "pointwise", "sampler"}
+        assert len(set(locks.values())) == 6 and all(len(v) == 64 for v in locks.values())
         def ownership():
             return {r["id"]: (r["instance_id"], r["leases"]) for scope in (runtime, scheduler)
                     for r in scope.snapshot()["atoms"] if r["leases"]}
@@ -206,7 +208,7 @@ def exercise_runtime(root, model, short, long, outputs):
         assert runtime.plan.identity == base and runner.change_journal.read() is None
         result = llm.execute_change(prepare())
         record = llm.trial_record()
-        assert not record["inputs"]["kernel_locks"], "staged source must not claim the built-in GQA lock"
+        assert record["inputs"]["kernel_locks"] == {k: v for k, v in locks.items() if k != "gqa"}
         candidate_trial = record["identity"]
         assert runner.change_journal.read()["trials"] == {"base": original_trial, "target": candidate_trial}
         assert result["epoch"] == runtime.epoch == 1

@@ -2,7 +2,9 @@
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+from pathlib import Path
 from threading import get_ident
+from nanoxpu.utils.hashing import sha256_file
 
 
 @dataclass(frozen=True)
@@ -52,8 +54,8 @@ class KernelSelection:
         identity = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return KernelLock(self.spec, identity)
 
-    def create(self):
-        return self.factory()
+    def create(self, *args):
+        return self.factory(*args)
 
 
 class KernelCatalog:
@@ -74,6 +76,24 @@ class KernelCatalog:
         if key in self.entries:
             raise ValueError("duplicate kernel provider")
         self.entries[key] = KernelSelection(spec, factory)
+
+    def bind_builtin(self, atom, factory, *, device, dtype, root=None):
+        """Bind an exact provider to all its declared implementation sources, not just its entry point."""
+        root = Path(__file__).resolve().parents[1] if root is None else root
+        sources = {name: sha256_file(root / name) for name in atom.sources}
+        if not sources:
+            raise ValueError("builtin kernel requires source identity")
+        digest = sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()
+        op = "gqa" if "attention.gqa@1" in atom.provides else atom.id
+        layout = "paged" if op == "gqa" else "torch"
+        caps = ("gqa", "causal", "paged-kv") if op == "gqa" else atom.provides
+        if op == "gqa" and device == "cuda":
+            caps += ("flash-attn", "triton")
+        self.register(KernelSpec(op, atom.impl, device, dtype, layout, caps, "builtin-1", digest, 100), factory)
+        lock = self.select(KernelRequest(op, device, dtype, layout, caps)).lock()
+        if lock.spec.backend != atom.impl or lock.spec.artifact_hash != digest:
+            raise ValueError("kernel selection differs from registered Unit")
+        return lock, lambda deps: self.resolve(lock).create(deps)
 
     def select(self, request):
         self._check()

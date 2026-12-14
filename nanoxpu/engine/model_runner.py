@@ -1,5 +1,4 @@
 import math
-from pathlib import Path
 from types import SimpleNamespace
 import torch
 import torch.distributed as dist
@@ -28,8 +27,7 @@ from nanoxpu.kv.storage import PagedKVPool
 from nanoxpu.engine.cuda_graph import CUDAGraphRunner
 
 from nanoxpu.config import Config, config_store
-from nanoxpu.kernel_catalog import KernelCatalog, KernelSpec, KernelRequest
-from nanoxpu.utils.hashing import sha256_file
+from nanoxpu.kernel_catalog import KernelCatalog
 from nanoxpu.engine.sequence import Sequence
 from nanoxpu.execution_epoch import StepEpoch
 from nanoxpu.models.qwen3 import Qwen3ForCausalLM
@@ -146,33 +144,15 @@ class ModelRunner:
             channel = TPChannel(config, rank, event, deps["collective.tp@1"].barrier)
             return Bound(channel, channel.close, channel.start)
 
-        cpu_source = Path(__file__).resolve().parents[1] / "vendor" / "cpu.py"
-        cuda_source = Path(__file__).resolve().parents[1] / "vendor" / "cuda" / "attention.py"
-        if cpu:
-            from nanoxpu.vendor.cpu import CPUAttentionOps
-            self.kernel_catalog.register(
-                KernelSpec("gqa", "cpu-reference", "cpu", "*", "paged",
-                           ("gqa", "causal", "paged-kv"), "builtin-1", sha256_file(cpu_source), 100),
-                CPUAttentionOps)
-        else:
-            def create_cuda_attention():
-                from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
-                return CUDAAttentionOps()
-            self.kernel_catalog.register(
-                KernelSpec("gqa", "cuda-flash", "cuda", "*", "paged",
-                           ("gqa", "causal", "paged-kv", "flash-attn", "triton"),
-                           "builtin-1", sha256_file(cuda_source), 100),
-                create_cuda_attention)
-
-        selection = self.kernel_catalog.select(
-            KernelRequest("gqa", self.device, "*", "paged", ("gqa", "causal", "paged-kv")))
-        self.gqa_lock = selection.lock()
-
         def bind_attention(deps):
-            if (deps.context.config("device") != self.gqa_lock.spec.device
+            if (deps.context.config("device") != self.device
                     or (cpu and deps.context.flags.get("device") != "cpu")):
                 raise ValueError("kernel lock and requested device differ")
-            return Bound(self.kernel_catalog.resolve(self.gqa_lock).create())
+            if cpu:
+                from nanoxpu.vendor.cpu import CPUAttentionOps
+                return Bound(CPUAttentionOps())
+            from nanoxpu.vendor.cuda.attention import CUDAAttentionOps
+            return Bound(CUDAAttentionOps())
 
         def bind_collective(deps):
             if deps.context.config("tensor_parallel_size") != self.world_size:
@@ -211,6 +191,12 @@ class ModelRunner:
             factories.update(cpu_device=bind_cpu_device, cpu_gqa=bind_attention)
             factories[POINTWISE.id] = lambda _: Bound(EagerTorchPointwise())
         self.default_plan = worker_execution_plan(config)
+        self.builtin_locks = {}
+        for atom in self.default_plan.atoms:
+            if atom.id in {"cpu_gqa", "cuda_gqa", "collective", "local_ffn", "dense_ops", "pointwise", "sampler"}:
+                lock, factories[atom.id] = self.kernel_catalog.bind_builtin(
+                    atom, factories[atom.id], device=self.device, dtype="float32" if cpu else str(hf_config.dtype))
+                self.builtin_locks[atom] = lock
         self.default_factories = factories
         self.providers = tuple(providers)
         if self.change_journal is not None:
@@ -476,8 +462,7 @@ class ModelRunner:
         self.change_conn.send((txid, "snapshot", self.runtime_snapshot()))
 
     def plan_kernel_locks(self, plan):
-        builtin = next(a for a in self.default_plan.atoms if "attention.gqa@1" in a.provides)
-        return {"gqa": self.gqa_lock.identity} if builtin in plan.atoms else {}
+        return {lock.spec.op: lock.identity for atom, lock in self.builtin_locks.items() if atom in plan.atoms}
 
     def runtime_snapshot(self):
         result = self.platform_atoms.snapshot()

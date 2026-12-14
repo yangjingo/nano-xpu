@@ -19,6 +19,26 @@ def test_selection_and_lock_are_deterministic():
     assert catalog.snapshot()
 
 
+def test_builtin_lock_follows_helper_sources_dtype_and_installed_solution(tmp_path):
+    from nanoxpu.atoms import Atom, Bound
+    atom = Atom("ffn", "logic", "torch.ffn", ("ffn@1",), sources=("main.py", "helper.py"))
+    for path in atom.sources:
+        (tmp_path / path).write_text("v1")
+
+    def bind(dtype="float32"):
+        catalog = KernelCatalog()
+        lock, factory = catalog.bind_builtin(atom, lambda d: Bound(d), device="cpu", dtype=dtype, root=tmp_path)
+        assert factory("impl").value == "impl"
+        return catalog, lock
+    _, lock = bind()
+    assert bind()[1] == lock and bind("bf16")[1] != lock
+    (tmp_path / "helper.py").write_text("v2")
+    second, other = bind()
+    assert other.identity != lock.identity
+    with pytest.raises(ValueError, match="not present"):
+        second.resolve(lock)
+
+
 def test_unsupported_capabilities_and_stale_locks_fail_closed():
     catalog = KernelCatalog()
     catalog.register(spec("reference"), lambda: "reference")
