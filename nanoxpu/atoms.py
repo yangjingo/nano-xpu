@@ -210,6 +210,16 @@ class ServiceRef:
         return self.get()(*args, **kwargs)
 
 
+@dataclass(frozen=True)
+class PreparedAtoms:
+    """Single-use owner-local ticket. Preparation never runs provider code."""
+    base: Plan
+    epoch: int
+    target: Plan
+    factories: MappingProxyType
+    affected: frozenset[str]
+
+
 class Bindings:
     """Owner-thread lifecycle. Factories own any partial initialization on error.
     Bound.start runs only after ownership is recorded. Its close must be safe
@@ -226,6 +236,7 @@ class Bindings:
         self._instances = {}
         self._dependency_instances = {}
         self._changing = False
+        self._prepared = None
         self._disposed = set()
         self._owned = []
         self._values = {}
@@ -316,18 +327,9 @@ class Bindings:
                 self._values.pop(contract, None)
             return
 
-    def apply(self, target: Plan, *, base_identity: str, replacements, quiesce,
-              verify, rebuild_empty_state=(), before_commit=lambda: None, base_epoch=None):
-        """Owner-local transaction with explicit quiescence and trusted factories.
-
-        Only unaffected atoms are retained. Affected state is rejected unless
-        explicitly declared empty/reconstructible by the caller. Rollback
-        reconstructs the old affected atoms, not their prior mutable contents.
-        If cleanup or rollback fails, leave ready false and retain owned handles.
-        No source imports, device quiescence inference or distributed commit.
-        """
+    def prepare(self, target: Plan, *, base_identity: str, replacements, rebuild_empty_state=(), base_epoch=None):
         self._check_owner()
-        if not self.ready or self.closed or self._changing:
+        if not self.ready or self.closed or self._changing or self._prepared is not None:
             raise RuntimeError("atom runtime unavailable for change")
         old, old_factories = self.plan, self.factories
         if base_identity != old.identity:
@@ -341,15 +343,37 @@ class Bindings:
         direct = set(impact["changed_atoms"])
         next_ids = {a.id for a in target.atoms}
         replacements = dict(replacements)
-        if set(replacements) != direct & next_ids:
+        if set(replacements) != direct & next_ids or not all(map(callable, replacements.values())):
             raise ValueError("replacement factories must match changed target atoms")
         allowed = set(rebuild_empty_state)
         state_changes = {a.id for a in old.atoms + target.atoms if a.kind == "state" and a.id in affected}
         if not state_changes <= allowed:
             raise ValueError("affected state requires explicit empty rebuild authorization")
+        next_factories = {key: replacements[key] if key in replacements else old_factories[key] for key in next_ids}
+        self._prepared = PreparedAtoms(old, self.epoch, target, MappingProxyType(next_factories), frozenset(affected))
+        return self._prepared
+
+    def _consume(self, prepared):
+        self._check_owner()
+        if prepared is None or prepared is not self._prepared:
+            raise ValueError("stale or foreign atom preparation")
+        self._prepared = None
+
+    def abort(self, prepared):
+        self._consume(prepared)
+
+    def execute(self, prepared, *, quiesce, verify, before_commit=lambda: None):
+        """Only execution may fence, unload or verify. An uncertain close retains its owners."""
+        self._consume(prepared)
+        old, old_factories = self.plan, self.factories
+        if not self.ready or old is not prepared.base or prepared.epoch != self.epoch:
+            raise ValueError("atom preparation no longer matches the runtime")
+        target, affected = prepared.target, prepared.affected
+        impact = change_plan(old, target)
         if not affected:
             return impact
-        next_factories = {key: replacements[key] if key in replacements else old_factories[key] for key in next_ids}
+        if not all(map(callable, (quiesce, verify, before_commit))):
+            raise TypeError("quiescence, verifier and commit callbacks required")
         self._changing = True
         try:
             if quiesce() is not True:
@@ -360,7 +384,7 @@ class Bindings:
                 if atom.id in affected:
                     self._unload(atom.id)
             self.plan = target
-            self.factories = MappingProxyType(next_factories)
+            self.factories = prepared.factories
             try:
                 for atom in target.atoms:
                     if atom.id in affected:
@@ -385,6 +409,12 @@ class Bindings:
                     "retained_state": sorted(a.id for a in target.atoms if a.kind == "state" and a.id not in affected)}
         finally:
             self._changing = False
+
+    def apply(self, target: Plan, *, base_identity: str, replacements, quiesce,
+              verify, rebuild_empty_state=(), before_commit=lambda: None, base_epoch=None):
+        prepared = self.prepare(target, base_identity=base_identity, replacements=replacements,
+                                rebuild_empty_state=rebuild_empty_state, base_epoch=base_epoch)
+        return self.execute(prepared, quiesce=quiesce, verify=verify, before_commit=before_commit)
 
     def get(self, contract):
         self._check_owner()
@@ -449,6 +479,7 @@ class Bindings:
         self._check_owner()
         if self._changing:
             raise RuntimeError("cannot close during atom apply")
+        self._prepared = None
         self.ready = False
         # Apply can retain an atom while rebuilding its startup-only predecessor.
         # Use resolved dependency order, not insertion order, when closing.

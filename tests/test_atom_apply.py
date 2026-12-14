@@ -42,6 +42,38 @@ def test_empty_apply_retains_state_rebuilds_artifact_and_instance_identity():
     assert events[-3:] == ["close:graph", "close:new", "close:state"]
 
 
+def test_prepare_never_unloads_and_execute_consumes_only_its_own_ticket():
+    b, target, state, events, _ = runtime()
+    other, *_ = runtime()
+    base = b.plan.identity
+    before = b.snapshot()
+    changes = {"logic": lambda d: Bound(("v2", d["state@1"]))}
+    def prepare():
+        return b.prepare(target, base_identity=base, replacements=changes, base_epoch=0)
+    cancelled = prepare()
+    assert cancelled.affected == {"logic", "graph"}
+    assert b.get("graph@1") == ("old", state) and b.snapshot() == before
+    with pytest.raises(RuntimeError, match="unavailable"):
+        prepare()
+    with pytest.raises(ValueError, match="foreign"):
+        other.execute(cancelled, quiesce=lambda: True, verify=lambda _: True)
+    b.abort(cancelled)
+    with pytest.raises(ValueError, match="stale"):
+        b.execute(cancelled, quiesce=lambda: True, verify=lambda _: True)
+    refused = prepare()
+    with pytest.raises(RuntimeError, match="quiescence"):
+        b.execute(refused, quiesce=lambda: False, verify=lambda _: True)
+    assert b.snapshot() == before and events == ["start:state", "start:old", "start:graph"]
+    pending = prepare()
+    changes.clear()
+    result = b.execute(pending, quiesce=lambda: True, verify=lambda d: d["graph@1"] == ("v2", state))
+    assert result["epoch"] == 1
+    with pytest.raises(ValueError, match="stale"):
+        b.execute(pending, quiesce=lambda: True, verify=lambda _: True)
+    b.close()
+    other.close()
+
+
 def test_rejected_candidate_reconstructs_old_logic_and_keeps_state():
     b, new, state, events, factory = runtime()
     old = b.plan.identity
