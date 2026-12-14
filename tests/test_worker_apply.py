@@ -93,6 +93,44 @@ def test_worker_apply_rejects_stale_base_epoch_before_mutation(monkeypatch):
     runner.platform_atoms.close()
 
 
+def test_execute_consumes_exact_prepared_factories_and_rejects_step_drift(monkeypatch):
+    runner, target, _, events = fixture(monkeypatch)
+    runtime = runner.platform_atoms
+    base = runtime.plan.identity
+    assert runner._prepare_change(target, base, runner.providers, lambda: True, 0)
+    assert events == ["fence"]
+    runner.completed_steps = 1
+    with pytest.raises(RuntimeError, match="epoch"):
+        runner._apply_local(lambda _: True, lambda: True)
+    runner._discard_preparation()
+    assert runtime.ready and runtime.plan.identity == base
+    assert runner._prepare_change(target, base, runner.providers, lambda: True, 0)
+    runner.providers = ()
+    runner._apply_local(lambda v: v["attention.gqa@1"] == "new", lambda: True)
+    assert runtime.plan == target and runtime.epoch == 1
+    runtime.close()
+
+
+def test_ambiguous_durable_commit_never_reinstalls_the_base(tmp_path, monkeypatch):
+    from nanoxpu.change_journal import ChangeJournal
+    from nanoxpu.engine.rank_change import ChangeUncertain
+    runner, target, weight, _ = fixture(monkeypatch)
+    runner.change_journal = journal = ChangeJournal(tmp_path / "uncertain.json")
+    decide = journal.decide
+    def lost(txid, decision):
+        decide(txid, decision)
+        raise OSError("lost acknowledgement after durable write")
+    journal.decide = lost
+    runtime = runner.platform_atoms
+    with pytest.raises(ChangeUncertain):
+        runner.apply_atoms(target, base_identity=runtime.plan.identity, empty=lambda: True, verify=lambda _: True)
+    assert journal.read()["decision"] == "commit" and journal.read()["identity"] == target.identity
+    assert runtime.plan == target and not runtime.ready and not runner.apply_healthy()
+    assert runtime._values["model.weights@1"] is weight and runner.step_executor is None
+    assert runtime._values["attention.gqa@1"] == "new"
+    runtime.close()
+
+
 def test_worker_apply_rebuilds_graph_preserves_weights_and_refreshes_step(monkeypatch):
     runner, target, weight, events = fixture(monkeypatch)
     old = runner.platform_atoms.plan.identity

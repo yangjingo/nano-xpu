@@ -241,6 +241,10 @@ class ServiceRef:
         return self.get()(*args, **kwargs)
 
 
+class DecisionUncertain(RuntimeError):
+    """The owner may have committed. Never rebind the old resources on this signal."""
+
+
 @dataclass(frozen=True)
 class PreparedAtoms:
     """Single-use owner-local ticket. Preparation never runs provider code."""
@@ -424,6 +428,9 @@ class Bindings:
                 finally:
                     self._verifying = False
                 before_commit()
+            except DecisionUncertain:
+                # No admission, rollback or release without a known decision.
+                raise
             except BaseException:
                 # Do not reinstall the old graph unless all candidate users are fenced.
                 for atom in reversed(target.atoms):

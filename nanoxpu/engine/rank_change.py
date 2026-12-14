@@ -4,13 +4,14 @@ from time import monotonic
 import math
 from threading import Event, Lock, Thread, current_thread
 from uuid import uuid4
+from nanoxpu.atoms import DecisionUncertain
 
 
 class ChangeRejected(RuntimeError):
     pass
 
 
-class ChangeUncertain(RuntimeError):
+class ChangeUncertain(DecisionUncertain):
     pass
 
 
@@ -83,7 +84,10 @@ def participate(connection, txid, base, target, apply, healthy, timeout, *,
     def before_commit():
         nonlocal decision
         _check_epoch(current_epoch(), base_epoch)
-        connection.send((txid, "executed" if prepare is not None else "prepared", target, base_epoch))
+        try:
+            connection.send((txid, "executed" if prepare is not None else "prepared", target, base_epoch))
+        except (EOFError, OSError, ValueError) as exc:
+            raise ChangeUncertain("lost connection at commit barrier") from exc
         decision = _receive_control(connection, txid, base, target, base_epoch,
                                     target_epoch, timeout, awaiting_decision=True)
         if decision == (txid, "abort", base, base_epoch):
@@ -252,9 +256,12 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
         _check_epoch(current_epoch(), base_epoch)
         # Once the decision may reach a peer, never attempt distributed abort.
         committed = True
-        if journal is not None:
-            journal.decide(txid, "commit")
-        broadcast("commit", target, target_epoch)
+        try:
+            if journal is not None:
+                journal.decide(txid, "commit")
+            broadcast("commit", target, target_epoch)
+        except BaseException as exc:
+            raise ChangeUncertain("commit may already be durable") from exc
 
     try:
         start_readers()

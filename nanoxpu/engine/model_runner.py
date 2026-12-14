@@ -38,6 +38,7 @@ from nanoxpu.utils.loader import load_model
 
 class ModelRunner:
     completed_steps = 0
+    _prepared_rank = None
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event], *, selected_plan=None, providers=(), change_conn=None, change_peers=(), initial_epoch=0):
         if type(initial_epoch) is not int or initial_epoch < 0:
@@ -231,7 +232,7 @@ class ModelRunner:
         if self.world_size > 1 and rank > 0:
             self.loop()
 
-    def _apply_local(self, target, *, base_identity, verify, empty, before_commit=lambda: None, base_epoch=None):
+    def _apply_local(self, verify, empty, before_commit=lambda: None):
         """Single-rank empty apply of registered execution providers.
 
         Host owns admission and allocator emptiness. Device sync is performed
@@ -244,12 +245,8 @@ class ModelRunner:
             raise RuntimeError("worker change outcome uncertain; restart required")
         if empty() is not True:
             raise RuntimeError("worker apply requires an empty engine")
-        target, factories = select_factories(self.default_plan, self.default_factories,
-                                            selected=target, alternatives=self.providers)
-        impact = self._change_impact(target)
-        if impact["action"] == "restart_group":
-            raise ValueError("change requires verified execution-group restart")
-        replacements = {key: factories[key] for key in impact["changed_atoms"]}
+        ticket, step = self._prepared_rank
+        self.step_epoch.require(step)
         device = runtime.get("platform.device@1")
         self._change_capacity = self.config.num_kvcache_blocks
         old_dtype = torch.get_default_dtype()
@@ -273,9 +270,8 @@ class ModelRunner:
             def check(values):
                 return self.config.num_kvcache_blocks == self._change_capacity and verify(values) is True
 
-            return runtime.apply(target, base_identity=base_identity, replacements=replacements,
-                                 quiesce=quiesce, verify=check,
-                                 rebuild_empty_state=("physical_kv",), before_commit=before_commit, base_epoch=base_epoch)
+            self._prepared_rank = None
+            return runtime.execute(ticket, quiesce=quiesce, verify=check, before_commit=before_commit)
         finally:
             torch.set_default_device("cpu")
             torch.set_default_dtype(old_dtype)
@@ -321,20 +317,35 @@ class ModelRunner:
     def _change_impact(self, target):
         return worker_change(self.platform_atoms.plan, target, tp=self.world_size > 1)
 
-    def _prepare_change(self, target, base, providers, empty):
+    def _prepare_change(self, target, base, providers, empty, epoch):
         runtime = self.platform_atoms
         runtime._check_owner()
         if not self.apply_healthy(base) or empty() is not True:
             return False
-        select_factories(self.default_plan, self.default_factories, selected=target, alternatives=providers)
-        if self._change_impact(target)["action"] != "empty_apply":
+        _, factories = select_factories(self.default_plan, self.default_factories, selected=target, alternatives=providers)
+        impact = self._change_impact(target)
+        if impact["action"] != "empty_apply":
             return False
+        for atom in target.atoms:
+            factory = factories[atom.id]
+            if isinstance(factory, SnapshotFactory):
+                factory.verified_code()
+                factory.check_boundary(atom)
+        replacements = {key: factories[key] for key in impact["changed_atoms"]}
+        ticket = runtime.prepare(target, base_identity=base, replacements=replacements,
+                                 rebuild_empty_state=("physical_kv",), base_epoch=epoch)
+        self._prepared_rank = ticket, self.step_epoch
         try:
             runtime.get("platform.device@1").synchronize()
         except BaseException:
             self.change_failed = True
             raise
         return True
+
+    def _discard_preparation(self):
+        if self._prepared_rank is not None:
+            self.platform_atoms.abort(self._prepared_rank[0])
+            self._prepared_rank = None
 
     def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30, trials=None, base_epoch=None):
         if not math.isfinite(timeout) or timeout <= 0:
@@ -354,8 +365,12 @@ class ModelRunner:
         if type(base_epoch) is not int or base_epoch != current_epoch:
             raise ValueError("stale worker epoch")
         if self.world_size == 1 and getattr(self, "change_journal", None) is None:
-            return self._apply_local(target, base_identity=base_identity, verify=verify,
-                                     empty=empty, base_epoch=base_epoch)
+            try:
+                if not self._prepare_change(target, base_identity, self.providers, empty, base_epoch):
+                    raise RuntimeError("worker preflight rejected")
+                return self._apply_local(verify, empty)
+            finally:
+                self._discard_preparation()
         # Validate serialization and bounded command size before any rank is
         # notified. An invalid verifier must not strand a healthy group.
         snapshots = tuple(p for p in self.providers if isinstance(p.factory, SnapshotFactory))
@@ -368,13 +383,11 @@ class ModelRunner:
             return coordinate(getattr(self, "change_peers", ()), base=base_identity, target=target.identity,
                               base_epoch=base_epoch, current_epoch=lambda: self.platform_atoms.epoch,
                               prepare=lambda: self.step_epoch == step and self._prepare_change(
-                                  target, base_identity, self.providers, empty),
+                                  target, base_identity, self.providers, empty, base_epoch),
                               dispatch=lambda tx, deadline, epoch: self.write_shm(
                                   "_rank_change", target, base_identity, verify, tx, deadline,
                                   epoch, step, snapshots) if self.world_size > 1 else None,
-                              apply=lambda barrier: self._apply_local(
-                                  target, base_identity=base_identity, verify=verify, empty=empty,
-                                  before_commit=barrier, base_epoch=base_epoch),
+                              apply=lambda barrier: self._apply_local(verify, empty, barrier),
                               healthy=self.apply_healthy, timeout=timeout, journal=self.change_journal,
                               generation=self.config.engine_generation, trials=trials, step_epoch=step.number,
                               plans=(self.platform_atoms.plan.public_dict(), target.public_dict()), processes=processes)
@@ -382,6 +395,8 @@ class ModelRunner:
             self.change_failed = True
             self.step_executor = None
             raise
+        finally:
+            self._discard_preparation()
 
     def _rank_change(self, target, base_identity, verify, txid, timeout, base_epoch, step, snapshots=()):
         if self.rank == 0:
@@ -389,13 +404,11 @@ class ModelRunner:
         def prepare():
             self.step_epoch.require(step)
             providers = add_snapshots(self.providers, snapshots)
-            return self._prepare_change(target, base_identity, providers, lambda: True)
+            return self._prepare_change(target, base_identity, providers, lambda: True, base_epoch)
 
         def apply(barrier):
             self.providers = add_snapshots(self.providers, snapshots)
-            return self._apply_local(target, base_identity=base_identity,
-                                     verify=verify, empty=lambda: True, before_commit=barrier,
-                                     base_epoch=base_epoch)
+            return self._apply_local(verify, lambda: True, barrier)
         try:
             participate(self.change_conn, txid, base_identity, target.identity, apply,
                         self.apply_healthy, timeout, base_epoch=base_epoch,
@@ -404,6 +417,8 @@ class ModelRunner:
             self.change_failed = True
             self.step_executor = None
             raise
+        finally:
+            self._discard_preparation()
 
     def inspect_group(self, timeout=10):
         """Read matching identities from all TP ranks at their command safe point."""
