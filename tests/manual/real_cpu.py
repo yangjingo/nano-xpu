@@ -69,7 +69,9 @@ def run_steps(llm, tokens, expected):
     prefill = []
     rss = psutil.Process().memory_info().rss
     while not llm.is_finished():
+        before = llm.scheduler.step_epoch
         _, count = llm.step()
+        assert before.next() == llm.scheduler.step_epoch == llm.model_runner.step_epoch
         if count > 0:
             prefill.append(count)
         if first is None and seq.num_completion_tokens:
@@ -88,6 +90,7 @@ def interrupt_commit(model, source, options, case):
     """Fault injection in a disposable CPU process after durable Commit, before Resume."""
     from nanoxpu.campaign import verify_candidate_step
     llm = LLM(model, **options)
+    run_steps(llm, case["input_ids"], case["expected_ids"])
     runner = llm.model_runner
     target = llm.stage_worker_source("cpu_gqa", source)
     journal = runner.change_journal
@@ -124,9 +127,11 @@ def exercise_takeover(root, model, case):
     lost = journal.read()
     assert lost["phase"] == "decided" and lost["decision"] == "commit"
     assert lost["processes"][0]["pid"] == process.pid
+    assert lost["step_epoch"] > 0
 
     def verify(runner, reports):
         assert reports[0]["generation"] != lost["generation"]
+        assert reports[0]["completed_steps"] == 0
         assert reports[0]["epoch"] == 1 and reports[0]["plan_identity"] == lost["target"]
         return verify_candidate_step(runner=runner, values={"exec.step@1": runner.step_executor}, cases=[case])
 
@@ -136,7 +141,10 @@ def exercise_takeover(root, model, case):
         resumed = journal.read()
         assert resumed["phase"] == "resumed" and resumed["identity"] == lost["target"]
         assert resumed["processes"][0]["pid"] == os.getpid()
+        assert resumed["prior_safe_point"] == {"generation": lost["generation"], "step_epoch": lost["step_epoch"]}
+        assert resumed["step_epoch"] == 0
         return {"transaction": lost["txid"], "lost_pid": process.pid, "new_pid": os.getpid(),
+                "prior_safe_point": resumed["prior_safe_point"], "restart_step": resumed["step_epoch"],
                 "epoch": resumed["target_epoch"], "identity": resumed["identity"], "phase": resumed["phase"]}
     finally:
         llm.exit()
@@ -188,6 +196,7 @@ def exercise_runtime(root, model, short, long, outputs):
         assert runtime.get("model.weights@1").model is weights
         assert runtime.get("kv.physical@1").cache is pool
         assert runner.change_journal.read()["decision"] == "commit"
+        assert runner.change_journal.read()["step_epoch"] == llm.scheduler.step_epoch.number
         try:
             before.get()
         except RuntimeError as exc:
@@ -213,6 +222,7 @@ def exercise_runtime(root, model, short, long, outputs):
         assert runtime.plan.identity == target.identity and llm.apply_healthy()
         assert runtime.epoch == 1
         assert runner.change_journal.read()["decision"] == "abort"
+        assert runner.change_journal.read()["step_epoch"] == llm.scheduler.step_epoch.number
         assert runtime.get("model.weights@1").model is weights
         assert runtime.get("kv.physical@1").cache is pool
         run_steps(llm, short, outputs[0])

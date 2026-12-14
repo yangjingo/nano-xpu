@@ -13,6 +13,7 @@ from nanoxpu.engine.scheduler import Scheduler
 from nanoxpu.engine.model_runner import ModelRunner
 from nanoxpu.engine.process_lifecycle import WorkerProcesses
 from nanoxpu.engine.host_step import HostStep
+from nanoxpu.execution_epoch import StepEpoch
 from nanoxpu.atoms import Bound
 from nanoxpu.atom_registry import bind_registered, select_factories
 from nanoxpu.atom_catalog import host_plan, worker_execution_plan
@@ -58,6 +59,7 @@ class LLMEngine:
             from nanoxpu.trial import startup_inputs
             self._trial_inputs = startup_inputs(config)
         self.host_context_store = config_store(config)
+        self._launch_config = config
         worker_count = [config.tensor_parallel_size]
         worker_options = {}
         journal = ChangeJournal.for_instance(config.instance_id)
@@ -175,12 +177,14 @@ class LLMEngine:
             self._host_started = True
             if recovering:
                 identity = worker_options["selected_plan"].identity
-                reports = self.model_runner.inspect_group()
+                reports = self._checked_group()
                 epoch = worker_options.get("initial_epoch", 0)
-                if len(reports) != config.tensor_parallel_size:
-                    raise RuntimeError("incomplete recovery rank set")
+                def check_restart():
+                    if recovery_verify(self.model_runner, reports) is not True:
+                        return False
+                    return self._checked_group() == reports and self.scheduler.step_epoch.number == 0
                 journal.accept_restart(identity=identity, generation=config.engine_generation,
-                                       verified=lambda: recovery_verify(self.model_runner, reports),
+                                       verified=check_restart,
                                        epoch=epoch, reports=reports)
         except BaseException:
             # Retain original bounded child-process cleanup if runner startup
@@ -198,7 +202,6 @@ class LLMEngine:
         self._in_step = False
         self._execution_failed = False
         self._config_epoch = self.scheduler.context_store.epoch
-        self._launch_config = config
         self._scheduler_profile = getattr(config, "scheduler_policy", "fcfs")
         atexit.register(self.exit)
 
@@ -219,19 +222,28 @@ class LLMEngine:
                 for conn in self.change_peers:
                     conn.close()
 
+    def _checked_group(self):
+        step = self.scheduler.step_epoch
+        reports = self.model_runner.inspect_group()
+        if len(reports) != self._launch_config.tensor_parallel_size:
+            raise RuntimeError("incomplete execution group")
+        for rank, report in enumerate(reports):
+            if type(report.get("rank")) is not int or report["rank"] != rank:
+                raise RuntimeError("unexpected execution rank")
+            step.require(StepEpoch(report["generation"], report["completed_steps"]))
+        return reports
+
     def inspect_atoms(self):
-        """Read worker identities at their safe point; CPU test adapters may be local only."""
+        """Read rank identities at the Scheduler's completed execution step."""
         self.host_atoms._check_owner()
         if self._applying or self._in_step:
             raise RuntimeError("cannot inspect a group during an active step/change")
         try:
-            group = getattr(self.model_runner, "inspect_group", None)
-            workers = group() if callable(group) else [self.model_runner.runtime_snapshot()]
+            workers = self._checked_group()
         except BaseException:
-            if not self.apply_healthy():
-                self._execution_failed = True
-                if self.change_peers:
-                    self.workers.stop(timeout=1)
+            self._execution_failed = True
+            if self.change_peers:
+                self.workers.stop(timeout=1)
             raise
         return {"host": self.host_atoms.snapshot(), "scheduler": self.scheduler.runtime_snapshot(),
                 "local_worker": workers[0], "workers": workers}
@@ -241,7 +253,13 @@ class LLMEngine:
         if self._closed or self._applying or self._in_step or self._execution_failed:
             raise RuntimeError("host admission is closed")
 
+    def _check_step(self):
+        if self.scheduler.step_epoch != self.model_runner.step_epoch:
+            self._execution_failed = True
+            raise RuntimeError("execution step epoch mismatch; restart required")
+
     def _empty_for_change(self):
+        self._check_step()
         manager = self.scheduler.block_manager
         return (not self._closed and not self._in_step and not self._execution_failed
                 and not self.scheduler.policy_failed and self.scheduler.is_finished()
@@ -313,7 +331,8 @@ class LLMEngine:
         runner.change_journal.begin(txid, base_identity, target.identity,
             generation=runner.config.engine_generation,
             plans=(runner.platform_atoms.plan.public_dict(), target.public_dict()), mode="restart",
-            processes=[report["process"] for report in runner.inspect_group()],
+            processes=[report["process"] for report in self.inspect_atoms()["workers"]],
+            step_epoch=self.scheduler.step_epoch.number,
             base_epoch=runner.platform_atoms.epoch, target_epoch=runner.platform_atoms.epoch + 1)
         self.exit()
         return {**impact, "transaction_id": txid, "base_identity": base_identity,
@@ -336,6 +355,7 @@ class LLMEngine:
             raise ValueError("host ownership or scheduler changes require their own lifecycle transaction")
         if not impact["affected_atoms"]:
             return impact
+        self.inspect_atoms()
         self._applying = True
         try:
             self.scheduler.block_manager.invalidate_idle_prefixes()
@@ -375,6 +395,7 @@ class LLMEngine:
 
     def _commit_config(self, key, value, base_epoch):
         store = self.scheduler.context_store
+        self._check_step()
         candidate = store.stage({key: value}, base_epoch=base_epoch)
         report = {"action": "no_change"}
         apply = None
@@ -401,6 +422,7 @@ class LLMEngine:
         self._require_serving()
         if not self._empty_for_change():
             raise RuntimeError("scheduler change requires empty healthy host")
+        self.inspect_atoms()
         from nanoxpu.atom_catalog import scheduler_profile_plan
         from nanoxpu.engine.policy import FCFSPrefill, GreedyPrefill, PrefillSnapshot, checked_admission
         target = scheduler_profile_plan(profile)
@@ -448,7 +470,11 @@ class LLMEngine:
         self._require_serving()
         self._in_step = True
         try:
-            return self.host_step.get().run()
+            expected = self.scheduler.step_epoch.next()
+            result = self.host_step.get().run()
+            expected.require(self.scheduler.step_epoch)
+            expected.require(self.model_runner.step_epoch)
+            return result
         except BaseException:
             self._execution_failed = True
             raise

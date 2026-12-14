@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import multiprocessing as mp
 
 from nanoxpu.sampling_params import SamplingParams
+from nanoxpu.execution_epoch import StepEpoch
 
 
 def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypatch):
@@ -18,10 +19,13 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             config.num_kvcache_blocks = 16
             calls.append(("start", rank))
             self.platform_atoms = SimpleNamespace(ready=True, epoch=0)
+            self.step_epoch = StepEpoch(config.engine_generation, 0)
 
         def call(self, name, *args):
             calls.append(name)
             if name == "run":
+                self.step_epoch.next().require(args[2])
+                self.step_epoch = args[2]
                 return [42] * len(args[0])
 
         def plan_change(self, target, base_identity):
@@ -33,8 +37,8 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             calls.append("apply")
             return {"action": "empty_apply"}
 
-        def runtime_snapshot(self):
-            return {"rank": 0}
+        def inspect_group(self):
+            return [{"rank": 0, "generation": self.step_epoch.generation, "completed_steps": self.step_epoch.number}]
 
     tokenizer = SimpleNamespace(eos_token_id=-1, encode=lambda prompt: [1, 2],
                                 decode=lambda ids: str(ids))
@@ -91,6 +95,11 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         outputs, count = llm.step()
         assert count == 2 and outputs[0][1] == [42]
         assert llm.is_finished()
+        assert llm.inspect_atoms()["scheduler"]["completed_steps"] == 1
+        llm.model_runner.step_epoch = llm.model_runner.step_epoch.next()
+        with pytest.raises(RuntimeError, match="step epoch mismatch"):
+            llm.apply_scheduler_profile("fcfs", base_identity=llm.scheduler.atom_plan.identity)
+        assert not llm.apply_healthy()
     finally:
         llm.exit()
     assert calls == [("start", 0), "apply", "run", "exit"]
@@ -152,18 +161,21 @@ def test_host_restart_acceptance_uses_durable_plan_and_real_constructor(tmp_path
     class Runner:
         def __init__(self, config, rank, events, **options):
             self.config, self.plan = config, options["selected_plan"]
+            self.step_epoch = StepEpoch(config.engine_generation, 0)
             self.platform_atoms = SimpleNamespace(ready=True, plan=self.plan, epoch=options["initial_epoch"])
             config.num_kvcache_blocks = 16
             calls.append(("start", self.plan.identity))
             for provider in options["providers"]:
                 assert provider.factory.verified_code() is not None
         def inspect_group(self):
-            return [{"rank": 0, "generation": self.config.engine_generation,
+            return [{"rank": 0, "generation": self.config.engine_generation, "completed_steps": self.step_epoch.number,
                      "plan_identity": self.plan.identity, "ready": True, "epoch": self.platform_atoms.epoch}]
         def call(self, name, *args):
             if name == "exit":
                 calls.append(("exit", self.plan.identity))
             elif name == "run":
+                self.step_epoch.next().require(args[2])
+                self.step_epoch = args[2]
                 return [42] * len(args[0])
 
     tokenizer = SimpleNamespace(eos_token_id=-1, encode=lambda _: [1, 2], decode=str)

@@ -26,6 +26,7 @@ STABLE_SOURCES = {
     "nanoxpu/atom_registry.py": "trusted factory registry",
     "nanoxpu/atoms.py": "dependency and lifecycle kernel",
     "nanoxpu/change_journal.py": "durable change decision boundary",
+    "nanoxpu/execution_epoch.py": "generation-scoped Scheduler and rank execution contract",
     "nanoxpu/source_snapshot.py": "trusted content-addressed source loader",
     "nanoxpu/repository_snapshot.py": "immutable Git repository snapshot loader",
     "nanoxpu/repository_impact.py": "cross-scope source impact analysis",

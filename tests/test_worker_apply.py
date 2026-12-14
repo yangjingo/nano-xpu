@@ -37,7 +37,7 @@ def fixture(monkeypatch, reject_fence=False):
     # The class is allocated without native construction; all factories below
     # are actual Bindings with the production CUDA dependency plan.
     runner.rank, runner.world_size, runner.change_failed = 0, 1, False
-    runner.config = SimpleNamespace(num_kvcache_blocks=8, hf_config=SimpleNamespace(dtype="bf16"))
+    runner.config = SimpleNamespace(num_kvcache_blocks=8, hf_config=SimpleNamespace(dtype="bf16"), engine_generation="g1")
     runner._change_capacity = None
     runner.default_plan = cuda_execution_plan(False)
     target_atom = replace(CUDA_GQA, impl="cpu.new_gqa")
@@ -97,10 +97,10 @@ def test_worker_apply_rebuilds_graph_preserves_weights_and_refreshes_step(monkey
     runner, target, weight, events = fixture(monkeypatch)
     old = runner.platform_atoms.plan.identity
     previous_step = runner.step_executor
-    assert runner.run([], False) == ["old"]
+    assert runner.run([], False, runner.step_epoch.next()) == ["old"]
     report = runner.apply_atoms(target, base_identity=old,
                                 verify=lambda values: values["exec.graph@1"] == "new", empty=lambda: True)
-    assert runner.run([], False) == ["new"]
+    assert runner.run([], False, runner.step_epoch.next()) == ["new"]
     with pytest.raises(RuntimeError, match="stale service reference"):
         previous_step([], False)
     assert runner.platform_atoms.get("model.weights@1") is weight
@@ -116,7 +116,7 @@ def test_worker_apply_rolls_back_and_rebinds_previous_step(monkeypatch):
     old = runner.platform_atoms.plan.identity
     with pytest.raises(ValueError, match="verification failed"):
         runner.apply_atoms(target, base_identity=old, verify=lambda _: False, empty=lambda: True)
-    assert runner.apply_healthy(old) and runner.run([], False) == ["old"]
+    assert runner.apply_healthy(old) and runner.run([], False, runner.step_epoch.next()) == ["old"]
     assert runner.platform_atoms.get("model.weights@1") is weight
     runner.platform_atoms.close()
 
@@ -128,7 +128,7 @@ def test_worker_fence_failure_never_reopens_execution(monkeypatch):
                            verify=lambda _: True, empty=lambda: True)
     assert not runner.apply_healthy()
     with pytest.raises(RuntimeError, match="unavailable"):
-        runner.run([], False)
+        runner.run([], False, runner.step_epoch.next())
 
 
 def test_actual_worker_stages_and_commits_local_source_with_journal(tmp_path, monkeypatch):
@@ -142,13 +142,13 @@ def test_actual_worker_stages_and_commits_local_source_with_journal(tmp_path, mo
     source.write_text("from nanoxpu.atoms import Bound\ndef build(deps): return Bound('snapshot')\n")
     base = runner.platform_atoms.plan.identity
     target = runner.stage_source("cuda_gqa", source)
-    assert runner.run([], False) == ["old"]
+    assert runner.run([], False, runner.step_epoch.next()) == ["old"]
     with pytest.raises(ChangeRejected):
         runner.apply_atoms(target, base_identity=base, verify=lambda _: False, empty=lambda: True)
-    assert runner.run([], False) == ["old"]
+    assert runner.run([], False, runner.step_epoch.next()) == ["old"]
     assert runner.change_journal.read()["decision"] == "abort"
     runner.apply_atoms(target, base_identity=base, verify=lambda _: True, empty=lambda: True)
-    assert runner.run([], False) == ["snapshot"]
+    assert runner.run([], False, runner.step_epoch.next()) == ["snapshot"]
     assert runner.change_journal.selected_plan() == target
     assert runner.platform_atoms.get("model.weights@1") is weight
     runner.platform_atoms.close()
@@ -163,7 +163,7 @@ def test_tp_collective_bearing_change_plans_restart_instead_of_unsafe_apply(monk
     assert "physical_kv" in report["affected_atoms"] and "cuda_graph" in report["affected_atoms"]
     with pytest.raises(ValueError, match="group restart"):
         runner.apply_atoms(target, base_identity=base, verify=lambda _: True, empty=lambda: True)
-    assert runner.apply_healthy(base) and runner.run([], False) == ["old"]
+    assert runner.apply_healthy(base) and runner.run([], False, runner.step_epoch.next()) == ["old"]
     runner.platform_atoms.close()
 
 
@@ -184,14 +184,14 @@ def test_worker_source_package_changes_helper_without_reallocating_weights(tmp_p
     base = runner.platform_atoms.plan.identity
     first = runner.stage_source("cuda_gqa", package)
     runner.apply_atoms(first, base_identity=base, verify=lambda _: True, empty=lambda: True)
-    assert runner.run([], False) == ["first"]
+    assert runner.run([], False, runner.step_epoch.next()) == ["first"]
     helper.write_text("name = 'second'\n")
     second = runner.stage_source("cuda_gqa", package)
     with pytest.raises(ChangeRejected):
         runner.apply_atoms(second, base_identity=first.identity, verify=lambda _: False, empty=lambda: True)
-    assert runner.run([], False) == ["first"]
+    assert runner.run([], False, runner.step_epoch.next()) == ["first"]
     runner.apply_atoms(second, base_identity=first.identity, verify=lambda _: True, empty=lambda: True)
-    assert runner.run([], False) == ["second"]
+    assert runner.run([], False, runner.step_epoch.next()) == ["second"]
     assert runner.platform_atoms.get("model.weights@1") is weight
     assert runner.change_journal.selected_plan() == second
     runner.platform_atoms.close()
@@ -201,7 +201,7 @@ def test_group_inspect_rejects_rank_at_earlier_step(monkeypatch):
     from nanoxpu.engine.rank_change import ChangeUncertain
     runner, _, _, _ = fixture(monkeypatch)
     runner.config.engine_generation = "generation"
-    runner.run([], False)
+    runner.run([], False, runner.step_epoch.next())
     assert runner.runtime_snapshot()["completed_steps"] == 1
     runner.world_size = 2
     peer_snapshot = dict(runner.runtime_snapshot(), rank=1, completed_steps=0)
@@ -211,3 +211,28 @@ def test_group_inspect_rejects_rank_at_earlier_step(monkeypatch):
     with pytest.raises(ChangeUncertain, match="do not match"):
         runner.inspect_group()
     assert not runner.apply_healthy()
+
+
+def test_rank_command_rejects_stale_skipped_and_wrong_generation_before_dispatch(monkeypatch):
+    from nanoxpu.execution_epoch import StepEpoch
+    runner, _, _, _ = fixture(monkeypatch)
+    runner.world_size = 2
+    dispatches = []
+    runner.write_shm = lambda *args: dispatches.append(args)
+    step = StepEpoch("g1", 1)
+    assert runner.call("run", [], False, step) == ["old"]
+    assert dispatches == [("run", [], False, step)]
+    for invalid in (None, step, StepEpoch("g1", 3), StepEpoch("old", 2), ("g1", 2)):
+        with pytest.raises(RuntimeError, match="step epoch mismatch"):
+            runner.call("run", [], False, invalid)
+    assert len(dispatches) == 1 and runner.step_epoch == step
+    with pytest.raises(ValueError, match="invalid execution"):
+        StepEpoch("g1", True)
+    runner.rank = 1
+    with pytest.raises(RuntimeError, match="step epoch mismatch"):
+        runner.call("run", [], False, step)
+    runner.step_executor = lambda *_: (_ for _ in ()).throw(RuntimeError("native failure"))
+    with pytest.raises(RuntimeError, match="native failure"):
+        runner.call("run", [], False, step.next())
+    assert runner.step_epoch == step
+    runner.platform_atoms.close()

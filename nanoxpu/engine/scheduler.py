@@ -1,5 +1,6 @@
 from nanoxpu.config import Config, scheduler_declarations
 from nanoxpu.context import ConfigStore
+from nanoxpu.execution_epoch import StepEpoch
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.engine.block_manager import BlockManager
 from nanoxpu.engine.policy import (FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission,
@@ -17,6 +18,7 @@ class Scheduler:
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
+        self.step_epoch = StepEpoch(getattr(config, "engine_generation", "standalone"), 0)
         self.block_size = config.kvcache_block_size
         self.context_store = context_store if context_store is not None else ConfigStore(scheduler_declarations(config))
         if (policy_atom == PREFILL) != (prefill_policy is None):
@@ -71,7 +73,16 @@ class Scheduler:
         result["used_blocks"] = len(self.block_manager.used_block_ids)
         result["policy_failed"] = self.policy_failed
         result["config_epoch"] = self.context_store.epoch
+        result.update(generation=self.step_epoch.generation, completed_steps=self.step_epoch.number)
         return result
+
+    def complete_step(self, step, seqs, token_ids, is_prefill):
+        self.atoms._check_owner()
+        self.step_epoch.next().require(step)
+        if len(token_ids) != len(seqs):
+            raise RuntimeError("missing or extra worker step outputs")
+        self.postprocess(seqs, token_ids, is_prefill)
+        self.step_epoch = step
 
     def apply_policies(self, *, base_identity, prefill, prefill_atom, decode, decode_atom,
                        quiesce, verify):

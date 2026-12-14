@@ -30,6 +30,7 @@ from nanoxpu.config import Config, config_store
 from nanoxpu.kernel_catalog import KernelCatalog, KernelSpec, KernelRequest
 from nanoxpu.utils.hashing import sha256_file
 from nanoxpu.engine.sequence import Sequence
+from nanoxpu.execution_epoch import StepEpoch
 from nanoxpu.models.qwen3 import Qwen3ForCausalLM
 from nanoxpu.layers.sampler import Sampler
 from nanoxpu.utils.loader import load_model
@@ -373,30 +374,34 @@ class ModelRunner:
         # notified. An invalid verifier must not strand a healthy group.
         snapshots = tuple(p for p in self.providers if isinstance(p.factory, SnapshotFactory))
         if self.world_size > 1:
-            self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout, base_epoch, snapshots)
+            self.channel.encode("_rank_change", target, base_identity, verify, "0" * 32, timeout, base_epoch,
+                                self.step_epoch, snapshots)
         processes = [report["process"] for report in self.inspect_group()]
+        step = self.step_epoch
         try:
             return coordinate(getattr(self, "change_peers", ()), base=base_identity, target=target.identity,
                               base_epoch=base_epoch, current_epoch=lambda: self.platform_atoms.epoch,
-                              prepare=lambda: self._prepare_change(target, base_identity, self.providers, empty),
+                              prepare=lambda: self.step_epoch == step and self._prepare_change(
+                                  target, base_identity, self.providers, empty),
                               dispatch=lambda tx, deadline, epoch: self.write_shm(
                                   "_rank_change", target, base_identity, verify, tx, deadline,
-                                  epoch, snapshots) if self.world_size > 1 else None,
+                                  epoch, step, snapshots) if self.world_size > 1 else None,
                               apply=lambda barrier: self._apply_local(
                                   target, base_identity=base_identity, verify=verify, empty=empty,
                                   before_commit=barrier, base_epoch=base_epoch),
                               healthy=self.apply_healthy, timeout=timeout, journal=self.change_journal,
-                              generation=self.config.engine_generation, trials=trials,
+                              generation=self.config.engine_generation, trials=trials, step_epoch=step.number,
                               plans=(self.platform_atoms.plan.public_dict(), target.public_dict()), processes=processes)
         except ChangeUncertain:
             self.change_failed = True
             self.step_executor = None
             raise
 
-    def _rank_change(self, target, base_identity, verify, txid, timeout, base_epoch, snapshots=()):
+    def _rank_change(self, target, base_identity, verify, txid, timeout, base_epoch, step, snapshots=()):
         if self.rank == 0:
             raise RuntimeError("rank zero is the change coordinator")
         def prepare():
+            self.step_epoch.require(step)
             providers = add_snapshots(self.providers, snapshots)
             return self._prepare_change(target, base_identity, providers, lambda: True)
 
@@ -435,10 +440,12 @@ class ModelRunner:
                     reply[:2] != (txid, "snapshot")):
                     raise ChangeUncertain("invalid rank snapshot acknowledgement")
                 snapshot = reply[2]
-                if (snapshot["rank"] != rank or snapshot["generation"] != local["generation"]
+                if (type(snapshot["rank"]) is not int or snapshot["rank"] != rank
+                    or snapshot["generation"] != local["generation"] or type(snapshot["epoch"]) is not int
                     or snapshot["plan_identity"] != local["plan_identity"] or snapshot["epoch"] != local["epoch"]
-                    or snapshot["completed_steps"] != local["completed_steps"] or not snapshot["ready"]
-                    or snapshot["change_failed"]):
+                    or type(snapshot["completed_steps"]) is not int
+                    or snapshot["completed_steps"] != local["completed_steps"] or snapshot["ready"] is not True
+                    or snapshot["change_failed"] is not False):
                     raise ChangeUncertain("rank identities or health do not match")
                 snapshots.append(snapshot)
             return snapshots
@@ -498,14 +505,21 @@ class ModelRunner:
             raise RuntimeError("worker change failed; process restart required")
         if method_name not in ("run", "exit", "_rank_change", "_rank_snapshot"):
             raise ValueError("unsupported worker command")
+        if method_name == "run":
+            self.step_epoch.next().require(args[2] if len(args) == 3 else None)
         if self.world_size > 1 and self.rank == 0:
             self.write_shm(method_name, *args)
         method = getattr(self, method_name, None)
         return method(*args)
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+    @property
+    def step_epoch(self):
+        return StepEpoch(self.config.engine_generation, self.completed_steps)
+
+    def run(self, seqs: list[Sequence], is_prefill: bool, step: StepEpoch) -> list[int]:
         if not self.apply_healthy() or self.step_executor is None:
             raise RuntimeError("worker composition unavailable")
+        self.step_epoch.next().require(step)
         result = self.step_executor(seqs, is_prefill)
-        self.completed_steps += 1
+        self.completed_steps = step.number
         return result
