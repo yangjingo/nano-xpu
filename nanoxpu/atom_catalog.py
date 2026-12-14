@@ -120,6 +120,7 @@ def worker_change(old, target, *, tp):
     impact = change_plan(old, target, rebuild_empty_state=("physical_kv",))
     affected = set(impact["affected_atoms"])
     restart = bool(affected & {"cuda_platform", "cuda_device", "cpu_device", "collective", "model_weights", "tp_channel"}
+                   or ("cpu" in old.capabilities and "warmup" in impact["changed_atoms"])
                    or any(s["action"] == "restart" for s in impact["state_actions"].values())
                    or (tp and affected - {"step"}))
     if restart:

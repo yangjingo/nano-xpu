@@ -11,6 +11,14 @@ PLANS = scope_plans()
 ROWS = contracts()["units"]
 
 
+def test_startup_only_warmup_is_not_an_online_cpu_operator():
+    warmup = ROWS["worker/cpu/tp1:warmup"]["registered_replacement"]
+    assert warmup["action"] == "restart_group"
+    assert "physical_kv" not in warmup["affected_atoms"]
+    assert ROWS["worker/cpu/tp1:cpu_gqa"]["registered_replacement"]["state_actions"]["physical_kv"] == {
+        "action": "retain_candidate", "kind": "state", "owner": "model-runner"}
+
+
 def instances(runtime):
     rows = {a["id"]: a for a in runtime.snapshot()["atoms"]}
     result = {key: row["instance_id"] for key, row in rows.items()}
