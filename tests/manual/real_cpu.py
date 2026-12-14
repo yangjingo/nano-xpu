@@ -88,8 +88,9 @@ def run_steps(llm, tokens, expected):
             "output_tokens_per_s": len(expected) / elapsed, "sampled_peak_rss_mib": rss / 2**20}
 
 
-def interrupt_commit(model, source, options, case, point):
+def interrupt_commit(model, source, options, case, point, threads):
     """Fault injection in a disposable CPU process before a decision or before Resume."""
+    torch.set_num_threads(threads)
     from nanoxpu.campaign import verify_candidate_step
     llm = LLM(model, **options)
     llm.apply_config("max_num_seqs", 1, base_epoch=0)
@@ -118,8 +119,9 @@ def exercise_takeover(root, model, case, point="commit"):
     from nanoxpu.campaign import verify_candidate_step
     options = dict(device="cpu", instance_id="r5-takeover-" + point, max_num_seqs=2, track_trial=point != "pending",
                    max_model_len=512, max_num_batched_tokens=128, cpu_kv_blocks=8)
+    threads = torch.get_num_threads()
     process = multiprocessing.get_context("spawn").Process(
-        target=interrupt_commit, args=(model, root / "candidate.py", options, case, point))
+        target=interrupt_commit, args=(model, root / "candidate.py", options, case, point, threads))
     process.start()
     try:
         process.join(120)
@@ -143,12 +145,21 @@ def exercise_takeover(root, model, case, point="commit"):
         assert reports[0]["epoch"] == epoch and reports[0]["plan_identity"] == lost[expected]
         return verify_candidate_step(runner=runner, values={"exec.step@1": runner.step_executor}, cases=[case])
 
+    def reject(field, **changes):
+        try:
+            LLM.recover_group(model, txid=lost["txid"], verify=verify, **dict(options, **changes))
+        except ValueError as exc:
+            assert str(exc) == "recovery execution context mismatch: " + field, str(exc)
+            assert journal.read() == lost
+        else:
+            raise AssertionError("takeover accepted changed " + field)
+
+    reject("launch.cpu_kv_blocks", cpu_kv_blocks=9)
     try:
-        LLM.recover_group(model, txid=lost["txid"], verify=verify, **dict(options, cpu_kv_blocks=9))
-    except ValueError as exc:
-        assert "execution context mismatch" in str(exc) and journal.read() == lost
-    else:
-        raise AssertionError("takeover accepted changed layout")
+        torch.set_num_threads(1 if threads != 1 else 2)
+        reject("hardware.threads")
+    finally:
+        torch.set_num_threads(threads)
     llm = LLM.recover_group(model, txid=lost["txid"], verify=verify, **options)
     try:
         assert llm.scheduler.max_num_seqs == 1
@@ -164,7 +175,8 @@ def exercise_takeover(root, model, case, point="commit"):
         return {"transaction": lost["txid"], "lost_pid": process.pid, "new_pid": os.getpid(),
                 "prior_safe_point": resumed["prior_safe_point"], "restart_step": resumed["step_epoch"],
                 "epoch": epoch, "identity": resumed["identity"], "phase": resumed["phase"],
-                "decision": resumed["decision"], "trial": lost["trials"][expected], "wrong_layout_rejected": True}
+                "decision": resumed["decision"], "trial": lost["trials"][expected], "threads": threads,
+                "wrong_layout_rejected": True, "wrong_threads_rejected": True}
     finally:
         llm.exit()
 

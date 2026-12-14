@@ -87,10 +87,9 @@ class LLMEngine:
         if recovering and config.device == "cpu" and not context:
             raise ValueError("CPU recovery requires a recorded execution context")
         if context:
-            from nanoxpu.trial import digest, launch_settings
-            if (context["startup"] != digest(self._startup) or not previous.get("trials")
-                    or context["launch"] != launch_settings(config, config.scheduler_policy)):
-                raise ValueError("recovery execution context mismatch")
+            from nanoxpu.trial import launch_settings, validate_recovery
+            validate_recovery(context, previous.get("trials"), self._startup,
+                              launch_settings(config, config.scheduler_policy))
         if restart_candidate and not recovering:
             raise ValueError("restart candidate requires a pending journal")
         if worker_manifest is None and previous is not None:
@@ -401,14 +400,14 @@ class LLMEngine:
     def _recovery_evidence(self, target):
         if self._startup is None:
             return {}
-        from nanoxpu.trial import digest, group_record
+        from nanoxpu.trial import digest, group_record, startup_fields
         record = group_record(self, self.inspect_atoms(), self._startup)
         inputs = record["inputs"]
         candidate = {**inputs, "worker": target.public_dict(),
                      "kernel_locks": self.model_runner.plan_kernel_locks(target)}
         return {"trials": {"base": record["identity"], "target": digest(candidate)},
                 "context": {"launch": inputs["launch"], "limit": inputs["max_num_seqs"],
-                            "startup": digest(self._startup)}}
+                            "startup": digest(self._startup), "fields": startup_fields(self._startup)}}
 
     def _execute_worker(self, target, base_identity, verify, base_epoch):
         options = self._recovery_evidence(target)

@@ -18,6 +18,32 @@ def digest(value):
                                      allow_nan=False).encode()).hexdigest()
 
 
+def startup_fields(startup):
+    """Diagnostic hashes, never a substitute for the complete startup digest."""
+    fields = {k: digest(v) for k, v in startup.items() if k != "hardware"}
+    fields.update({"hardware." + k: digest(v) for k, v in startup["hardware"].items()})
+    return fields
+
+
+def validate_recovery(context, trials, startup, launch):
+    """Reject drift before claiming the journal; report names, not model or host values."""
+    mismatch = []
+    if startup is None or context.get("startup") != digest(startup):
+        recorded = context.get("fields", {})
+        if startup is not None and recorded:
+            mismatch.extend(k for k, v in startup_fields(startup).items() if recorded.get(k) != v)
+        if not mismatch:
+            mismatch.append("startup")
+    if not trials:
+        mismatch.append("trials")
+    previous = context.get("launch")
+    if previous != launch:
+        changed = ["launch." + k for k, v in launch.items() if not isinstance(previous, dict) or previous.get(k) != v]
+        mismatch.extend(changed or ["launch"])
+    if mismatch:
+        raise ValueError("recovery execution context mismatch: " + ", ".join(mismatch))
+
+
 def startup_inputs(config, *, untracked=False):
     import torch
 
