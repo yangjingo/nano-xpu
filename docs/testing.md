@@ -1,6 +1,6 @@
 # CPU 验证指南与结果
 
-本页集中记录复现方式、历史 S0 与当前 CPU 验证。CI 安装、完整测试和 Linux 集成命令见 [CI 指南](ci.md)，部署操作见 [部署说明](deployment.md)。测试引擎不会加载 Qwen，CPU 结果不能代替真实模型、CUDA/NCCL、NIXL 或跨机验收。
+本页记录 [CPU P0/R5 合入验收](#cpu-p0-results)、[真实 Qwen3 复现](#real-qwen3-cpu-acceptance)与历史结果。基础测试使用测试引擎；真实模型和公开部署入口单独验证。CI 安装与 Linux 集成命令见 [CI 指南](ci.md)，部署操作见 [部署说明](deployment.md)。CPU 结果不能代替设备或跨机验收。
 
 ## Windows 本地复现
 
@@ -34,7 +34,7 @@ Linux 请求检查也先按[请求示例](../examples/server.md#qwen-请求检�
 
 原始 `cpu-test-results.xml` 与旧说明保存在工作区 `output/rfc-cleanup-20261115/`；旧文档也可从 Git 历史追溯。原始 XML、运行日志及发布记录不放入 RFC 目录。
 
-## 当前 CPU 部署验证
+## 2026-11-16 CPU 部署验证（历史）
 
 2026-11-16 首轮修正已推送，服务实现 #4 已合入，文档分支的 18 项真实 Linux 集成已通过；后续发现的退出竞态已本地修正，尚未推送。最新状态见下方“第二轮托管 CI 与退出竞态”，本节原有结果仅代表当时的 Windows 验证快照。
 
@@ -112,7 +112,7 @@ P/D controller 正向用例在测试内部注入 `cpu-test` 期望能力，与 w
 
 [`src/server.rs::build_app` 的路由注册及 `list_workers_rest`](https://github.com/vllm-project/router/blob/07c20da66c255ba65a97ab531f9fb5f60413a7d4/src/server.rs) 提供 `/health` 和 `/workers`，没有自身 `/ready`。controller 核对完整 worker URL/角色和健康标记；`--health-check-endpoint /ready` 是 router 检查后端 worker 的地址。这项实现当前只经探测夹具验证。
 
-## 必须继续的验收
+## 2026-11-16 待验收项（历史）
 
 1. 在 Linux 构建固定源码 router，实际执行上述 18 项集成，记录通过或修复真实失败。当前 Windows 无可用 Linux 环境，collect-only 不是运行证据。
 2. 发布前提供最终 diff/PR 预览；用户确认后运行新 CI，核对 job、gate 和制品，再回填托管结果。不得用 skip 处理缺少的 router 或 SSH。
@@ -413,7 +413,7 @@ R5 流式 Force Drain 补充：单 rank colocated SSE producer 使用 event-loop
 
 ### R5 事务与 Agent RSI 验收
 
-2026-12-13 本地复验提交 `b2dae8592568a2215270d380faccb292b3ef25d8`。
+2026-12-13 本地复验提交 `b2dae8592568a2215270d380faccb292b3ef25d8`，仅作历史对照。当前基线见 [Qwen3 合入验收](#cpu-p0-results)。
 
 - CPU 测试 491 项全部通过，JUnit 校验无跳过。另有 8 项 CI 脚本测试通过。
   Ruff、compileall、atoms、inventory 检查通过，生产代码 10,240 / 12,000 行。
@@ -472,7 +472,7 @@ Worker 的事务、实例和代次，超时保留原组与账本。原请求自�
 | Scheduler | `tests/engine/test_atom_scheduler.py`、`test_scheduler_regressions.py`：整批验证 prefill、decode 与抢占。检查等待队列、运行队列、前缀索引、空闲顺序、共享块引用，以及小批量下的调度上限。 |
 | R1–R4 契约 | `tests/test_component_matrix.py`：16 个作用域、65 份声明、127 个位置。用模拟资源检查初始化失败、清理与重新构造。31 个空载替换和 4 个策略重绑还验证拒绝、恢复和成功提交；44 个执行组重启和 48 个冷重启要求重新分配资源。没有在 CUDA 或 P/D 硬件上执行这张表。 |
 | CPU 组件 | `tests/manual/cpu_slots.py`：逐个替换 FFN、Batch、GQA、Dense、Pointwise、Sampler、ModelExecution、Step。记录实际调用，验证拒绝后、提交后和恢复基线后的 token，核对权重和 KV 地址。Warmup 从新进程启动时执行；另测 HostStep 和 Decode。探针转调用原实现，不是外部 Agent 生成的独立算子。 |
-| R5 接管 | `tests/manual/real_cpu.py`：生成 8 步后，在决定落盘前、Abort 或 Commit 落盘后分别让进程退出。错误 KV 容量必须被拒绝；新一代从 step 0 启动，前两种恢复基线，后一种恢复候选。用 HF 参考检查输出，并核对启动容量 2、有效并发数 1。 |
+| R5 接管 | `tests/manual/real_cpu.py`：生成 8 步后，在决定落盘前、Abort 或 Commit 落盘后分别让进程退出。KV 容量或线程数不符时必须拒绝接管，且不得改写事务记录；新一代从 step 0 启动，前两种恢复基线，后一种恢复候选。用 HF 参考检查输出，并核对启动容量 2、有效并发数 1。 |
 | 排空 | `tests/manual/cpu_drain.py`：真实 CPU 引擎在第一个 step 后等待测试信号，忙时默认拒绝；wait 保留旧请求，force 在步边界中止。检查持久回执、排空时的新请求、完成后 KV 归还和再次推理。部署侧 `tests/deployment/test_evolution.py` 注入回执与账本错误，缺证据不得停止原组。 |
 
 复验命令见[真实模型 CPU](#real-qwen3-cpu-acceptance)和 [CI 指南](ci.md)。
@@ -483,10 +483,37 @@ Worker 的事务、实例和代次，超时保留原组与账本。原请求自�
 单机 localhost SSH 不能证明跨机恢复。真实多轮 Agent 对照与任务扩展按
 [R6.4、R6.5](roadmap.md#r6cpu-上的多轮代码实验)另行验收。
 
+<a id="cpu-p0-results"></a>
+
+### 2026-12-14 CPU P0/R5 合入验收
+
+[PR #14](https://github.com/yangjingo/nano-xpu/pull/14) 合入后的
+[main 提交 `d6bf643`](https://github.com/yangjingo/nano-xpu/commit/d6bf64319f4a46e0e189f673a80516352ba47863)
+通过 [CI #205 的 ci-gate](https://github.com/yangjingo/nano-xpu/actions/runs/49203366735/job/151369986213)。
+以下是该提交的 Linux 结果，三份 JUnit 均无失败、错误或跳过。真实模型使用
+[固定的 Qwen3-0.6B 权重](#real-qwen3-cpu-acceptance)、4 线程、FP32 greedy。
+
+| 证据 | 实测结果 |
+| --- | --- |
+| [静态检查](https://github.com/yangjingo/nano-xpu/actions/runs/49203366735/job/151365846812) | 第一方生产代码 11,056 / 12,000 非空行。 |
+| [基础回归](https://github.com/yangjingo/nano-xpu/actions/runs/49203366735/job/151365847240) | 738 项通过，已包含 127 个契约位置的模拟资源测试。 |
+| [真实模型](https://github.com/yangjingo/nano-xpu/actions/runs/49203366735/job/151365847264) | 8 个 Worker 组件探针和短、长两例独立冷验通过。三个崩溃点均拒绝错误 KV 容量和线程数；正确接管后 epoch 分别为 0、0、1。排空时 wait 让旧请求完成（8 步，HTTP 200），force 在第 1 步后中止旧请求（HTTP 503），两者均能再次推理。 |
+| [Router、SSH 与公开服务](https://github.com/yangjingo/nano-xpu/actions/runs/49203366735/job/151365847309) | 19 项 Linux 集成和 2 项真实模型启动通过。纯 CLI 和 YAML 两种入口的 JSON、SSE 都返回 `The capital of France is **Paris**`（8 个生成 token），流以 `[DONE]` 结束。重复排空的回执一致；下线后两角色均为 STOPPED，端口关闭。 |
+
+同一提交在 Windows x64 / Python 3.12.13 上复跑 738 项基础测试和真实模型专项。
+两端 HF 参考文件 SHA-256 均为 `dd31a23fd9ff44adfb605e96889a5040b51a6afb56e8367bc12b5cc873d79a35`。
+本地使用 `python -m nanoxpu`，依赖与 Linux 锁定环境有差异；公开 CLI、Router 与 SSH 的结论仅来自 Linux。
+这次验收只判断单机 CPU 正确性，不包含性能、跨机恢复、GPU/NPU、真实 P/D 或外部 Agent 对照。
+
+**合入后新增的回归**（不计入 #205）：运行上面的 `tests.manual.real_cpu` 时，先核对独立进程的成功收据与 HF 参考摘要，再复制参考并只改错长输入的最后一个期望 token。
+第二次冷验必须明确报 token 不一致，退出码为 1，不生成拒绝用例的收据，原成功收据内容不变。全部满足后报告才记录 `wrong_token_rejected: true`。
+
+### 早期分阶段结果
+
 2026-12-14 本地分阶段记录：`cd4d31282982255ce821e69a9d42f35c0ac50347`
 在 Windows x64 / Python 3.12.13 / PyTorch 2.7.1+cpu / Transformers 4.57.6、
 4 线程、FP32 greedy 上通过 706 项 CPU 回归及上述固定 Qwen3-0.6B 的
 8 个 Worker 组件探针、3 个崩溃点和独立冷验。长输入的 prefill 分块为
 128、128、76；复用前缀后只处理 76。HTTP 和 8 段 SSE 文本一致。
 该提交尚不含在途请求探针与后续小预算修复。本机使用 regex 2026.5.9 和
-MarkupSafe 3.0.4，非 Linux 锁定环境。最终提交按 PR 的 CI 和 JUnit 制品单独核验。
+MarkupSafe 3.0.4，非 Linux 锁定环境。

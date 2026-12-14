@@ -379,6 +379,38 @@ def exercise_http(root, model, expected, tokenizer, router):
         return output
 
 
+def check_cold_verification(root, model, reference, identity):
+    def verify(path, receipt, state):
+        return subprocess.run(
+            [sys.executable, "-m", "nanoxpu", "evolve", "verify-trial", str(root / "archive" / "trial.json"),
+             "--model", model, "--reference", str(path), "--receipt", str(receipt)],
+            timeout=180, capture_output=True, text=True,
+            env={**os.environ, "NANO_XPU_STATE_DIR": str(root / state)})
+
+    receipt = root / "cold.json"
+    accepted = verify(reference, receipt, "independent-state")
+    assert accepted.returncode == 0, accepted.stderr
+    proof = json.loads(receipt.read_text(encoding="utf-8"))
+    cases = json.loads(reference.read_text(encoding="utf-8"))
+    assert proof == json.loads(accepted.stdout)
+    assert proof["status"] == "cold_verified" and proof["identity"] == identity
+    assert proof["reference_sha256"] == sha256_file(reference) and proof["cases"] == len(cases) == 2
+    assert proof["pid"] > 0 and proof["pid"] != os.getpid()
+
+    # Change only the final expected token of the long case, never the HF reference itself.
+    cases[-1]["expected_ids"][-1] ^= 1
+    wrong = root / "wrong-reference.json"
+    wrong.write_text(json.dumps(cases), encoding="utf-8")
+    rejected_receipt = root / "rejected.json"
+    rejected = verify(wrong, rejected_receipt, "rejection-state")
+    assert rejected.returncode == 1, rejected.stderr
+    mismatch = "evolution failed: cold greedy token IDs differ from independent reference"
+    assert mismatch in rejected.stderr.splitlines(), rejected.stderr
+    assert not rejected_receipt.exists()
+    assert json.loads(receipt.read_text(encoding="utf-8")) == proof
+    return proof
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model", type=Path)
@@ -408,13 +440,8 @@ def main():
         reference_path.write_text(json.dumps(refs), encoding="utf-8")
         if args.reference_output:
             args.reference_output.write_bytes(reference_path.read_bytes())
-        cold = subprocess.check_output([sys.executable, "-m", "nanoxpu", "evolve", "verify-trial",
-            str(root / "archive" / "trial.json"), "--model", model, "--reference", str(reference_path),
-            "--receipt", str(root / "cold.json")], timeout=180, text=True,
-            env={**os.environ, "NANO_XPU_STATE_DIR": str(root / "independent-state")})
-        report["cold_verification"] = json.loads(cold)
-        assert report["cold_verification"]["identity"] == report["trial_identity"]
-        assert report["cold_verification"]["pid"] != os.getpid()
+        report["cold_verification"] = check_cold_verification(root, model, reference_path, report["trial_identity"])
+        report["wrong_token_rejected"] = True
         slots = subprocess.check_output([sys.executable, "-m", "tests.manual.cpu_slots", model, str(reference_path)],
             timeout=300, text=True, env={**os.environ, "NANO_XPU_STATE_DIR": str(root / "slot-state")})
         report["component_probes"] = json.loads(slots)

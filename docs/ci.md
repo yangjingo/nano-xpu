@@ -1,24 +1,25 @@
 # CPU 功能与集成 CI
 
-状态：2026-11-16。原基础工作流在 [main 的运行](https://github.com/yangjingo/nano-xpu/actions/runs/43700398954)中已通过。当前分支新增部署与阶段控制测试、真实 router/SSH 集成 job；本地基础测试通过，新增 Linux 集成尚未运行，分支保护设置未核验。
+[CPU P0/R5 合入验收](testing.md#cpu-p0-results)记录了 `d6bf643` 的 Linux 结果，包括真实 Qwen3-0.6B 和两种公开 `serve` 入口。新提交必须重新运行 CI。
 
 ## 目标与执行路径
 
 工作流位于 `.github/workflows/`，构建 router、检查 JUnit 的脚本及检查依赖集中在 `.github/ci/`；根目录不再单列 `ci/`。功能测试统一位于 `tests/`，按受测模块分类；真实跨组件验证放在 `tests/integration/`。组织方式与对照版本见 [测试目录指南](../tests/README.md)。
 
-每个 PR 都应得到一份明确的基础功能结论。第一阶段在 Ubuntu 24.04、Python 3.12 上运行全部 CPU 测试，不按路径跳过文档 PR，也不依赖 GPU、模型下载或私有 Secret。当前使用 `tests/requirements-cpu.txt`，仅用 `--no-deps` 安装本项目 wheel；这不是生产推理环境。
+Ubuntu 24.04 / Python 3.12 上的 CPU 验收不依赖 GPU，也不按路径跳过文档 PR。基础回归仅安装测试依赖和 `--no-deps` 的项目 wheel；真实模型与集成任务还会下载固定版本的公开权重。
 
-工作流 `.github/workflows/ci.yml` 响应 PR、main push 和手动运行，三个任务独立执行：
+工作流 `.github/workflows/ci.yml` 响应 PR、main push 和手动运行，四个任务独立执行：
 
-- `static`：Ruff、Python 编译、actionlint 和 CI 报告校验器测试。
-- `cpu`：构建并安装 wheel，从 Markdown 提取示例到临时目录，检查源码目录外的 CLI/plan，执行 `tests/` 中除 `integration/` 外的全部基础用例。
-- `cpu-integration`：从固定源码构建真实 vllm-router，在 Linux 上启动独立 sshd，执行 `tests/integration/` 的真实进程、HTTP、SSH 和 controller 测试。
+- `static`：生产代码预算、Ruff、Python 编译、CI 脚本测试、有限状态协议与缺失屏障反例、actionlint。
+- `cpu`：构建并安装 wheel，从 Markdown 提取示例到临时目录，检查源码目录外的 CLI/plan，执行 `tests/` 中除 `integration/` 外的全部基础用例，并验证整仓快照。
+- `cpu-model`：运行真实 Qwen3-0.6B CPU 专项、独立冷验、配置和 GQA 候选对照、固定脚本的两轮反馈实验。
+- `cpu-integration`：从固定源码构建真实 vllm-router，在 Linux 上启动独立 sshd，执行 `tests/integration/` 的真实进程、HTTP、SSH 和 controller 测试。再通过纯 CLI 和 YAML 两种入口启动真实模型，用 `curl` 验证 JSON、SSE、排空和关停。
 
-`ci-gate` 等待三个任务，只接受全部为 `success`。失败、取消或任务被跳过都不能得到成功汇总结论。集成构建最多使用 90 分钟，测试步骤另限 15 分钟；当前没有缓存 router 二进制或 Rust 构建结果，首次托管运行后再依据实测决定是否优化。
+`ci-gate` 等待四个任务，只接受全部为 `success`。失败、取消或任务被跳过都不能得到成功汇总结论。
 
-两套 CPU 测试都必须收集到用例，且没有失败、错误或跳过。JUnit 校验不会替代 pytest 的退出码。报告和子进程日志随本次运行上传，保留 7 天；安装或收集阶段失败可能没有完整报告，但仍必须使任务失败。只缓存 pip 下载，不缓存测试结果。一般 CPU 用例按职责放进 `tests/server/`、`tests/engine/`、`tests/deployment/`、`tests/kv/`，依赖 Linux/router/sshd 的用例放进 `tests/integration/`；缺失先决条件直接失败，不能用 skip 绕过。
+基础回归、Router/SSH 集成和真实模型 `serve` 的三份 JUnit 都必须非空，且没有失败、错误或跳过。JUnit 校验不会替代 pytest 的退出码。模型专项还检查进程退出码、JSON 报告和独立收据。报告及选定日志保留 7 天；安装或收集失败可能没有完整报告，但仍必须使任务失败。
 
-当前范围还覆盖部署配置、进程所有权、运行包来源、失败回滚、角色 HTTP、KV 描述符、lease 回收与 CPU 阶段控制。模型计算和 KV 传输使用明确的测试实现，不证明 Qwen 数值正确、CUDA Graph、TP/NCCL、NIXL、跨机真实 P/D 或吞吐收益。详细边界见 [CPU 部署验证记录](testing.md)。
+模型专项与公开部署使用真实权重，P/D 阶段控制用例的 KV 复制仍是 CPU 数组测试；两者均不证明 CUDA Graph、TP/NCCL、NIXL、跨机真实 P/D 或吞吐收益。
 
 ## 参考与取舍
 
@@ -33,9 +34,13 @@
 
 例如 PR 修改了请求取消逻辑：GitHub 检出该次待测提交，CPU job 安装其 wheel，pytest 发起一次请求并取消等待，测试引擎继续运行；用例确认后台完成前不会放出槽位。pytest 把断言结果写入 JUnit，校验器拒绝空跑、失败或跳过，job 结果再交给 `ci-gate`。报告只属于当前 run/attempt，不从缓存读取旧的通过结果。
 
-为什么有效？它用可重复的请求与状态变化检查基础行为，并把错误沿退出码传到汇总。哪里无效？桩不执行模型或设备操作。代价在哪里？所有 PR 都运行便宜测试，换来较少的选测规则。怎样证伪？注入断言失败、空报告、skip 和取消状态，任何一种还能得到通过就是 CI 缺陷。Windows 与 Ubuntu 的实际差异已在托管运行中暴露；运行链接、真实通过与失败及后续修复状态见 testing.md。
+为什么有效？它用可重复的请求与状态变化检查基础行为，并把错误沿退出码传到汇总。哪里无效？桩不执行模型或设备操作。代价在哪里？完整执行会额外构建 Router 和下载模型，基础检查可独立反馈结果。怎样证伪？注入断言失败、空报告、skip 和取消状态，任何一种还能得到通过就是 CI 缺陷。Windows 与 Ubuntu 的实际差异已在托管运行中暴露；运行链接、真实通过与失败及后续修复状态见 testing.md。
 
 ## 验收设计与结果
+
+在 `d6bf643` 上，本地用工作流中的 `ci-gate` 判定脚本遍历四个任务的 `success`、`failure`、`skipped`、`cancelled` 组合：256 种中仅全部成功的 1 种放行。此检查只验证脚本逻辑，不模拟 GitHub 调度。实际任务结果见 [main CI #205](https://github.com/yangjingo/nano-xpu/actions/runs/49203366735)。
+
+### 2026-11 首轮 CI 记录（历史，三个上游任务）
 
 | 用例 | 输入与步骤 | 通过标准 | 实际结果 |
 |---|---|---|---|
@@ -59,6 +64,7 @@
 python3.12 -m venv .venv-server
 source .venv-server/bin/activate
 python -m pip install -r .github/ci/requirements.txt -r tests/requirements-cpu.txt
+python .github/ci/code_budget.py
 python -m ruff check .
 python -m compileall -q nanoxpu tests .github/ci
 python -m unittest discover -s .github/ci -p 'test_*.py' -v
@@ -87,9 +93,19 @@ python -m pytest -q tests/integration --strict-markers --junitxml=artifacts/cpu-
 python .github/ci/check_junit.py artifacts/cpu-integration.xml
 ```
 
-SSH 测试通过 `sudo -n` 启动仅监听 localhost 随机高位端口的独立 sshd，不修改系统 SSH 配置。测试临时生成 host/client key，以专用 known_hosts 验证主机身份；关闭时只停止核对过身份的测试 daemon。密钥和运行状态保存在当前用户 home 下的独立私有临时目录，使授权文件的祖先路径满足 `StrictModes yes`，不用可被其他用户写入的 `/tmp`。artifact 只上传列出的日志、JUnit、安装清单、router 构建来源和 help；不上传临时目录。controller 测试使用独立、已提交的临时源码副本检查实际 helper/worker 的导入来源，生产 CLI 不增加 CPU 模拟开关。
+单独复现 `cpu-model` 时，在干净的 Linux / Python 3.12 虚拟环境中执行：
 
-本地可审阅的工作流与模板准备完成后，按仓库发布规范校核并推送。在 GitHub 完成一次成功运行后，把 job 名 `ci-gate` 配为 main 的 required status check，并确认来源为 GitHub Actions；YAML 自身不会设置分支保护。Issue 模板进入默认分支后才出现在新建选择页。当前不配置自动合入、远程发布、标签或人员指派。
+```bash
+mkdir -p artifacts
+python -m pip install -r .github/ci/requirements.txt
+bash .github/ci/real_cpu.sh
+```
+
+复现公开服务时，完成上面的 Router 构建与集成测试后，运行 `bash .github/ci/real_cpu.sh --serve --router "$NANO_XPU_ROUTER_BIN"`。脚本会安装模型依赖、下载固定权重并写入 `artifacts/`；两类任务请用独立的干净工作目录，避免混用报告。
+
+SSH 测试通过 `sudo -n` 启动仅监听 localhost 随机高位端口的独立 sshd，不修改系统 SSH 配置。测试临时生成 host/client key，以专用 known_hosts 验证主机身份；关闭时只停止核对过身份的测试 daemon。密钥和运行状态保存在当前用户 home 下的独立私有临时目录，使授权文件的祖先路径满足 `StrictModes yes`，不用可被其他用户写入的 `/tmp`。集成任务只上传列出的日志、JUnit、模型与部署报告、安装清单、router 构建来源和 help，不上传密钥和私有运行状态。controller 测试使用独立、已提交的临时源码副本检查实际 helper/worker 的导入来源，生产 CLI 不增加 CPU 模拟开关。
+
+`ci-gate` 是供分支保护使用的固定检查名。YAML 自身不会设置分支保护，是否强制要求此检查以仓库规则为准。
 
 PR 只取消同一 PR 的旧运行；push/手动运行使用各自 run ID。job 有超时限制。任务使用 GitHub 托管 runner 和只读仓库权限，checkout 不持久化凭据。Actions 固定到完整提交；更改固定版本时重新验证。若以后启用 merge queue，需补充 `merge_group` 事件及其验收；本版没有宣称支持队列合入。
 
