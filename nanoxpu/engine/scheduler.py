@@ -18,6 +18,7 @@ class Scheduler:
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
+        self.vocab_size = getattr(getattr(config, "hf_config", None), "vocab_size", None)
         self.step_epoch = StepEpoch(getattr(config, "engine_generation", "standalone"), 0)
         self.block_size = config.kvcache_block_size
         self.context_store = context_store if context_store is not None else ConfigStore(scheduler_declarations(config))
@@ -89,8 +90,10 @@ class Scheduler:
     def complete_step(self, step, seqs, token_ids, is_prefill):
         self.atoms._check_owner()
         self.step_epoch.next().require(step)
-        if len(token_ids) != len(seqs):
-            raise RuntimeError("missing or extra worker step outputs")
+        if (not isinstance(token_ids, (list, tuple)) or len(token_ids) != len(seqs)
+                or any(type(t) is not int or t < 0 or (self.vocab_size is not None and t >= self.vocab_size)
+                       for t in token_ids)):
+            raise RuntimeError("missing, extra or invalid worker step outputs")
         self.postprocess(seqs, token_ids, is_prefill)
         self.step_epoch = step
 
@@ -154,7 +157,7 @@ class Scheduler:
 
     def schedule(self) -> tuple[list[Sequence], bool]:
         self.atoms._check_owner()
-        if self._changing_policy:
+        if self._changing_policy or not self.atoms.ready:
             raise RuntimeError("scheduler admission is closed during policy change")
         if self.policy_failed:
             raise RuntimeError("scheduler policy failed; discard candidate and restart")
@@ -163,6 +166,10 @@ class Scheduler:
 
         admissions = []
         for seq, cached in self.block_manager.preview_admissions(self.waiting):
+            # A partially prefilled request already owns its slot, even when a
+            # live limit reduction temporarily leaves more owners than slots.
+            if cached is not None and len(self.running) + len(admissions) >= self.max_num_seqs:
+                break
             remaining = self.max_num_batched_tokens - num_batched_tokens
             num_tokens = seq.num_tokens - (seq.num_cached_tokens if cached is None else cached * self.block_size)
             try:
@@ -195,7 +202,7 @@ class Scheduler:
         remaining = list(self.running)
         victims, released = [], {}
         free = len(self.block_manager.free_block_ids)
-        while remaining and len(scheduled_seqs) < self.max_num_seqs:
+        while remaining and len(scheduled_seqs) < min(self.max_num_seqs, self.max_num_batched_tokens):
             seq = self._select(remaining)
             remaining.remove(seq)
             needed = max(0, seq.num_blocks - len(seq.block_table))

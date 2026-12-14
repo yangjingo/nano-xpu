@@ -68,6 +68,47 @@ def test_multiple_sequences_finish_and_release_all_references():
     assert all(seq.status == SequenceStatus.FINISHED and seq.num_completion_tokens == 3 for seq in sequences)
 
 
+@pytest.mark.parametrize("budget,limit,blocks", [(1, 3, 6), (2, 3, 4), (5, 1, 4), (8, 2, 3)])
+def test_all_steps_obey_both_token_and_active_request_limits(budget, limit, blocks):
+    engine = scheduler(blocks=blocks, budget=budget, sequences=limit)
+    requests = [Sequence([i] * 3, SamplingParams(max_tokens=4)) for i in range(5)]
+    for seq in requests:
+        engine.add(seq)
+    for _ in range(80):
+        if engine.is_finished():
+            break
+        batch, prefill = engine.schedule()
+        assert 0 < sum(seq.num_scheduled_tokens for seq in batch) <= budget
+        assert sum(bool(s.block_table) for s in requests) <= limit
+        engine.complete_step(engine.step_epoch.next(), batch, [42] * len(batch), prefill)
+        for block in engine.block_manager.blocks:
+            assert block.ref_count == sum(block.block_id in s.block_table for s in requests)
+    assert engine.is_finished() and all(s.completion_token_ids == [42] * 4 for s in requests)
+    assert not engine.block_manager.used_block_ids
+    engine.close()
+
+
+def test_tightening_limit_allows_admitted_partial_prefill_to_finish_without_new_admissions():
+    engine = scheduler(blocks=3, budget=4, sequences=2)
+    first, partial, pending = [Sequence([i] * n, SamplingParams(max_tokens=2))
+                               for i, n in ((1, 3), (2, 5), (3, 1))]
+    for seq in (first, partial, pending):
+        engine.add(seq)
+    for seq in (first, partial):
+        batch, prefill = engine.schedule()
+        assert prefill and batch == [seq]
+        engine.postprocess(batch, [42], True)
+    assert partial.num_cached_tokens == 4 and partial.block_table
+    store = engine.context_store
+    store.commit(store.stage({"max_num_seqs": 1}, base_epoch=0))
+    batch, prefill = engine.schedule()
+    assert prefill and batch == [partial] and not pending.block_table
+    engine.postprocess(batch, [42], True)
+    run_to_completion(engine)
+    assert all(s.completion_token_ids == [42, 42] for s in (first, partial, pending))
+    engine.close()
+
+
 def test_memory_pressure_preempts_and_resumes_without_duplicate_output():
     engine = scheduler(blocks=3, budget=8)
     first = Sequence([1, 2, 3, 4], SamplingParams(max_tokens=2))
@@ -85,6 +126,25 @@ def test_memory_pressure_preempts_and_resumes_without_duplicate_output():
     run_to_completion(engine, token=52)
     assert first.completion_token_ids == [41, 42]
     assert second.completion_token_ids == [51, 52]
+
+
+@pytest.mark.parametrize("tokens", [None, [], [42], [42, 43, 44], [42, False], [42, -1], [42, 100], [42, None]])
+def test_incomplete_or_invalid_worker_output_never_publishes_a_partial_batch(tokens):
+    engine = scheduler(blocks=2, budget=8)
+    engine.vocab_size = 100
+    for token in (1, 2):
+        engine.add(Sequence([token] * 4, SamplingParams(max_tokens=1)))
+    batch, prefill = engine.schedule()
+    with pytest.raises(RuntimeError, match="step outputs"):
+        engine.complete_step(engine.step_epoch.next(), batch, tokens, prefill)
+    assert engine.step_epoch.number == 0 and len(engine.running) == 2
+    assert [s.num_cached_tokens for s in batch] == [0, 0]
+    assert not engine.block_manager.hash_to_block_id and len(engine.block_manager.used_block_ids) == 2
+    for seq in batch:
+        assert seq.num_completion_tokens == 0
+        engine.cancel(seq)
+    assert engine.is_finished() and not engine.block_manager.used_block_ids
+    engine.close()
 
 
 @pytest.mark.parametrize("ignore_eos,expected", [(False, 1), (True, 3)])
