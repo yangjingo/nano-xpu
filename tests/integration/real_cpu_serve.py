@@ -5,17 +5,42 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+from uuid import uuid4
 
 import pytest
 import yaml
 
+from nanoxpu.deployment.controller import Controller
 from nanoxpu.deployment.ledger import DeploymentLedger
+from nanoxpu.deployment.node_drain import require_receipt
 from nanoxpu.deployment.schema import load_config
 from nanoxpu.runtime_identity import runtime_identity
 from nanoxpu.utils.hashing import sha256_file
 from tests.helpers.process import ROOT, free_port
 from tests.integration.test_ssh_controller import ssh_host  # Shared localhost SSH fixture.
 from tests.manual.real_cpu import MAX_TOKENS, MESSAGES, MODEL_ID, REVISION, WEIGHTS, validate_stream
+
+
+def drain_served_worker(name, state, payload):
+    controller = Controller.load(name, root=state)
+    try:
+        worker, = controller.plan.workers
+        record, = [r for r in controller.ledger.read()["roles"] if r["spec"]["id"] == worker.id]
+        generation, owner = record["generation"], record["owner"]
+        tx, seconds = uuid4().hex, float(controller.plan.profile.timeouts.drain_seconds)
+        def drain():
+            report = controller.rpc(worker, "drain", owner=owner, generation=generation,
+                                    transaction=tx, drain_seconds=seconds)
+            return require_receipt(report, worker.instance_id, generation, tx, seconds=seconds, owner=owner)
+        receipt = drain()
+        assert receipt == drain() and receipt["outcome"] == "empty"
+        assert controller.get(worker, "/health").status_code == 200
+        assert controller.readiness.get(worker, "/ready").status_code == 503
+        denied = controller.http.post(worker.url + "/v1/chat/completions", json=payload)
+        assert denied.status_code == 503 and denied.json()["error"]["code"] == "engine_not_ready"
+        return {key: receipt[key] for key in ("contract", "mode", "outcome", "admitted")}
+    finally:
+        controller.close()
 
 
 @pytest.fixture
@@ -113,6 +138,7 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, request, router_binary
         frames = [line[5:].lstrip() for line in curl(stream=True).splitlines() if line.startswith("data:")]
         streamed = validate_stream(frames, acceptance["http"])
         assert streamed["finish_reason"] == output["choices"][0]["finish_reason"]
+        drain = drain_served_worker(name, state, payload)
     finally:
         if DeploymentLedger(name, state).path.is_file():
             try:
@@ -134,5 +160,5 @@ def test_qwen_cpu_serve_and_curl(tmp_path, example_files, request, router_binary
     evidence = {"entry": entry, "git_revision": runtime_identity()["revision"], "model_id": acceptance["model_id"],
                 "model_revision": REVISION,
                 "weights_sha256": WEIGHTS, "startup": started, "status": status, "curl_response": output,
-                "curl_stream": {**streamed, "done": True}, "shutdown": stopped, "ports_closed": True}
+                "curl_stream": {**streamed, "done": True}, "drain": drain, "shutdown": stopped, "ports_closed": True}
     (tmp_path / "real-serve-report.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")

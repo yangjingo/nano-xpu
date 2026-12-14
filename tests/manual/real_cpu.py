@@ -1,5 +1,6 @@
 """CPU acceptance with the pinned public Qwen3 checkpoint."""
 import argparse
+import asyncio
 from contextlib import ExitStack
 import gc
 import json
@@ -21,6 +22,7 @@ from nanoxpu.engine.rank_change import ChangeRejected
 from nanoxpu.utils.hashing import sha256_file
 from tests.helpers.process import free_port
 from tests.integration.test_router import process, wait_http
+from tests.manual.cpu_drain import exercise_drain
 
 
 MODEL_ID = "Qwen/Qwen3-0.6B"
@@ -404,6 +406,9 @@ def main():
         report["component_probes"] = json.loads(slots)
         assert report["component_probes"]["pid"] != os.getpid()
         assert report["component_probes"]["reference_sha256"] == report["cold_verification"]["reference_sha256"]
+        report["active_drain"] = asyncio.run(exercise_drain(
+            model, MESSAGES, expected[2], tokenizer.decode(expected[2], skip_special_tokens=True)))
+        gc.collect()
         cli = subprocess.check_output([sys.executable, "-m", "nanoxpu", "generate", model, PROMPT],
                                       text=True, timeout=90)
         assert json.loads(cli)["token_ids"] == expected[0]
