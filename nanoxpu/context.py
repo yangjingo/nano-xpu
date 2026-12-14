@@ -125,7 +125,9 @@ class ConfigStore:
         elif phase == "startup":
             self.startup_reads.setdefault(identity, record)
         else:
-            self.plan_reads.setdefault(plan_id, []).append(record)
+            records = self.plan_reads.setdefault(plan_id, [])
+            records[:] = [r for r in records if (r.key, r.reader, r.instance) != identity]
+            records.append(record)
         _report(ValueDep("config", key, value, lambda: self.values[key]))
         return value
 

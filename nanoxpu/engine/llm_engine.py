@@ -520,6 +520,8 @@ class LLMEngine:
                 return lambda: self._apply_scheduler_profile(
                     old_value, base_identity=self.scheduler.atom_plan.identity)
         store.commit(candidate, apply=apply)
+        if candidate.rebuild_plans:
+            self.scheduler.record_profile()
         self._scheduler_profile = store.values["scheduler_policy"]
         return report
 

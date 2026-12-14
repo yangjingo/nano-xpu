@@ -30,8 +30,7 @@ class Scheduler:
         if decode_atom.kind != "logic" or decode_atom.provides != ("sched.decode@1",) or decode_atom.requires:
             raise ValueError("expected pure sched.decode@1 logic atom")
         default = scheduler_plan(policy_atom, decode_atom)
-        profile = self.context_store.read("scheduler_policy", reader="scheduler", instance="scheduler-plan",
-                                          phase="plan_build", plan_id="scheduler")
+        profile = self.context_store.inspect()["bindings"]["scheduler_policy"]["value"]
         if profile != "fcfs" and (prefill_policy is not None or decode_policy is not None):
             raise ValueError("named scheduler profile conflicts with explicit policy providers")
         selected = default if profile == "fcfs" else scheduler_profile_plan(profile)
@@ -40,6 +39,8 @@ class Scheduler:
         )
         # The scheduler remains the owner; bind once, not in the hot path.
         def bind_scheduler(deps):
+            self._plan_reader = deps.context
+            self.record_profile()
             self.max_num_seqs = deps.context.config("max_num_seqs")
             self.max_num_batched_tokens = deps.context.config("max_num_batched_tokens")
             self.block_size = deps.context.config("kvcache_block_size")
@@ -71,6 +72,10 @@ class Scheduler:
 
     def close(self):
         self.atoms.close()
+
+    def record_profile(self):
+        with self._plan_reader.plan_scope("scheduler"):
+            return self._plan_reader.config("scheduler_policy")
 
     def runtime_snapshot(self):
         result = self.atoms.snapshot()

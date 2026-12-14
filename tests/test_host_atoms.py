@@ -85,6 +85,12 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         original_scheduler = llm.scheduler
         original_blocks = llm.scheduler.block_manager
         sched_base = llm.scheduler.atom_plan.identity
+        def profile_read():
+            record, = llm.inspect_config()["reads"]["plan_build"]["scheduler"]
+            atom = next(a for a in llm.scheduler.runtime_snapshot()["atoms"] if a["id"] == "scheduler")
+            assert record["instance"] == atom["instance_id"] and not atom["config"]["unused"]
+            return record
+        fcfs = profile_read()
         import pytest
         pending = llm.prepare_change("scheduler", "greedy", base_identity=sched_base)
         assert pending.scope == "scheduler" and "prefill" in pending.affected and pending.step.number == 0
@@ -95,6 +101,8 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             llm.execute_change(pending)
         assert llm.scheduler.atom_plan.identity == sched_base
         assert llm.apply_scheduler_profile("greedy", base_identity=sched_base)["action"] == "empty_policy_rebind"
+        greedy = profile_read()
+        assert greedy["instance"] != fcfs["instance"] and greedy["value_hash"] != fcfs["value_hash"]
         assert llm.scheduler.block_manager is original_blocks
         old_step = llm.host_step.get()
         for scope, entity, attribute, target, identity in (
@@ -164,6 +172,7 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
     llm.exit()
     assert calls == [("start", 0), "apply", "run", "run", "exit"]
     assert llm.host_atoms.closed and not llm.workers.processes
+    assert llm.host_context_store.reads_snapshot()["plan_build"] == {}
 
 
 def test_recover_group_requires_stopped_coordinator_and_matching_txid(tmp_path, monkeypatch):
