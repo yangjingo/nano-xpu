@@ -4,7 +4,8 @@ import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from nanoxpu.platform import CUDAPlatform, CUDADeviceOps
-from nanoxpu.atoms import Bound, change_plan, resolve
+from nanoxpu.atoms import Bound, resolve
+from nanoxpu.atom_catalog import worker_change
 from nanoxpu.atom_registry import bind_registered, select_factories
 from nanoxpu.atom_catalog import CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA, LOCAL_FFN, DENSE_OPS, COLLECTIVE, POINTWISE, MODEL_WEIGHTS, MODEL_EXEC, SAMPLER, PHYSICAL_KV, CUDA_GRAPH, BATCH, WARMUP, STEP, TP_CHANNEL, worker_execution_plan
 from nanoxpu.layers.ffn_executor import LocalFFNExecutor
@@ -318,23 +319,7 @@ class ModelRunner:
         return self._change_impact(target)
 
     def _change_impact(self, target):
-        impact = change_plan(self.platform_atoms.plan, target)
-        affected = set(impact["affected_atoms"])
-        restart = bool(affected & {"cuda_platform", "cuda_device", "cpu_device", "collective", "model_weights", "tp_channel"}
-                       or "physical_kv" in impact["changed_atoms"]
-                       or (self.world_size > 1 and affected - {"step"}))
-        operations = []
-        if restart:
-            operations.append("restart_group")
-        else:
-            if affected:
-                operations.append("reload_logic")
-            if "physical_kv" in affected:
-                operations.append("rebuild_empty_kv")
-            if impact["invalidate_artifacts"]:
-                operations.append("rebuild_artifacts")
-        return {**impact, "operations": operations,
-                "action": "restart_group" if restart else ("empty_apply" if affected else "no_change")}
+        return worker_change(self.platform_atoms.plan, target, tp=self.world_size > 1)
 
     def _prepare_change(self, target, base, providers, empty):
         runtime = self.platform_atoms

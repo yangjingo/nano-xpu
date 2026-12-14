@@ -112,3 +112,34 @@ def test_state_rebuild_requires_explicit_authorization_and_busy_refuses():
                 quiesce=lambda: True, verify=lambda _: True)
     assert b.get("state@1") is state
     b.close()
+
+
+@pytest.mark.parametrize("update", [{"owner": "other"}, {"impl": "other"}, {"kind": "logic", "owner": ""}])
+def test_authorization_cannot_override_state_owner_or_layout_change(update):
+    b, _, state, events, _ = runtime()
+    candidate = resolve((replace(STATE, **update), LOGIC, GRAPH))
+    with pytest.raises(ValueError, match="requires restart"):
+        b.prepare(candidate, base_identity=b.plan.identity, replacements={"state": lambda _: Bound(object())},
+                  rebuild_empty_state=("state",))
+    assert b.get("state@1") is state and b.epoch == 0
+    assert events == ["start:state", "start:old", "start:graph"]
+    b.close()
+
+
+def test_compatible_state_rebuild_is_explicit_and_reported_with_its_owner():
+    upstream = Atom("op", "logic", "old", ("op@1",))
+    state = replace(STATE, requires=("op@1",))
+    original = resolve((upstream, state, LOGIC, GRAPH))
+    target = resolve((replace(upstream, impl="new"), state, LOGIC, GRAPH))
+    factories = {a.id: lambda _: Bound(object()) for a in original.atoms}
+    b = Bindings(original, factories).start()
+    old = b.get("state@1")
+    change = dict(base_identity=original.identity, replacements={"op": lambda _: Bound(object())})
+    with pytest.raises(ValueError, match="empty rebuild"):
+        b.prepare(target, **change)
+    result = b.apply(target, **change, quiesce=lambda: True, verify=lambda _: True, rebuild_empty_state=("state",))
+    assert b.get("state@1") is not old and not result["retained_state"]
+    assert result["state_actions"] == {
+        "state": {"owner": "cpu", "kind": "state", "action": "rebuild_empty"},
+        "graph": {"owner": "cpu", "kind": "artifact", "action": "invalidate_rebuild"}}
+    b.close()

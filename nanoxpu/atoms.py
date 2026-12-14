@@ -98,7 +98,7 @@ def resolve(atoms, capabilities=()) -> Plan:
     return Plan(tuple(order), tuple(sorted(caps)))
 
 
-def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_files=()):
+def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_files=(), rebuild_empty_state=()):
     """Conservative offline impact analysis, not a live update protocol."""
     before = {a.id: a for a in old.atoms}
     after = {a.id: a for a in new.atoms}
@@ -120,7 +120,21 @@ def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_file
         if not added:
             break
         affected.update(added)
+    actions = {}
+    for a in all_atoms:
+        if a.kind == "logic":
+            continue
+        if a.id not in affected:
+            action = "retain_candidate"
+        elif (before.get(a.id) != after.get(a.id) or a.id in changed) and a.kind == "state":
+            action = "restart"
+        elif a.kind == "artifact":
+            action = "invalidate_rebuild"
+        else:
+            action = "rebuild_empty" if a.id in rebuild_empty_state else "restart"
+        actions[a.id] = {"owner": a.owner, "kind": a.kind, "action": action}
     return {
+        "state_actions": actions,
         "changed_atoms": sorted(changed),
         "unmapped_files": sorted(unmapped),
         "affected_atoms": sorted(affected),
@@ -351,17 +365,18 @@ class Bindings:
             raise ValueError("stale atom epoch")
         if resolve(target.atoms, target.capabilities) != target:
             raise ValueError("apply requires a resolved plan")
-        impact = change_plan(old, target)
+        impact = change_plan(old, target, rebuild_empty_state=rebuild_empty_state)
         affected = set(impact["affected_atoms"])
         direct = set(impact["changed_atoms"])
         next_ids = {a.id for a in target.atoms}
         replacements = dict(replacements)
         if set(replacements) != direct & next_ids or not all(map(callable, replacements.values())):
             raise ValueError("replacement factories must match changed target atoms")
-        allowed = set(rebuild_empty_state)
-        state_changes = {a.id for a in old.atoms + target.atoms if a.kind == "state" and a.id in affected}
-        if not state_changes <= allowed:
-            raise ValueError("affected state requires explicit empty rebuild authorization")
+        owners = {a.id: (a.kind, a.owner) for a in old.atoms if a.kind != "logic"}
+        if (old.capabilities != target.capabilities or
+                owners != {a.id: (a.kind, a.owner) for a in target.atoms if a.kind != "logic"} or
+                any(v["action"] == "restart" for v in impact["state_actions"].values())):
+            raise ValueError("affected state requires restart or compatible empty rebuild authorization")
         next_factories = {key: replacements[key] if key in replacements else old_factories[key] for key in next_ids}
         self._prepared = PreparedAtoms(old, self.epoch, target, MappingProxyType(next_factories), frozenset(affected))
         return self._prepared
@@ -382,7 +397,7 @@ class Bindings:
         if not self.ready or old is not prepared.base or prepared.epoch != self.epoch:
             raise ValueError("atom preparation no longer matches the runtime")
         target, affected = prepared.target, prepared.affected
-        impact = change_plan(old, target)
+        impact = change_plan(old, target, rebuild_empty_state=affected)
         if not affected:
             return impact
         if not all(map(callable, (quiesce, verify, before_commit))):
