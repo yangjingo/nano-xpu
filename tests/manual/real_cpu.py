@@ -153,8 +153,20 @@ def exercise_takeover(root, model, case):
 def exercise_runtime(root, model, short, long, outputs):
     llm = LLM(model, device="cpu", max_num_batched_tokens=128, max_model_len=512,
               max_num_seqs=2, cpu_kv_blocks=8, track_trial=True)
-    assert llm.model_runner.runtime_snapshot()["kernel_locks"]["gqa"]
+    runtime, scheduler = llm.model_runner.platform_atoms, llm.scheduler.atoms
     try:
+        assert llm.model_runner.runtime_snapshot()["kernel_locks"]["gqa"]
+        def ownership():
+            return {r["id"]: (r["instance_id"], r["leases"]) for scope in (runtime, scheduler)
+                    for r in scope.snapshot()["atoms"] if r["leases"]}
+        owners = ownership()
+        assert {name: leases for name, (_, leases) in owners.items()} == {
+            "model_weights": ["buffer:weights"], "physical_kv": ["buffer:kv_pages"],
+            "blocks": ["buffer:logical_blocks"], "requests": ["buffer:request_queues"]}
+        rows = {r["id"]: r for r in runtime.snapshot()["atoms"]}
+        assert rows["cpu_device"]["flags"] == ["device"]
+        assert rows["warmup"]["config"]["unused"] == []
+        assert "cpu_kv_blocks" in rows["physical_kv"]["config"]["observed"]
         cold = run_steps(llm, long, outputs[1])
         warm = run_steps(llm, long, outputs[1])
         assert len(cold["prefill_batches"]) >= 3
@@ -237,6 +249,7 @@ def exercise_runtime(root, model, short, long, outputs):
         config = llm.apply_config("max_num_seqs", 1, base_epoch=0)
         assert llm.trial_record()["identity"] != prior_trial
         assert config["bindings"]["max_num_seqs"]["value"] == 1 and llm.scheduler.max_num_seqs == 1
+        assert config["bindings"]["max_num_seqs_capacity"]["value"] == 2
         try:
             llm.apply_worker_atoms(rejected, base_identity=target.identity, base_trial=prior_trial, verify=verify)
         except ValueError as exc:
@@ -248,10 +261,14 @@ def exercise_runtime(root, model, short, long, outputs):
         run_steps(llm, short, outputs[0])
         record = llm.trial_record()
         llm.export_trial(root / "archive")
-        return {"trial_identity": record["identity"], "cold": cold, "prefix_hit": warm, "apply_ms": apply_ms, "rollback_ms": rollback_ms,
+        assert ownership() == owners
+        return {"owned_buffers": owners, "trial_identity": record["identity"], "cold": cold,
+                "prefix_hit": warm, "apply_ms": apply_ms, "rollback_ms": rollback_ms,
                 "retained": result["retained_state"], "selected_plan": target.identity}
     finally:
         llm.exit()
+        for scope in (runtime, scheduler):
+            assert not scope.resources.buffers and not scope.flags.overrides and not scope.resources.streams
 
 
 def check_response(client, url, expected, tokenizer):

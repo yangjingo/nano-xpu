@@ -46,10 +46,15 @@ class Scheduler:
             deps.context.on_config("max_num_seqs", lambda value: setattr(self, "max_num_seqs", value))
             return Bound(self)
 
+        def bind_blocks(deps):
+            size = deps.context.config("kvcache_block_size")
+            blocks = deps.context.lease_buffer("logical_blocks", lambda: BlockManager(config.num_kvcache_blocks, size))
+            return Bound(blocks)
+
         atoms = bind_registered(default, {
-            BLOCKS.id: lambda _: Bound(BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)),
+            BLOCKS.id: bind_blocks,
             policy_atom.id: lambda _: Bound(FCFSPrefill() if prefill_policy is None else prefill_policy),
-            REQUESTS.id: lambda _: Bound(RequestState()),
+            REQUESTS.id: lambda d: Bound(d.context.lease_buffer("request_queues", RequestState)),
             decode_atom.id: lambda _: Bound(FCFSDecode() if decode_policy is None else decode_policy),
             "scheduler": bind_scheduler,
         }, selected=selected, alternatives=alternatives, config_store=self.context_store).start()

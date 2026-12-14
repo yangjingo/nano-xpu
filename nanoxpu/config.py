@@ -14,14 +14,15 @@ if TYPE_CHECKING:
 # A configured max_num_seqs bounds warmup and serves as the live limit ceiling.
 CONFIG_BINDINGS = MappingProxyType({
     "max_num_seqs": ("live", "scheduler"),
+    "max_num_seqs_capacity": ("startup", "worker.warmup", "worker.graph"),
     "scheduler_policy": ("plan", "scheduler"),
     "max_num_batched_tokens": ("startup", "worker.warmup", "scheduler"),
-    "max_model_len": ("startup", "worker", "service"),
+    "max_model_len": ("startup", "worker.warmup", "worker.graph"),
     "enforce_eager": ("startup", "worker.graph", "worker.step"),
     "gpu_memory_utilization": ("startup", "worker.physical_kv"),
-    "kvcache_block_size": ("startup", "worker.physical_kv", "worker.batch", "scheduler"),
+    "kvcache_block_size": ("startup", "worker.physical_kv", "worker.batch", "worker.graph", "scheduler", "blocks"),
     "distributed_port": ("startup", "worker.collective"),
-    "cpu_kv_blocks": ("startup", "worker.physical_kv", "scheduler"),
+    "cpu_kv_blocks": ("startup", "worker.physical_kv"),
     "device": ("startup", "worker"),
     "model": ("startup", "worker.model_weights", "host.tokenizer"),
     "tensor_parallel_size": ("startup", "host.workers", "worker"),
@@ -78,14 +79,16 @@ def scheduler_declarations(config):
         ConfigDecl("max_num_batched_tokens", "scheduler", int, config.max_num_batched_tokens, "startup",
                    ("scheduler", "warmup"), validator=lambda value: value > 0),
         ConfigDecl("kvcache_block_size", "physical_kv", int, config.kvcache_block_size, "startup",
-                   ("physical_kv", "batch", "scheduler"), validator=lambda value: value > 0),
+                   ("physical_kv", "batch", "cuda_graph", "scheduler", "blocks"), validator=lambda value: value > 0),
     )
 
 
 def config_declarations(config):
     return scheduler_declarations(config) + (
+        ConfigDecl("max_num_seqs_capacity", "warmup", int, config.max_num_seqs, "startup",
+                   ("warmup", "cuda_graph"), validator=lambda value: value > 0),
         ConfigDecl("max_model_len", "model_weights", int, config.max_model_len, "startup",
-                   ("warmup", "physical_kv"), validator=lambda value: value > 0),
+                   ("warmup", "cuda_graph"), validator=lambda value: value > 0),
         ConfigDecl("enforce_eager", "step", bool, config.enforce_eager, "startup", ("cuda_graph", "step")),
         ConfigDecl("gpu_memory_utilization", "physical_kv", float, config.gpu_memory_utilization, "startup",
                    ("physical_kv",), validator=lambda value: 0 < value < 1),
@@ -93,12 +96,14 @@ def config_declarations(config):
                    ("cuda_platform", "tp_channel"), validator=lambda value: 1 <= value <= 65535),
         ConfigDecl("cpu_kv_blocks", "physical_kv", int, config.cpu_kv_blocks, "startup",
                    ("physical_kv",), validator=lambda value: value > 0),
-        ConfigDecl("device", "cpu_device", str, config.device, "startup",
-                   ("cpu_device", "cuda_device", "cpu_gqa", "cuda_gqa"), validator=lambda value: value in ("cpu", "cuda")),
+        ConfigDecl("device", config.device + "_device", str, config.device, "startup",
+                   ("cpu_device", "cuda_device", "cpu_gqa", "cuda_gqa", "warmup"),
+                   validator=lambda value: value in ("cpu", "cuda")),
         ConfigDecl("model", "model_weights", str, config.model, "startup",
                    ("model_weights", "host_tokenizer")),
         ConfigDecl("tensor_parallel_size", "collective", int, config.tensor_parallel_size, "startup",
-                   ("collective", "tp_channel", "host_workers"), validator=lambda value: 1 <= value <= 8),
+                   ("collective", "cuda_platform", "tp_channel", "host_workers", "physical_kv"),
+                   validator=lambda value: 1 <= value <= 8),
     )
 
 

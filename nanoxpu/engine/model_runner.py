@@ -1,5 +1,6 @@
 import math
 from pathlib import Path
+from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
@@ -48,7 +49,6 @@ class ModelRunner:
         hf_config = config.hf_config
         self.device = getattr(config, "device", "cuda")
         cpu = self.device == "cpu"
-        self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
         self.world_size = config.tensor_parallel_size
         self.rank = rank
@@ -70,7 +70,7 @@ class ModelRunner:
             return Bound(platform, platform.close, lambda: platform.start(config, rank))
 
         def bind_device(deps):
-            deps.context.config("device")
+            deps.context.flags.set("device", deps.context.config("device"))
             return Bound(CUDADeviceOps(deps["platform.cuda.lifecycle@1"].torch))
 
         def bind_batch(deps):
@@ -87,8 +87,9 @@ class ModelRunner:
                     return Qwen3ForCausalLM(hf_config, unbound, unbound, deps["collective.tp@1"])
                 return Qwen3ForCausalLM(hf_config, unbound, unbound)
             loader = (lambda model, path: load_model(model, path, strict=True)) if cpu else load_model
-            weights = ModelWeights(create, loader, model_path, deps["platform.device@1"].synchronize)
-            return Bound(weights, weights.close, weights.start)
+            weights = deps.context.lease_buffer("weights", lambda: ModelWeights(
+                create, loader, model_path, deps["platform.device@1"].synchronize))
+            return Bound(weights, start=weights.start)
 
         def bind_model_exec(deps):
             executor = ModelExecution(deps["model.weights@1"].model, deps["attention.gqa@1"],
@@ -98,34 +99,43 @@ class ModelRunner:
             return Bound(executor, executor.close, executor.start)
 
         def bind_warmup(deps):
-            deps.context.config("max_num_batched_tokens")
-            deps.context.config("max_model_len")
-            return Bound(WorkerWarmup(config, rank, deps["platform.device@1"], deps["exec.batch@1"],
+            read = deps.context.config
+            options = SimpleNamespace(max_num_batched_tokens=read("max_num_batched_tokens"),
+                                      max_model_len=read("max_model_len"), device=read("device"),
+                                      max_num_seqs=read("max_num_seqs_capacity"))
+            return Bound(WorkerWarmup(options, rank, deps["platform.device@1"], deps["exec.batch@1"],
                                       deps["model.exec@1"], deps["sample.tokens@1"], torch.inference_mode))
 
         def bind_kv(deps):
-            deps.context.config("kvcache_block_size")
+            if deps.context.config("kvcache_block_size") != config.kvcache_block_size:
+                raise ValueError("KV layout changed; restart required")
             options = {"cpu_blocks": deps.context.config("cpu_kv_blocks")} if cpu else {}
             if not cpu:
                 deps.context.config("gpu_memory_utilization")
-            pool = PagedKVPool(torch, config, deps["model.weights@1"].model,
-                               self.world_size, deps["platform.device@1"], fixed_blocks=self._change_capacity,
-                               **options)
+            world = deps.context.config("tensor_parallel_size")
+            pool = deps.context.lease_buffer("kv_pages", lambda: PagedKVPool(
+                torch, config, deps["model.weights@1"].model, world, deps["platform.device@1"],
+                fixed_blocks=self._change_capacity, **options))
 
             def start():
                 deps["exec.warmup@1"].run()
                 pool.start()
 
-            return Bound(pool, pool.close, start)
+            return Bound(pool, start=start)
 
         def bind_graph(deps):
-            deps.context.config("enforce_eager")
-            graph = CUDAGraphRunner(torch, deps["model.exec@1"].model, config, deps["platform.device@1"],
+            read = deps.context.config
+            if read("enforce_eager"):
+                raise ValueError("eager runtime cannot capture a graph")
+            options = SimpleNamespace(max_num_seqs=read("max_num_seqs_capacity"), max_model_len=read("max_model_len"),
+                                      kvcache_block_size=read("kvcache_block_size"), hf_config=hf_config)
+            graph = CUDAGraphRunner(torch, deps["model.exec@1"].model, options, deps["platform.device@1"],
                                     check_capture=self.platform_atoms.capture_guard(CUDA_GRAPH.id))
             return Bound(graph, graph.close, graph.capture)
 
         def bind_step(deps):
-            deps.context.config("enforce_eager")
+            if deps.context.config("enforce_eager") != ("exec.graph@1" not in deps):
+                raise ValueError("step and startup mode disagree")
             return Bound(bind_step_executor(rank, deps["exec.batch@1"], deps["model.exec@1"],
                                             deps["sample.tokens@1"], torch.inference_mode,
                                             deps.get("exec.graph@1")))
@@ -159,9 +169,15 @@ class ModelRunner:
         self.gqa_lock = selection.lock()
 
         def bind_attention(deps):
-            if deps.context.config("device") != self.gqa_lock.spec.device:
+            if (deps.context.config("device") != self.gqa_lock.spec.device
+                    or (cpu and deps.context.flags.get("device") != "cpu")):
                 raise ValueError("kernel lock and requested device differ")
             return Bound(self.kernel_catalog.resolve(self.gqa_lock).create())
+
+        def bind_collective(deps):
+            if deps.context.config("tensor_parallel_size") != self.world_size:
+                raise ValueError("collective group size changed; restart required")
+            return Bound(LocalCollective() if cpu else TorchCollective(dist))
 
         default_dtype = torch.get_default_dtype()
         factories = {
@@ -171,7 +187,7 @@ class ModelRunner:
             CUDA_GQA.id: bind_attention,
             LOCAL_FFN.id: lambda _: Bound(LocalFFNExecutor()),
             DENSE_OPS.id: lambda _: Bound(TorchDense(F)),
-            COLLECTIVE.id: lambda _: Bound(TorchCollective(dist)),
+            COLLECTIVE.id: bind_collective,
             POINTWISE.id: lambda _: Bound(TorchPointwise()),
             MODEL_WEIGHTS.id: bind_weights,
             MODEL_EXEC.id: bind_model_exec,
@@ -190,10 +206,9 @@ class ModelRunner:
             for atom in (CUDA_PLATFORM, CUDA_DEVICE, CUDA_GQA):
                 del factories[atom.id]
             def bind_cpu_device(deps):
-                deps.context.config("device")
+                deps.context.flags.set("device", deps.context.config("device"))
                 return Bound(CPUDeviceOps())
             factories.update(cpu_device=bind_cpu_device, cpu_gqa=bind_attention)
-            factories[COLLECTIVE.id] = lambda _: Bound(LocalCollective())
             factories[POINTWISE.id] = lambda _: Bound(EagerTorchPointwise())
         self.default_plan = worker_execution_plan(config)
         self.default_factories = factories
