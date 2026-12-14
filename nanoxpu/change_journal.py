@@ -53,7 +53,7 @@ class ChangeJournal:
         durable_json(self.path, record)
 
     def begin(self, txid, base, target, *, generation="", plans=None, mode="apply",
-              processes=(), trials=None, base_epoch=None, target_epoch=None, step_epoch=None):
+              processes=(), trials=None, base_epoch=None, target_epoch=None, step_epoch=None, context=None):
         if mode not in ("apply", "restart"):
             raise ValueError("unknown change mode")
         if base_epoch is not None:
@@ -83,7 +83,8 @@ class ChangeJournal:
             self._write({"txid": txid, "base": base, "target": target,
                         "generation": generation, "phase": "pending", "decision": None,
                         "identity": base, "plans": plans, "mode": mode, "processes": list(processes),
-                        "trials": trials, "base_epoch": base_epoch, "target_epoch": target_epoch, "step_epoch": step_epoch})
+                        "context": context, "trials": trials, "base_epoch": base_epoch,
+                        "target_epoch": target_epoch, "step_epoch": step_epoch})
 
     def decide(self, txid, decision):
         if decision not in ("commit", "abort"):

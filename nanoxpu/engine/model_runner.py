@@ -347,7 +347,7 @@ class ModelRunner:
             self.platform_atoms.abort(self._prepared_rank[0])
             self._prepared_rank = None
 
-    def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30, trials=None, base_epoch=None):
+    def apply_atoms(self, target, *, base_identity, verify, empty, timeout=30, trials=None, base_epoch=None, context=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("positive finite change timeout required")
         if not callable(verify):
@@ -389,7 +389,7 @@ class ModelRunner:
                                   epoch, step, snapshots) if self.world_size > 1 else None,
                               apply=lambda barrier: self._apply_local(verify, empty, barrier),
                               healthy=self.apply_healthy, timeout=timeout, journal=self.change_journal,
-                              generation=self.config.engine_generation, trials=trials, step_epoch=step.number,
+                              generation=self.config.engine_generation, trials=trials, step_epoch=step.number, context=context,
                               plans=(self.platform_atoms.plan.public_dict(), target.public_dict()), processes=processes)
         except ChangeUncertain:
             self.change_failed = True
@@ -444,6 +444,7 @@ class ModelRunner:
                 if (type(snapshot["rank"]) is not int or snapshot["rank"] != rank
                     or snapshot["generation"] != local["generation"] or type(snapshot["epoch"]) is not int
                     or snapshot["plan_identity"] != local["plan_identity"] or snapshot["epoch"] != local["epoch"]
+                    or snapshot["kernel_locks"] != local["kernel_locks"]
                     or type(snapshot["completed_steps"]) is not int
                     or snapshot["completed_steps"] != local["completed_steps"] or snapshot["ready"] is not True
                     or snapshot["change_failed"] is not False):

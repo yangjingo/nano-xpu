@@ -142,7 +142,7 @@ def participate(connection, txid, base, target, apply, healthy, timeout, *,
 
 def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, apply,
                healthy, timeout=30, journal=None, generation="", plans=None,
-               processes=(), trials=None, prepare=None, step_epoch=None):
+               processes=(), trials=None, prepare=None, step_epoch=None, context=None):
     """Run in rank zero's owner thread; all ranks must cross one epoch fence.
 
     Prepare/commit acknowledgements are multiplexed with QueryDecision requests.
@@ -248,7 +248,7 @@ def coordinate(peers, *, base, target, base_epoch, current_epoch, dispatch, appl
     if journal is not None:
         journal.begin(txid, base, target, generation=generation, plans=plans,
                       processes=processes, trials=trials, base_epoch=base_epoch,
-                      target_epoch=target_epoch, step_epoch=step_epoch)
+                      target_epoch=target_epoch, step_epoch=step_epoch, context=context)
 
     def before_commit():
         nonlocal committed

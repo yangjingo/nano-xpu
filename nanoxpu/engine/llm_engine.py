@@ -64,10 +64,12 @@ class LLMEngine:
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
-        self._trial_inputs = None
-        if track_trial:
+        self._startup = None
+        if track_trial or config.device == "cpu":
             from nanoxpu.trial import startup_inputs
-            self._trial_inputs = startup_inputs(config)
+            self._startup = startup_inputs(config, untracked=not track_trial)
+        self._trial_inputs = self._startup if track_trial else None
+        self._scheduler_profile = config.scheduler_policy
         self.host_context_store = config_store(config)
         self._launch_config = config
         worker_count = [config.tensor_parallel_size]
@@ -81,6 +83,14 @@ class LLMEngine:
             require_stopped(previous.get("processes", ()))
         if recovering and (not callable(recovery_stopped) or not callable(recovery_verify)):
             raise RuntimeError("prior change requires explicit verified restart recovery")
+        context = previous.get("context") if recovering else None
+        if recovering and config.device == "cpu" and not context:
+            raise ValueError("CPU recovery requires a recorded execution context")
+        if context:
+            from nanoxpu.trial import digest, launch_settings
+            if (context["startup"] != digest(self._startup) or not previous.get("trials")
+                    or context["launch"] != launch_settings(config, config.scheduler_policy)):
+                raise ValueError("recovery execution context mismatch")
         if restart_candidate and not recovering:
             raise ValueError("restart candidate requires a pending journal")
         if worker_manifest is None and previous is not None:
@@ -188,12 +198,23 @@ class LLMEngine:
             self._host_started = True
             if recovering:
                 identity = worker_options["selected_plan"].identity
+                if context:
+                    store = self.host_context_store
+                    store.commit(store.stage({"max_num_seqs": context["limit"]}, base_epoch=0))
                 reports = self._checked_group()
                 epoch = worker_options.get("initial_epoch", 0)
+                def matches_trial():
+                    if not context:
+                        return True
+                    from nanoxpu.trial import group_record
+                    snap = {"host": self.host_atoms.snapshot(), "scheduler": self.scheduler.runtime_snapshot(),
+                            "local_worker": reports[0]}
+                    key = "target" if restart_candidate or previous["decision"] == "commit" else "base"
+                    return group_record(self, snap, self._startup)["identity"] == previous["trials"][key]
                 def check_restart():
-                    if recovery_verify(self.model_runner, reports) is not True:
+                    if not matches_trial() or recovery_verify(self.model_runner, reports) is not True:
                         return False
-                    return self._checked_group() == reports and self.scheduler.step_epoch.number == 0
+                    return self._checked_group() == reports and self.scheduler.step_epoch.number == 0 and matches_trial()
                 journal.accept_restart(identity=identity, generation=config.engine_generation,
                                        verified=check_restart,
                                        epoch=epoch, reports=reports)
@@ -213,7 +234,6 @@ class LLMEngine:
         self._in_step = False
         self._execution_failed = False
         self._prepared = None
-        self._scheduler_profile = getattr(config, "scheduler_policy", "fcfs")
         atexit.register(self.exit)
 
     def exit(self):
@@ -357,14 +377,20 @@ class LLMEngine:
         return self.execute_change(self.prepare_change("worker", target, base_identity=base_identity,
                                    verify=verify, base_epoch=base_epoch, base_trial=base_trial))
 
+    def _recovery_evidence(self, target):
+        if self._startup is None:
+            return {}
+        from nanoxpu.trial import digest, group_record
+        record = group_record(self, self.inspect_atoms(), self._startup)
+        inputs = record["inputs"]
+        candidate = {**inputs, "worker": target.public_dict(),
+                     "kernel_locks": self.model_runner.plan_kernel_locks(target)}
+        return {"trials": {"base": record["identity"], "target": digest(candidate)},
+                "context": {"launch": inputs["launch"], "limit": inputs["max_num_seqs"],
+                            "startup": digest(self._startup)}}
+
     def _execute_worker(self, target, base_identity, verify, base_epoch):
-        options = {}
-        if self._trial_inputs is not None:
-            from nanoxpu.trial import digest
-            record = self.trial_record()
-            candidate = {**record["inputs"], "worker": target.public_dict(),
-                         "kernel_locks": self.model_runner.plan_kernel_locks(target)}
-            options["trials"] = {"base": record["identity"], "target": digest(candidate)}
+        options = self._recovery_evidence(target)
         self._applying = True
         try:
             # The new numerical implementation may differ; never reuse old
@@ -403,6 +429,7 @@ class LLMEngine:
             plans=(runner.platform_atoms.plan.public_dict(), target.public_dict()), mode="restart",
             processes=[report["process"] for report in self.inspect_atoms()["workers"]],
             step_epoch=self.scheduler.step_epoch.number,
+            **self._recovery_evidence(target),
             base_epoch=runner.platform_atoms.epoch, target_epoch=runner.platform_atoms.epoch + 1)
         self.exit()
         return {**impact, "transaction_id": txid, "base_identity": base_identity,
