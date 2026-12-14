@@ -380,6 +380,11 @@ def main():
         report["cold_verification"] = json.loads(cold)
         assert report["cold_verification"]["identity"] == report["trial_identity"]
         assert report["cold_verification"]["pid"] != os.getpid()
+        slots = subprocess.check_output([sys.executable, "-m", "tests.manual.cpu_slots", model, str(reference_path)],
+            timeout=300, text=True, env={**os.environ, "NANO_XPU_STATE_DIR": str(root / "slot-state")})
+        report["component_probes"] = json.loads(slots)
+        assert report["component_probes"]["pid"] != os.getpid()
+        assert report["component_probes"]["reference_sha256"] == report["cold_verification"]["reference_sha256"]
         cli = subprocess.check_output([sys.executable, "-m", "nanoxpu", "generate", model, PROMPT],
                                       text=True, timeout=90)
         assert json.loads(cli)["token_ids"] == expected[0]
