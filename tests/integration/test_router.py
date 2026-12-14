@@ -7,6 +7,7 @@ import sys
 import time
 
 import httpx
+import psutil
 import pytest
 
 from tests.helpers.support import write_model_fixture
@@ -35,7 +36,23 @@ def process(command, log, env=None):
         yield child
     finally:
         if child.poll() is None:
-            child.terminate()
+            # Windows venv python.exe can be a launcher. Its child owns the
+            # listening socket and inherited log, so waiting on the launcher
+            # alone does not prove the test worker stopped.
+            if os.name == "nt":
+                try:
+                    owned = psutil.Process(child.pid).children(recursive=True)
+                except psutil.NoSuchProcess:
+                    owned = []
+                for worker in reversed(owned):
+                    try:
+                        worker.terminate()
+                    except psutil.NoSuchProcess:
+                        pass
+                _, alive = psutil.wait_procs(owned, timeout=5)
+                assert not alive, "test subprocess retained its log or socket"
+            if child.poll() is None:
+                child.terminate()
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
