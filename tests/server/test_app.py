@@ -309,13 +309,27 @@ def test_frontend_codec_apply_reaches_actual_http_response_and_retains_gate(tmp_
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 service = app.state.service
                 gate, executor = service.gate, service.executor
+                original = service.codec_ref
                 with pytest.raises(ValueError, match="verification failed"):
                     await service.apply_frontend_atoms(target, base_identity=base.identity, verify=lambda _: False)
+                with pytest.raises(RuntimeError, match="stale service reference"):
+                    original.get()
                 assert "provider_test" not in (await client.post("/v1/chat/completions", json=payload())).json()
                 report = await service.apply_frontend_atoms(target, base_identity=base.identity, verify=lambda _: True)
                 assert set(report["retained_state"]) == {"admission_gate", "engine_executor"}
                 assert service.gate is gate and service.executor is executor
                 assert (await client.post("/v1/chat/completions", json=payload())).json()["provider_test"] is True
+    asyncio.run(scenario())
+
+
+def test_http_owner_rejects_stale_engine_generation(tmp_path):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            await service.run(service.engine_atoms.unregister, "service_engine")
+            with pytest.raises(RuntimeError, match="stale Unit service reference"):
+                await service.run(service._invoke, "complete", None)
+            assert not engine.started.is_set()
     asyncio.run(scenario())
 
 

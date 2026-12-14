@@ -95,7 +95,7 @@ class EngineService:
                                               selected=selected_frontend, alternatives=self.frontend_providers).start()
         self.gate = self.frontend_atoms.get("frontend.gate@1")
         self.executor = self.frontend_atoms.get("frontend.executor@1")
-        self.codec = self.frontend_atoms.get("frontend.codec@1")
+        self.codec_ref = self.frontend_atoms.reference("frontend.codec@1")
         self.engine = None
         self.engine_atoms = None
         self.capabilities = None
@@ -104,6 +104,10 @@ class EngineService:
         self.change_lock = asyncio.Lock()
         self.closing = False
         self.drain_ref = self.frontend_atoms.reference("frontend.drain@1")
+
+    @property
+    def codec(self):
+        return self.codec_ref.get()
 
     @property
     def last_drain(self):
@@ -128,13 +132,17 @@ class EngineService:
     async def run(self, function, *args):
         return await asyncio.get_running_loop().run_in_executor(self.executor, function, *args)
 
+    def _invoke(self, method, *args, **kwargs):
+        # Resolve on the engine owner thread, never on the HTTP event loop.
+        return getattr(self.engine_ref.get(), method)(*args, **kwargs)
+
     def initialize(self):
         self.engine = self.factory(self.config)
         engine = self.engine
         impl = f"{type(engine).__module__}.{type(engine).__qualname__}"
 
         def bind_metadata(deps):
-            capabilities = getattr(deps["service.engine@1"], "capabilities", None)
+            capabilities = getattr(deps.context.reference("service.engine@1").get(), "capabilities", None)
             capabilities = Capabilities.model_validate(capabilities) if capabilities is not None else None
             if self.config.role != "colocated" and (
                 capabilities is None or not capabilities.connector_ready
@@ -151,6 +159,7 @@ class EngineService:
         # the provider and wakes the capability check before HTTP admission opens.
         for atom in reversed(self.service_plan.atoms):
             self.engine_atoms.register(atom, factories[atom.id])
+        self.engine_ref = self.engine_atoms.reference("service.engine@1")
         self.capabilities = self.engine_atoms.use("service.capabilities@1")
 
     def close_engine(self):
@@ -161,7 +170,8 @@ class EngineService:
     async def runtime_snapshot(self):
         def inspect_engine():
             result = self.engine_atoms.plan_snapshot(self.service_plan)
-            snapshot = getattr(self.engine, "inspect_atoms", None) or getattr(self.engine, "runtime_snapshot", None)
+            engine = self.engine_ref.get()
+            snapshot = getattr(engine, "inspect_atoms", None) or getattr(engine, "runtime_snapshot", None)
             return {"binding": result, "runtime": snapshot() if callable(snapshot) else None}
 
         engine = await self.run(inspect_engine) if self.engine_atoms is not None else None
@@ -220,7 +230,7 @@ class EngineService:
             while self.ready:
                 await asyncio.sleep(0.1)
                 # Allocator references stay on the same thread as start/complete/close.
-                if await self.run(self.engine.tick) is False:
+                if await self.run(self._invoke, "tick") is False:
                     raise RuntimeError("connector quarantined an allocation")
         except asyncio.CancelledError:
             raise
@@ -231,9 +241,9 @@ class EngineService:
     async def complete(self, request, stop=None):
         try:
             if stop is None:
-                result = await self.run(self.engine.complete, request)
+                result = await self.run(self._invoke, "complete", request)
             else:
-                result = await self.run(self.engine.complete_abortable, request, stop)
+                result = await self.run(self._invoke, "complete_abortable", request, stop)
             return self.codec.response(result)
         except EndedByChange:
             return error(503, "ended: the engine is being changed", "ended_by_change")
@@ -279,7 +289,7 @@ class EngineService:
         async def produce():
             iterator = None
             try:
-                iterator = await self.run(generate, request)
+                iterator = await self.run(self._invoke, "stream", request)
                 header = self.codec.completion_header("chat.completion.chunk")
                 started.set_result(None)
                 event = self.codec.stream_event
@@ -377,7 +387,7 @@ class EngineService:
                     # request we must drain. Use all worker limits while busy.
                     if (self.active is None and plan
                             and callable(getattr(self.engine, "plan_worker_change", None))):
-                        impact = await self.run(self.engine.plan_worker_change, plan, kwargs["base_identity"])
+                        impact = await self.run(self._invoke, "plan_worker_change", plan, kwargs["base_identity"])
                         if impact["action"] == "restart_group":
                             raise ValueError("worker change requires restart")
                         if not impact["affected_atoms"]:
@@ -389,7 +399,7 @@ class EngineService:
                 # Shield the owner-thread operation. Cancellation must not reopen
                 # admission while native code still owns the candidate.
                 attempted = True
-                work = asyncio.create_task(self.run(partial(operation, target, **kwargs)))
+                work = asyncio.create_task(self.run(partial(self._invoke, method, target, **kwargs)))
                 try:
                     return {**await asyncio.shield(work), "drain_outcomes": drain}
                 except asyncio.CancelledError:
@@ -399,7 +409,7 @@ class EngineService:
                         raise
             finally:
                 if not self.closing and not self.failed:
-                    if not attempted or await self.run(self.engine.apply_healthy):
+                    if not attempted or await self.run(self._invoke, "apply_healthy"):
                         self.ready = True
                     else:
                         self.fail()
@@ -435,7 +445,7 @@ class EngineService:
                 return {**result, "drain_outcomes": drain}
             finally:
                 if self.frontend_atoms.ready:
-                    self.codec = self.frontend_atoms.get("frontend.codec@1")
+                    self.codec_ref = self.frontend_atoms.reference("frontend.codec@1")
                     if not self.closing and not self.failed:
                         self.ready = True
                 else:
