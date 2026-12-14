@@ -317,6 +317,7 @@ class RuntimeFlags:
     def __init__(self):
         self.owner = get_ident()
         self.values = {}
+        self.overrides = {}
 
     def _check(self):
         if get_ident() != self.owner:
@@ -324,8 +325,12 @@ class RuntimeFlags:
 
     def get(self, key, default=None):
         self._check()
-        value = self.values.get(key, default)
-        _report(ValueDep("flag", key, value, lambda: self.values.get(key, default)))
+        def current():
+            if key in self.overrides:
+                return self.overrides[key][1]
+            return self.values.get(key, default)
+        value = current()
+        _report(ValueDep("flag", key, value, current))
         return value
 
     def set(self, key, value):
@@ -336,11 +341,37 @@ class RuntimeFlags:
 
     def snapshot(self):
         self._check()
-        return MappingProxyType(dict(self.values))
+        return MappingProxyType({**self.values, **{k: v for k, (_, v) in self.overrides.items()}})
 
     def restore(self, values):
         self._check()
+        if self.overrides:
+            raise ContextError("cannot restore flags owned by active Units")
         self.values = dict(values)
+
+
+class UnitFlags:
+    """One writer per scoped key; disposing that Unit reveals the previous base value."""
+    def __init__(self, context, flags):
+        self.context, self.flags = context, flags
+
+    def get(self, key, default=None):
+        self.context._check()
+        return self.flags.get(key, default)
+
+    def set(self, key, value):
+        self.context._check()
+        self.flags._check()
+        if not isinstance(key, str) or not key:
+            raise ValueError("flag key must be nonempty")
+        entries = self.flags.overrides
+        if key in entries and entries[key][0] != self.context.instance:
+            raise ContextError("runtime flag already owned by another Unit")
+        if key not in entries:
+            def release():
+                del entries[key]
+            self.context.effects.defer(release)
+        entries[key] = self.context.instance, value
 
 
 class ResourceLeases:
@@ -371,8 +402,8 @@ class ResourceLeases:
                 return
             if len(current["holders"]) == 1:
                 close = getattr(current["value"], "close", None)
-                if callable(close):
-                    close()
+                if callable(close) and close() is not None:
+                    raise ContextError("stream lease release not confirmed")
                 del self.streams[key]
             else:
                 current["holders"].remove(owner)
@@ -390,8 +421,8 @@ class ResourceLeases:
                 return
             value = self.buffers[key]
             close = getattr(value, "close", None)
-            if callable(close):
-                close()
+            if callable(close) and close() is not None:
+                raise ContextError("buffer lease release not confirmed")
             del self.buffers[key]
         return self.buffers[key], release
 
@@ -407,23 +438,32 @@ class UnitContext:
         self.dependencies = MappingProxyType(dict(dependencies))
         self.effects, self.store, self.resources = effects, config_store, resources
         self.reference_factory = reference_factory
-        self.flags = flags if flags is not None else RuntimeFlags()
+        self.flags = UnitFlags(self, flags if flags is not None else RuntimeFlags())
         self.phase, self.plan_id = "startup", None
         if self.store is not None and self.effects is not None:
             def forget_config():
                 self.store.forget_instance(self.unit_id, self.instance)
             self.effects.defer(forget_config)
 
+    def _check(self):
+        if self.effects is not None:
+            self.effects._check()
+            if self.effects.closed:
+                raise ContextError("Unit context disposed")
+
     def activate(self):
+        self._check()
         self.phase, self.plan_id = "runtime", None
 
     def config(self, key):
+        self._check()
         if self.store is None:
             raise ContextError("config store unavailable")
         return self.store.read(key, reader=self.unit_id, instance=self.instance,
                                phase=self.phase, plan_id=self.plan_id)
 
     def on_config(self, key, handler):
+        self._check()
         if self.store is None:
             raise ContextError("config store unavailable")
         undo = self.store.on_config(key, reader=self.unit_id, instance=self.instance, handler=handler)
@@ -431,6 +471,7 @@ class UnitContext:
 
     @contextmanager
     def plan_scope(self, plan_id):
+        self._check()
         previous = self.phase, self.plan_id
         self.phase, self.plan_id = "plan_build", plan_id
         try:
@@ -439,14 +480,17 @@ class UnitContext:
             self.phase, self.plan_id = previous
 
     def use(self, contract):
+        self._check()
         return self.dependencies[contract]
 
     def reference(self, contract):
+        self._check()
         if contract not in self.dependencies or self.reference_factory is None:
             raise KeyError(f"no reference factory for declared dependency {contract}")
         return self.reference_factory(contract)
 
     def get(self, contract, default=None):
+        self._check()
         return self.dependencies.get(contract, default)
 
     def effect(self, setup):
@@ -461,6 +505,7 @@ class UnitContext:
         self.effects.effect(setup)
 
     def lease_stream(self, name, device=0):
+        self._check()
         if self.resources is None:
             raise ContextError("resource leases unavailable")
         value, undo = self.resources.lease_stream(self.instance, name, device)
@@ -468,6 +513,7 @@ class UnitContext:
         return value
 
     def lease_buffer(self, name, factory):
+        self._check()
         if self.resources is None:
             raise ContextError("resource leases unavailable")
         value, undo = self.resources.lease_buffer(self.instance, name, factory)
@@ -481,7 +527,7 @@ class UnitDependencies(Mapping):
         self.context = context
 
     def __getitem__(self, key):
-        return self._values[key]
+        return self.context.use(key)
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._values)

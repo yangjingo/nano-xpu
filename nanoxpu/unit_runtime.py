@@ -101,12 +101,7 @@ class UnitRuntime:
             if not isinstance(resource, Bound):
                 raise TypeError("Unit factory must return Bound")
 
-            def close():
-                effects.close()
-                if resource.close is not None and resource.close() is not None:
-                    raise RuntimeError("Unit close must return None after safe release")
-
-            self.owned[unit_id] = Bound(resource.value, close, resource.start)
+            self.owned[unit_id] = resource.managed(effects)
             if resource.start is not None:
                 resource.start()
             context.activate()

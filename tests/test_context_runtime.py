@@ -5,6 +5,39 @@ from nanoxpu.atoms import Atom, Bound, Bindings, resolve
 from nanoxpu.context import ConfigDecl, ConfigStore, ResourceLeases, RuntimeFlags, observe_values
 
 
+@pytest.mark.parametrize("dynamic", [True, False])
+def test_failed_fence_retains_resource_leases_and_scoped_flags_until_retry(dynamic):
+    from nanoxpu.unit_runtime import UnitRuntime
+    flags, resources = RuntimeFlags(), ResourceLeases()
+    flags.set("backend", "base")
+    atom = Atom("executor", "logic", "test", ("executor@1",))
+    released, contexts = [], []
+    def make(d):
+        ctx = d.context
+        contexts.append(ctx)
+        ctx.flags.set("backend", "candidate")
+        ctx.lease_buffer("scratch", lambda: SimpleNamespace(close=lambda: released.append("buffer")))
+        def close():
+            released.append("fence")
+            if released.count("fence") == 1:
+                raise RuntimeError("fence failed")
+        return Bound("running", close)
+    if dynamic:
+        runtime = UnitRuntime(flags=flags, resources=resources)
+        runtime.register(atom, make)
+    else:
+        runtime = Bindings(resolve((atom,)), {"executor": make}, flags=flags, resources=resources).start()
+    with pytest.raises(RuntimeError, match="fence failed"):
+        runtime.close()
+    assert released == ["fence"] and flags.get("backend") == "candidate"
+    assert resources.held_by(contexts[0].instance) == ["buffer:scratch"]
+    runtime.close()
+    assert released == ["fence", "fence", "buffer"]
+    assert flags.get("backend") == "base" and not resources.held_by(contexts[0].instance)
+    with pytest.raises(RuntimeError, match="disposed"):
+        contexts[0].lease_buffer("late", lambda: pytest.fail("allocated after disposal"))
+
+
 def declarations():
     return (
         ConfigDecl("limit", "scheduler", int, 8, "live", ("scheduler",),
@@ -143,6 +176,50 @@ def test_all_units_share_one_runtime_flag_namespace():
     runtime = Bindings(plan, {"state": bind_state, "logic": bind_logic}).start()
     assert runtime.flags.snapshot()["dispatch_mode"] == "cpu"
     runtime.close()
+    assert not runtime.flags.snapshot()
+
+
+def test_candidate_flags_cannot_escape_rollback_or_replace_another_writer():
+    from dataclasses import replace
+    original = Atom("op", "logic", "old", ("op@1",))
+    target = resolve((replace(original, impl="new"),))
+    def bind(name):
+        def create(deps):
+            deps.context.flags.set("op", name)
+            return Bound(name)
+        return create
+    b = Bindings(resolve((original,)), {"op": bind("old")}).start()
+    def reject(_):
+        assert b.flags.get("op") == "new"
+        return False
+    with pytest.raises(ValueError, match="verification failed"):
+        b.apply(target, base_identity=b.plan.identity, replacements={"op": bind("new")},
+                quiesce=lambda: True, verify=reject)
+    assert b.flags.get("op") == "old"
+    other = Bindings(resolve((original,)), {"op": bind("foreign")}, flags=b.flags)
+    with pytest.raises(RuntimeError, match="already owned"):
+        other.start()
+    assert b.flags.get("op") == "old"
+    b.close()
+    assert b.flags.get("op") is None
+
+
+def test_failed_lease_release_retries_only_unfinished_work():
+    atom = Atom("op", "logic", "test", ("op@1",))
+    calls = []
+    def release():
+        calls.append("lease")
+        if calls.count("lease") == 1:
+            return False
+    def build(deps):
+        deps.context.lease_buffer("pages", lambda: SimpleNamespace(close=release))
+        return Bound("active", lambda: calls.append("consumer"))
+    b = Bindings(resolve((atom,)), {"op": build}).start()
+    with pytest.raises(RuntimeError, match="release not confirmed"):
+        b.close()
+    assert b.resources.buffers
+    b.close()
+    assert calls == ["consumer", "lease", "lease"] and not b.resources.buffers
 
 
 def test_live_change_without_hook_requires_reader_reload_action():

@@ -186,6 +186,18 @@ class Bound:
     close: Callable[[], None] | None = None
     start: Callable[[], None] | None = None
 
+    def managed(self, effects):
+        """Stop the consumer before releasing its leases, including after partial startup."""
+        fence = self.close
+        def close():
+            nonlocal fence
+            if fence is not None:
+                if fence() is not None:
+                    raise RuntimeError("close must return None after safe release")
+                fence = None
+            effects.close()
+        return Bound(self.value, close, self.start)
+
 
 @dataclass(frozen=True)
 class ServiceRef:
@@ -301,12 +313,7 @@ class Bindings:
             if not isinstance(resource, Bound):
                 raise TypeError(f"{atom.id}: factory must return Bound")
 
-            def close():
-                effects.close()
-                if resource.close is not None and resource.close() is not None:
-                    raise RuntimeError("close must return None after safe release")
-
-            owned = Bound(resource.value, close, resource.start)
+            owned = resource.managed(effects)
             self._owned[-1] = (atom, owned)
             if owned.start is not None:
                 owned.start()
