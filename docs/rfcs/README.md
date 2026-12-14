@@ -4,7 +4,7 @@ RFC（Request for Comments，征求意见稿）用于在实现前讨论问题、
 
 ## 如何使用
 
-1. 先阅读 [Roadmap](../roadmap.md) 和已有 RFC。新增能力、架构、接口或性能机制变化应先说明方案；错字、链接和行为明确的小修复可复用已有设计，补充原因与验证记录。
+1. 先阅读 [Roadmap](../guide.md#路线图) 和已有 RFC。新增能力、架构、接口或性能机制变化应先说明方案；错字、链接和行为明确的小修复可复用已有设计，补充原因与验证记录。
 2. 在 GitHub 创建 Issue 时选择“RFC 技术方案”。本地编写时复制同一模板，删除开头的 GitHub YAML frontmatter，替换占位，使用 `RFC-NNNN：标题`。Issue 标题使用 `[RFC] 标题`，不把 Issue 编号当作 RFC 编号。
 3. 需要保存到仓库时，使用 `docs/rfcs/NNNN-short-title.md`，接续现有四位编号并检查冲突；在同一文件中更新当前方案。按实际需要保留子节，不适用项说明原因，不为了填满模板新增设计。
 4. 写清基线、调用流程、接口、失败处理和验收方法，主动完成反串讲。影响实现的关键疑问解决后再实施；讨论结论写回正文，保留真实评审链接。方案已接受、代码已实现、验收已通过分别记录。
@@ -13,7 +13,7 @@ RFC（Request for Comments，征求意见稿）用于在实现前讨论问题、
 
 已有 RFC 无需仅为套用模板重写。后续实质更新时补齐适用的缺项即可；本模板不要求额外保存 HTML。
 
-本目录只保存编号 RFC 和本索引。测试说明与结果汇总到 `docs/testing.md`；脚本示例汇总到 `examples/server.md`，配置示例汇总到 `examples/deploy.md`；目录只保留这两份 Markdown，脚本和 YAML 均嵌入代码块。JUnit XML、运行日志与私有 Project 发布记录不随 RFC 提交；CI 原始报告使用 Actions artifact 保存。
+本目录只保存编号 RFC 和本索引。测试说明与结果汇总到 `docs/guide.md`；脚本示例汇总到 `examples/server.md`，配置示例汇总到 `examples/deploy.md`；目录只保留这两份 Markdown，脚本和 YAML 均嵌入代码块。JUnit XML、运行日志与私有 Project 发布记录不随 RFC 提交；CI 原始报告使用 Actions artifact 保存。
 
 模板中的方案状态、实施状态和验证状态分别维护。作者或维护人未确认时如实标注，不自行指定；实现授权不等于正式设计接受。已有实现使用真实路径、符号和同步/异步调用方式，拟议接口明确标注。验证详情集中到对应报告，RFC 引用结果与证据边界，移除已失效的预览说明。
 
@@ -50,5 +50,5 @@ RFC（Request for Comments，征求意见稿）用于在实现前讨论问题、
 - [RFC-0003：Agent-Native 与持续演进](0003-agent-native-evolution.md)
 - [RFC-0004：Atom Core 与 KV Data Plane](0004-composable-kv-data-plane.md)
 - [RFC-0005：Atom Core 与 GPU/NPU Execution Plane](0005-composable-execution-plane.md)
-- [CPU 验证指南与结果](../testing.md)
-- [部署操作与验收边界](../deployment.md)
+- [CPU 验证指南与结果](../guide.md#验证)
+- [部署操作与验收边界](../guide.md#部署)

@@ -12,7 +12,7 @@ Linux CI 已验证真实 SSH、Router 和 Qwen3 CPU worker。真实 CUDA 合部�
 
 profile 把同一组 workers 应共享的运行条件放在一起。`model_path` 是节点上的模型目录，`served_model_name` 是客户端请求使用的名字。`runtime` 中的 Python、CLI 和 checkout 路径必须指向同一套安装；`expected_nano_xpu_revision` 填实际使用的完整 Git commit，启动时会核查实际导入的代码，而不只检查目录名是否相同。
 
-先在各节点准备模型和运行环境，再填写这份配置。SSH 的私钥和 known_hosts 是控制机读取的文件，节点需要允许非交互登录，主机密钥也需预先核验。router 的可执行文件则位于 router 节点，须有与固定源码版本匹配的构建来源文件。具体安装和来源检查要求见[部署说明](../docs/deployment.md#主机与版本前提)。
+先在各节点准备模型和运行环境，再填写这份配置。SSH 的私钥和 known_hosts 是控制机读取的文件，节点需要允许非交互登录，主机密钥也需预先核验。router 的可执行文件则位于 router 节点，须有与固定源码版本匹配的构建来源文件。具体安装和来源检查要求见[部署说明](../docs/guide.md#主机与版本前提)。
 
 将下面代码保存为 `qwen3-cuda-profile.yaml`：
 

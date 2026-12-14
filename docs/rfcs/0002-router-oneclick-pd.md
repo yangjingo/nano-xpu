@@ -2,12 +2,12 @@
 
 - 方案状态：草案；已有 CPU 范围实施授权，正式接受记录未在本 RFC 登记。
 - 实施状态：部分实现。配置规划、进程控制、角色 HTTP、descriptor/lease 和 CPU 阶段引擎已有实现；生产 NIXL/P/D 后端未实现。
-- 验证状态：本地 CPU 回归已有通过记录，最新版本与范围见 [验证报告](../testing.md)；18 项 Linux 集成仅完成收集，真实 router/SSH 与设备验证未完成。
+- 验证状态：本地 CPU 回归已有通过记录，最新版本与范围见 [验证报告](../guide.md#验证)；18 项 Linux 集成仅完成收集，真实 router/SSH 与设备验证未完成。
 - 作者 / 维护人：初稿署名未记录；本次由 Codex 按用户要求修订；维护人待确认。
 - 创建 / 更新日期：原稿创建日未单独记录 / 2026-11-15。
 - 历史问题基线：`yangjingo/nano-xpu@53e77bb993291ccc28d8e3c943ab618687aa32e2`。
 - 当前核查版本：`2d61a9c8aa6eaf7eb6a928b1331f67418b5bd79b` + `feat/rfc-cpu-deployment` 工作区未提交修改；不代表默认分支已发布能力。
-- 关联与依赖：[RFC-0001](0001-serve-qwen-colocated.md)、[Roadmap](../roadmap.md)；真实 CUDA/TP 前置尚待设备验收，历史 43 项服务层测试不能替代。独立远程 Issue/PR 未登记。
+- 关联与依赖：[RFC-0001](0001-serve-qwen-colocated.md)、[Roadmap](../guide.md#路线图)；真实 CUDA/TP 前置尚待设备验收，历史 43 项服务层测试不能替代。独立远程 Issue/PR 未登记。
 - 反馈对象与待决问题：仓库维护者（具体人选待确认）；NIXL 版本/API、真实数据通路与设备 Gate。任务标题：`feat: 用统一部署 CLI 编排 vllm-router 与 nano-xpu P/D workers`。
 
 ## 1. 要交付什么
@@ -53,9 +53,9 @@
 
 | 用例 | 执行与预期 | 实际结果 |
 |---|---|---|
-| U01 | 两种配置经 `serve plan` 生成同原语义的完整 router/worker 计划，不导入加速器、不连 SSH | 本地通过；见 [验证记录](../testing.md) |
-| U02 | `serve -f` 及 detach/前台停止进入同一 Controller；status/logs/down 使用既有 ledger；规划无副作用 | 本地通过；见 [验证记录](../testing.md) |
-| U03 | 缺配置、旧 deploy、直接模型路径、混用启动和管理参数返回 2；help 不加载引擎 | 本地通过；见 [验证记录](../testing.md) |
+| U01 | 两种配置经 `serve plan` 生成同原语义的完整 router/worker 计划，不导入加速器、不连 SSH | 本地通过；见 [验证记录](../guide.md#验证) |
+| U02 | `serve -f` 及 detach/前台停止进入同一 Controller；status/logs/down 使用既有 ledger；规划无副作用 | 本地通过；见 [验证记录](../guide.md#验证) |
+| U03 | 缺配置、旧 deploy、直接模型路径、混用启动和管理参数返回 2；help 不加载引擎 | 本地通过；见 [验证记录](../guide.md#验证) |
 | U04 | planner、preflight、实际 CPU worker 与示例脚本使用内部入口；独立 CLI 恢复仍可用 | 本地 CPU worker/来源检查通过；真实 SSH/router 与独立 CLI 恢复留待 Linux CI |
 | U05 | Windows 读句柄暂时占用 ledger；持续权限拒绝；更新原子性和临时文件清理 | 6 项回归通过；限时重试，持续失败保留旧状态并上抛 |
 
@@ -90,7 +90,7 @@ workers:
   - {id: d0, role: decode, ip: 10.0.0.12, gpus: [0]}
 ```
 
-样例文档（先保存其中的 YAML 代码块）：[公共 profile](../../examples/deploy.md#公共-profile)、[合部拓扑](../../examples/deploy.md#合部部署)、[分离拓扑](../../examples/deploy.md#pd-部署)。`plan` 不连接示例 IP；运行 `up` 会尝试连接所配置节点，必须先替换地址和版本占位。profile 配置模型路径、服务名、远程入口和 SSH 用户；worker 可覆盖 `model_path`，但模型内容指纹必须一致。helper/worker 必须从指定干净 checkout 导入，单独 wheel 暂无可接受的部署来源证明；安装和恢复命令见 [部署说明](../deployment.md)。
+样例文档（先保存其中的 YAML 代码块）：[公共 profile](../../examples/deploy.md#公共-profile)、[合部拓扑](../../examples/deploy.md#合部部署)、[分离拓扑](../../examples/deploy.md#pd-部署)。`plan` 不连接示例 IP；运行 `up` 会尝试连接所配置节点，必须先替换地址和版本占位。profile 配置模型路径、服务名、远程入口和 SSH 用户；worker 可覆盖 `model_path`，但模型内容指纹必须一致。helper/worker 必须从指定干净 checkout 导入，单独 wheel 暂无可接受的部署来源证明；安装和恢复命令见 [部署说明](../guide.md#部署)。
 
 ### 3.0.1 包名与源码对应的测试目录（已实现，本地验证已回填）
 
@@ -107,7 +107,7 @@ workers:
 | N03 | 完整 CPU 回归，含 helper/supervisor 子进程和独立 checkout 来源检查 | 267 项既有基础用例零失败零跳过；18 项 Linux 集成另行执行 | 完整复测 267 通过；首轮 HTTP 退出间歇超时尚未定位；18 项 Linux 待运行 |
 | N04 | 旧环境迁移说明、源码链接、CI 路径与设计稿检查 | 新用户命令一致，保留上游归属；不将 Linux/GPU 未执行写成通过 | 迁移文档、117 个本地链接与 CI 静态检查通过；设备和 Linux 未验证项保留 |
 
-示例现在仅以 Markdown 保存，YAML 与脚本嵌入代码块；测试和 CI 提取到临时目录执行，同一份代码接受规划和 HTTP 验证。新增目录约束后基础套件 268 项通过；原有 285 项用例全部保留，总收集 286 项，其中 Linux 集成 18 项仍未运行。详见 [部署示例](../../examples/deploy.md) 与 [验证记录](../testing.md)。
+示例现在仅以 Markdown 保存，YAML 与脚本嵌入代码块；测试和 CI 提取到临时目录执行，同一份代码接受规划和 HTTP 验证。新增目录约束后基础套件 268 项通过；原有 285 项用例全部保留，总收集 286 项，其中 Linux 集成 18 项仍未运行。详见 [部署示例](../../examples/deploy.md) 与 [验证记录](../guide.md#验证)。
 
 ### 3.1 参数、地址和卡号的明确含义
 
@@ -353,7 +353,7 @@ NIXL spike 不通过时停在 M2，允许保留已经验收的合部部署，但
 
 | 编号 | 输入和执行 | 判定标准 | 实际结果/证据 |
 |---|---|---|---|
-| C01 | 两份拓扑、缺 router/计算角色、重叠卡、重复端口、坏 IP、TP 不匹配、未知字段 | plan 确定或明确拒绝；零远程副作用 | 42 项 planner 测试通过；见 [CPU 部署验证记录](../testing.md) |
+| C01 | 两份拓扑、缺 router/计算角色、重叠卡、重复端口、坏 IP、TP 不匹配、未知字段 | plan 确定或明确拒绝；零远程副作用 | 42 项 planner 测试通过；见 [CPU 部署验证记录](../guide.md#验证) |
 | C02 | stub SSH 第二节点启动失败，重复 up/down，PID 被复用 | 仅回滚本次所有权内资源；不重复拉起/误杀 | controller 故障注入、实际 helper/supervisor/HTTP worker 通过；真实 SSH 尚未验收，未将整个 T2-03/04 标为完成 |
 | C03 | **真实固定 router** + CPU test workers；单 worker 合部、多 worker 合部与 P/D 响应模拟 | 单 worker 合部也必须经过 router；router 未就绪整组失败；确认 worker /ready、KV 字段克隆、原始 token 预算、P 输出不拼接；断连与 429 不意外重试 | 角色 HTTP 单元测试通过；真实 router 尚未运行，本项未通过 |
 | C04 | 纯 CPU tensor connector + 指纹/校验失败、尾块、L=1、M=1、重复 ACK、过期 generation | 不读越界、不提前释放、最终无活动 lease/reservation；不声称 NIXL 已验证 | 描述符、lease、周期维护及 StageEngine + CPU 数组传输测试通过；正向路径最终无活动资源，无法 fence 的故障路径明确保留隔离块，确认 fence 后才释放。真实设备连接器未验证 |
@@ -378,6 +378,6 @@ NIXL spike 不通过时停在 M2，允许保留已经验收的合部部署，但
 
 ## 11. 评审与回填记录
 
-2026-11-15 按用户要求复核模板和实施偏差：修正 ACK/forward 顺序、同步接口、真实状态与 namespace；区分历史基线、当前 CPU 实现和设备目标；移除已删除 HTML 的渲染记录及“全部验收未运行”的过期总述。C01/C04 与 C02 的本地部分已有结果，C03、真实 SSH 和 G01～G04 仍未验收；以 [CPU 验证报告](../testing.md) 的环境、版本和证据为准。
+2026-11-15 按用户要求复核模板和实施偏差：修正 ACK/forward 顺序、同步接口、真实状态与 namespace；区分历史基线、当前 CPU 实现和设备目标；移除已删除 HTML 的渲染记录及“全部验收未运行”的过期总述。C01/C04 与 C02 的本地部分已有结果，C03、真实 SSH 和 G01～G04 仍未验收；以 [CPU 验证报告](../guide.md#验证) 的环境、版本和证据为准。
 
 以上是 Agent 的实现一致性核查，不替代维护者正式接受方案，也不代表本工作区已经发布。若 NIXL spike 改变注册、ACK 或 fence 合同，须先更新本 RFC 和故障用例再接入设备后端。

@@ -10,7 +10,7 @@
 
 ## CPU 服务启动
 
-这一步适合先验证接口、客户端或本地开发环境。按 [CPU 验证指南](../docs/testing.md)准备 Python 3.12 和测试依赖，并保留仓库的 `tests/` 目录；只安装生产 wheel 不包含这里使用的测试引擎。
+这一步适合先验证接口、客户端或本地开发环境。按 [CPU 验证指南](../docs/guide.md#验证)准备 Python 3.12 和测试依赖，并保留仓库的 `tests/` 目录；只安装生产 wheel 不包含这里使用的测试引擎。
 
 将下面代码保存为 `serve-cpu.ps1`。脚本进入指定 checkout，如果存在 `.cpu-deps` 就把它加入当前子进程的 Python 搜索路径，然后启动测试 HTTP 服务。它默认监听本机 `127.0.0.1:8000`，服务名为 `qwen3-0.6b`。这个名字用于请求匹配，启动过程不会读取同名模型权重。脚本退出时会恢复原来的目录和 Python 搜索路径。
 
@@ -94,13 +94,25 @@ equest-cpu.ps1 -Shutdown
 
 ## Qwen3 CPU 启动与请求
 
-先按 [README 的 CPU 安装方式](../README.md#cpu-quick-start)准备真实权重和依赖。
-以下两种方式选一种，准备好固定版本的 Router 和对应的 `.source.json`。
+### 准备依赖和权重
+
+在 Linux 上从干净的 Git checkout 进入仓库根目录，激活 Python 3.12 虚拟环境。
+
+```bash
+python -m pip install -r .github/ci/requirements.txt
+python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu 'torch==2.7.1+cpu'
+python -m pip install -r tests/requirements-real-cpu.txt
+python -m pip install --no-deps --no-build-isolation -e .
+hf download Qwen/Qwen3-0.6B \
+  --revision c1899de289a04d12100db370d81485cdf75e47ca \
+  --local-dir ./qwen-cpu
+```
+
+以下两种方式选一种，准备固定版本的 Router 和对应的 `.source.json`。
 
 ### 方式一：单机命令行，无需 YAML 或 SSH
 
-在 Linux 上从干净的 Git checkout 可编辑安装。如果还没有固定版本的 Router，
-准备好 `rustup` 和 [Linux 构建依赖](../.github/workflows/ci.yml)，在仓库根目录
+如果还没有固定版本的 Router，准备好 `rustup` 和 [Linux 构建依赖](../.github/workflows/ci.yml)，在仓库根目录
 执行一次以下命令。它会同时生成 `vllm-router` 和校验文件 `vllm-router.source.json`。
 
 ```bash

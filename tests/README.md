@@ -11,7 +11,7 @@
 | `nanoxpu/deployment/` | `tests/deployment/` | 配置规划、Controller、helper/supervisor、ledger |
 | `nanoxpu/kv/` | `tests/kv/` | 描述符、lease、预算与回收协议 |
 | 组合与事务 | `tests/test_component_matrix.py`、`test_host_atoms.py`、`test_worker_apply.py` | 全部声明位置的模拟替换与重启、执行步、准备失效和回滚 |
-| Qwen3 CPU | `tests/manual/real_cpu.py`、`cpu_slots.py`、`cpu_drain.py` | 固定权重、独立 HF 参考、真实组件调用、在途请求排空与进程接管；[复验方法](../docs/testing.md#cpu-p0) |
+| Qwen3 CPU | `tests/manual/real_cpu.py`、`cpu_slots.py`、`cpu_drain.py` | 固定权重、独立 HF 参考、真实组件调用、在途请求排空与进程接管；[复验方法](../docs/guide.md#cpu-p0) |
 | 多个模块协作 | `tests/integration/` | 真实 Linux SSH、固定源码 router、HTTP StageEngine |
 | 无生产对应模块 | `tests/helpers/` | 共享测试数据、CPU model/connector、HTTP/进程夹具与测试 worker |
 
@@ -38,6 +38,6 @@ CI 的 `cpu` 和 `cpu-integration` 分别完整执行这两个互不重叠的范
 - [entrypoints CI](https://github.com/vllm-project/vllm/blob/80e0cd68f812bfef5e6e7cffef3350daa01ff222/.buildkite/test_areas/entrypoints.yaml) 与 [engine CI](https://github.com/vllm-project/vllm/blob/80e0cd68f812bfef5e6e7cffef3350daa01ff222/.buildkite/test_areas/engine.yaml) 显式选择测试路径；本项目使用 GitHub Actions 的两套完整路径选择，不引入 Buildkite 分片。
 - vLLM 的 `pyproject.toml::tool.pytest.ini_options` 还定义了 cpu_test 等标记。本项目当前用目录即可明确覆盖范围，暂不再叠加一套重复分类标记。
 
-整理验收：迁移前后用例集合相同，基础与 Linux 集成无交集且合并后覆盖全部用例；基础回归、脚本启动、独立 checkout 来源检查和 CI 路径都通过。真实 Linux 集成仍须实际执行，collect-only 只证明可收集。实际结果集中于 [验证记录](../docs/testing.md)。
+整理验收：迁移前后用例集合相同，基础与 Linux 集成无交集且合并后覆盖全部用例；基础回归、脚本启动、独立 checkout 来源检查和 CI 路径都通过。真实 Linux 集成仍须实际执行，collect-only 只证明可收集。实际结果集中于 [验证记录](../docs/guide.md#验证)。
 
 示例以 `examples/` 的 Markdown 为唯一来源。共享 helper 提取带 filename 的代码块到 pytest/CI 临时目录；配置解析、源码外安装包 plan 和 HTTP 请求均使用提取结果。examples 不保存可执行副本，不向源码目录生成脚本。

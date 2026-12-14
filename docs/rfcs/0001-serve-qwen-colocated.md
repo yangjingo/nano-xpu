@@ -2,12 +2,12 @@
 
 - 方案状态：草案；本 RFC 未登记正式接受记录，实施授权不等于设备验收或方案审批。
 - 实施状态：S0 服务层已实现；当前分支补充实例隔离、子进程回收和部署相关接口。真实 P/D 扩展见 RFC-0002。
-- 验证状态：S0 的 43 项历史测试通过；当前扩展的验证结果统一见 [CPU 部署验证记录](../testing.md)。CUDA/Qwen/TP 尚未验收。
+- 验证状态：S0 的 43 项历史测试通过；当前扩展的验证结果统一见 [CPU 部署验证记录](../guide.md#验证)。CUDA/Qwen/TP 尚未验收。
 - 作者 / 维护人：初稿署名未记录；本次由 Codex 按用户要求修订；维护人待确认。
 - 创建 / 更新日期：2026-11-13（原稿日期）/ 2026-11-15。
 - 历史问题基线：`yangjingo/nano-xpu@40a001f99181321d8b2ab30a0b8a1cfcdba0c9d5`。
 - 当前核查版本：`2d61a9c8aa6eaf7eb6a928b1331f67418b5bd79b` + `feat/rfc-cpu-deployment` 工作区改动（未提交）；本文据实际源码回填，不将其视为 main 已发布能力。
-- 关联：[总体 roadmap](../roadmap.md)、[CUDA 耦合审计](../cuda-coupling-audit.md)、[RFC-0002](0002-router-oneclick-pd.md)。独立 RFC Issue 未登记。
+- 关联：[总体 roadmap](../guide.md#路线图)、[CUDA 耦合审计](https://github.com/yangjingo/nano-xpu/blob/7921c46eea26c20c85a010a2da469c93c0e53a5f/docs/cuda-coupling-audit.md)、[RFC-0002](0002-router-oneclick-pd.md)。独立 RFC Issue 未登记。
 - 反馈对象与待决问题：仓库维护者（具体人选待确认）；真实 CUDA 生命周期、Qwen 数值对照与 TP=2 Gate 仍需设备证据。
 
 ## 1. 摘要与交付边界
@@ -227,7 +227,7 @@ assistant 角色，然后在模型步完成后发送可解码的文本增量，�
 目标环境为 Linux + NVIDIA CUDA；开发机 Windows 上完成文档检查不算设备验收。Python 遵循当前项目 `>=3.10,<3.13` 限制。模型下载、CUDA/PyTorch/flash-attn 配套安装在运行前完成，实测后记录完整版本与 GPU 型号。
 
 ```bash
-# 真实 CUDA 环境的安装与启动方式，尚未设备验收；CPU 测试请看 docs/testing.md。
+# 真实 CUDA 环境的安装与启动方式，尚未设备验收；CPU 测试请看 docs/guide.md。
 python -m pip install -e '.[server,deploy]'
 
 # 终端 1，位于仓库根目录：
@@ -254,7 +254,7 @@ bash ./request-qwen.sh
 | CPU-07 | 子进程真实监听 localhost，调用示例可用；正常停止后可同端口重启 | 通过；见下方测试报告 |
 | CPU-08 | 原 Scheduler 在 CPU 下分块推进；仅验证调度状态，不验证 Attention 或数值 | 通过；见下方测试报告 |
 
-2026-11-13，在 Windows + CPython 3.12.13 的独立依赖目录中执行：**43 passed in 6.39s**，无 CUDA 推理依赖。历史结果、原始报告位置和复现方法见 [CPU 验证指南与结果](../testing.md)。其中 CPU-07 使用真实 HTTP 子进程，测试了同端口重启；watchdog 的强制非零退出另有子进程测试。Windows `nano-xpu.exe` 被系统 Application Control 拦截，已验证安装入口元数据及 `python -m nanoxpu` 的等价 CLI 路径，不把 launcher 标为通过。以下 TC-01–08 保留真实 CUDA 验收，不用 CPU 结果替代。
+2026-11-13，在 Windows + CPython 3.12.13 的独立依赖目录中执行：**43 passed in 6.39s**，无 CUDA 推理依赖。历史结果、原始报告位置和复现方法见 [历史 S0 记录](https://github.com/yangjingo/nano-xpu/blob/7921c46eea26c20c85a010a2da469c93c0e53a5f/docs/testing.md#历史-s0-记录)。其中 CPU-07 使用真实 HTTP 子进程，测试了同端口重启；watchdog 的强制非零退出另有子进程测试。Windows `nano-xpu.exe` 被系统 Application Control 拦截，已验证安装入口元数据及 `python -m nanoxpu` 的等价 CLI 路径，不把 launcher 标为通过。以下 TC-01–08 保留真实 CUDA 验收，不用 CPU 结果替代。
 
 | 步骤 | 产物 | 依赖与完成条件 |
 |---|---|---|
@@ -274,7 +274,7 @@ bash ./request-qwen.sh
 | TC-07 执行故障 | 在引擎执行边界注入异常，补真实设备 OOM 场景 | 当前 500、后续 503，非零退出，重新启动后恢复 | 未执行，待回填 |
 | TC-08 连续请求与回归 | 连续 100 次合法请求，再运行原 example.py | 活动序列/块引用归零，无逐请求显存增长；原离线 API 正常 | 未执行，待回填 |
 
-[NVIDIA 验收脚本](../testing.md#nvidia-qwen3-验收)覆盖 TP=1/2、eager 或 CUDA Graph、真实 token 对照、HTTP、单 rank SSE 与停止重启；公开 Router 部署通过 `--cluster-config` 单独执行。脚本交付后仍需回填各运行方式的设备实测结果。
+[NVIDIA 验收脚本](../guide.md#nvidia-qwen3-验收)覆盖 TP=1/2、eager 或 CUDA Graph、真实 token 对照、HTTP、单 rank SSE 与停止重启；公开 Router 部署通过 `--cluster-config` 单独执行。脚本交付后仍需回填各运行方式的设备实测结果。
 
 验收记录包含实现 commit、GPU/显存、驱动、CUDA、Python、torch、transformers、triton、flash-attn 版本，模型与 tokenizer 快照标识、完整命令、响应与日志路径。首版无吞吐/延迟硬目标，可记录单请求端到端耗时（ms）作为后续基线，不声称性能收益。
 
@@ -309,5 +309,5 @@ S 阶段描述服务化交付，既有 Phase 描述异构运行时能力，两�
 
 - 方案结论：保留草案，正式接受记录未在本文登记；本次仅核对与修正文档，不代替维护者审批。
 - 实现记录：S0 服务层见 `b734b0b797d58e9b5e470dec420c187709d4f4fd`；基础 CI/模板见 [PR #1](https://github.com/yangjingo/nano-xpu/pull/1)，合入提交 `2d61a9c8aa6eaf7eb6a928b1331f67418b5bd79b`。后续 CPU 扩展仍为当前分支未提交修改。
-- 验收记录：历史 43 项结果保留其日期与版本；新增回归、兼容性修复和当前证据统一链接到 [CPU 部署验证记录](../testing.md)，不将其结果推导为设备通过。
+- 验收记录：历史 43 项结果保留其日期与版本；新增回归、兼容性修复和当前证据统一链接到 [CPU 部署验证记录](../guide.md#验证)，不将其结果推导为设备通过。
 - 剩余工作：TC-01～TC-08 的真实模型与设备验收、TP=2 专项验证及原离线 API 的真实模型回归；Python 3.10 完整环境未运行。
