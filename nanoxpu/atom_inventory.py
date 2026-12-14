@@ -5,12 +5,12 @@ Stable framework changes require restart rather than self-replacement.
 """
 from pathlib import Path
 from dataclasses import asdict, replace
-from nanoxpu.atoms import change_plan
+from nanoxpu.atoms import change_plan, resolve
 from nanoxpu.atom_manifest import read_unit
 
 from nanoxpu.atom_catalog import (
     control_plan, cpu_execution_plan, cuda_execution_plan, frontend_plan, host_plan, node_plan,
-    planning_plan, scheduler_profile_plan, service_engine_plan, stage_plan, UNIT_NAMES,
+    planning_plan, scheduler_profile_plan, service_engine_plan, stage_plan, UNIT_NAMES, worker_change,
 )
 
 STABLE_SOURCES = {
@@ -101,6 +101,24 @@ def inventory(root=None):
     }
 
 
+def replacement_contract(scope, plan, atom):
+    """Single trusted same-interface implementation change, NOT an edit of a shared source."""
+    target = resolve((replace(a, impl=a.impl + ".probe") if a == atom else a for a in plan.atoms),
+                     plan.capabilities)
+    if scope.startswith("worker/"):
+        impact = worker_change(plan, target, tp="tp" in plan.capabilities)
+    else:
+        impact = change_plan(plan, target)
+        if scope.startswith("scheduler/") and atom.id in ("prefill", "decode"):
+            impact["action"] = "empty_policy_rebind"
+        if (scope, atom.id) in {("host", "host_step"), ("frontend", "request_codec")}:
+            impact["action"] = "empty_apply"
+        if impact["action"] == "cold_restart":
+            for state in impact["state_actions"].values():
+                state["action"] = "restart"
+    return {k: impact[k] for k in ("action", "affected_atoms", "state_actions", "required_tests")}
+
+
 def contracts(scope=None, unit=None):
     """Resolve builtin contracts without executing factories or inferring live state."""
     manifests = {name: read_unit(name) for name in UNIT_NAMES}
@@ -124,6 +142,7 @@ def contracts(scope=None, unit=None):
                 "definition": asdict(atom), "providers": {c: providers[c] for c in atom.requires},
                 "consumers": sorted(a.id for a in plan.atoms if set(a.requires).intersection(atom.provides)),
                 "source_impact": impact,
+                "registered_replacement": replacement_contract(name, plan, atom),
             }
     if not rows:
         raise ValueError("unknown scope or unit")
