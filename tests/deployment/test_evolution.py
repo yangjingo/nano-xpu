@@ -180,3 +180,50 @@ def test_legacy_worker_refused_before_starting_drain(tmp_path, monkeypatch):
         base.down()
         candidate.close()
         base.close()
+
+
+@pytest.mark.parametrize("invalid", [
+    "missing", "owner", "generation", "transaction", "admitted", "duplicate", "current_owner",
+    "current_generation", "router_owner", "spec", "profile", "drained", "decision",
+])
+def test_replay_requires_all_durable_drain_witnesses_before_any_stop(tmp_path, monkeypatch, invalid):
+    base, candidate, fixture = setup(tmp_path, monkeypatch)
+    evolution = RepositoryEvolution(base)
+    def interrupt(_):
+        raise DeploymentError("lost before stop")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(evolution, "_stop", interrupt)
+            with pytest.raises(DeploymentError, match="lost before stop"):
+                evolution.rollout(candidate, None, None, verify=lambda *_: True, verify_base=lambda *_: True)
+        record, ledger = evolution.read(), base.ledger.read()
+        assert record["drained"] is True
+        first, *others = record["drain_outcomes"]
+        proof = record["drain_outcomes"][first]
+        if invalid == "missing":
+            del record["drain_outcomes"][first]
+        elif invalid == "duplicate":
+            record["drain_outcomes"][others[0]]["drain_id"] = proof["drain_id"]
+        elif invalid in ("owner", "generation", "transaction", "admitted"):
+            proof[invalid] = "mismatch"
+        elif invalid.startswith("current_"):
+            ledger["roles"][0][invalid[8:]] = "mismatch"
+        elif invalid == "router_owner":
+            ledger["roles"][-1]["owner"] = "replacement"
+        elif invalid == "spec":
+            ledger["roles"][0]["spec"]["ip"] = "192.0.2.1"
+        elif invalid == "profile":
+            ledger["profile"]["served_model_name"] = "changed"
+        elif invalid == "drained":
+            record["drained"] = 1
+        else:
+            record["decision"] = "unexpected"
+        evolution.write(record)
+        base.ledger.write(ledger)
+        with pytest.raises((DeploymentError, RuntimeError), match="drain proof|recovery|recorded"):
+            evolution.recover(controller_factory=lambda _: pytest.fail("must not stop"), verify=lambda *_: True)
+        assert not any(c["action"] == "stop" for c in fixture.calls)
+        assert evolution.read() == record
+    finally:
+        candidate.close()
+        base.close()

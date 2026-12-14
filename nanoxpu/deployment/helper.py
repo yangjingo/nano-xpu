@@ -272,6 +272,8 @@ def stop(request, root):
                 cancel_attempt()
                 return {"phase": "ABSENT"}
             raise RuntimeError("stop ownership differs from the recorded run")
+        if request.generation is not None and request.generation != record["generation"]:
+            raise RuntimeError("stop generation differs from the recorded run")
         cancel_attempt()
         supervisor = owned_process(record.get("supervisor"))
         if record["phase"] != "STOPPED" and supervisor is not None:

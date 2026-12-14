@@ -152,7 +152,7 @@ class Controller:
             raise DeploymentError("workers have different model/tokenizer/template/RoPE contents")
         return fingerprints
 
-    def _up_locked(self, before_router=None, expected_snapshot=None):
+    def _up_locked(self, before_router=None, expected_snapshot=None, evolution_id=None):
         old = self.ledger.read()
         if old and old["phase"] != "STOPPED":
             if old["plan"]["config_hash"] != self.plan.config_hash:
@@ -173,7 +173,7 @@ class Controller:
             specs.append(replace(spec, argv=argv))
         specs.append(self.plan.router)
         record = {"phase": "STARTING", "plan": self.plan.public_dict(), "profile": self.plan.profile.model_dump(),
-                  "roles": [], "started_at": time.time()}
+                  "roles": [], "started_at": time.time(), "evolution_id": evolution_id}
         self.ledger.write(record)
         token = secrets.token_urlsafe(32)
         infos = []
@@ -251,9 +251,13 @@ class Controller:
                 continue
             spec = LaunchSpec(**entry["spec"])
             try:
-                result = self.rpc(spec, "stop", owner=entry["owner"], drain_seconds=float(self.plan.profile.timeouts.drain_seconds))
+                result = self.rpc(spec, "stop", owner=entry["owner"], generation=entry["generation"],
+                                  drain_seconds=float(self.plan.profile.timeouts.drain_seconds))
                 if result["phase"] not in ("STOPPED", "ABSENT"):
                     raise DeploymentError("remote cleanup did not finish")
+                if result["phase"] == "STOPPED" and (result.get("owner"), result.get("generation")) != (
+                        entry["owner"], entry["generation"]):
+                    raise DeploymentError("stop response belongs to a different owner/generation")
                 entry["phase"] = "STOPPED"
                 entry.pop("cleanup_error", None)
             except Exception as exc:
