@@ -23,7 +23,7 @@ from nanoxpu.atom_catalog import frontend_plan, service_engine_plan
 from nanoxpu.atom_registry import bind_registered, select_factories
 from nanoxpu.atoms import Bound, Plan, change_plan
 from nanoxpu.atom_manifest import parse_manifest
-from nanoxpu.unit_runtime import UnitRuntime
+from nanoxpu.unit_runtime import UnitRuntime, UnitSpec
 
 logger = logging.getLogger(__name__)
 
@@ -155,10 +155,8 @@ class EngineService:
         self.engine_atoms = UnitRuntime(raise_on_failure=True)
         factories = {"service_engine": lambda _: Bound(engine, engine.close, engine.start),
                      "service_capabilities": bind_metadata}
-        # Register consumers first. The engine owner's successful start publishes
-        # the provider and wakes the capability check before HTTP admission opens.
-        for atom in reversed(self.service_plan.atoms):
-            self.engine_atoms.register(atom, factories[atom.id])
+        shards = [(UnitSpec(atom, factories[atom.id]),) for atom in reversed(self.service_plan.atoms)]
+        self.engine_atoms.execute(self.engine_atoms.prepare(shards, expected_epoch=0))
         self.engine_ref = self.engine_atoms.reference("service.engine@1")
         self.capabilities = self.engine_atoms.use("service.capabilities@1")
 
