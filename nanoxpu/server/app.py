@@ -20,8 +20,8 @@ from nanoxpu.kv.leases import LeaseCapacityError
 from nanoxpu.server.admission import AdmissionGate, AdmissionBusy, AdmissionClosed
 from nanoxpu.server.codec import RequestCodec
 from nanoxpu.atom_catalog import frontend_plan, service_engine_plan
-from nanoxpu.atom_registry import bind_registered, select_factories
-from nanoxpu.atoms import Bound, Plan, change_plan
+from nanoxpu.atom_registry import select_factories
+from nanoxpu.atoms import Bindings, Bound, Plan, change_plan
 from nanoxpu.atom_manifest import parse_manifest
 from nanoxpu.unit_runtime import UnitRuntime, UnitSpec
 
@@ -89,13 +89,11 @@ class EngineService:
             "request_codec": lambda _: Bound(RequestCodec(config)),
             "engine_service": lambda _: Bound(self),
         }
-        selected_frontend = frontend_manifest if isinstance(frontend_manifest, Plan) else (
+        selected = frontend_manifest if isinstance(frontend_manifest, Plan) else (
             parse_manifest(frontend_manifest) if frontend_manifest is not None else None)
-        self.frontend_atoms = bind_registered(self.frontend_default_plan, self.frontend_factories,
-                                              selected=selected_frontend, alternatives=self.frontend_providers).start()
-        self.gate = self.frontend_atoms.get("frontend.gate@1")
-        self.executor = self.frontend_atoms.get("frontend.executor@1")
-        self.codec_ref = self.frontend_atoms.reference("frontend.codec@1")
+        self._initial_plan, self._initial_factories = select_factories(
+            self.frontend_default_plan, self.frontend_factories, selected=selected, alternatives=self.frontend_providers)
+        self.frontend_atoms = self.gate = None
         self.engine = None
         self.engine_atoms = None
         self.capabilities = None
@@ -103,7 +101,6 @@ class EngineService:
         self.drain_task = None
         self.change_lock = asyncio.Lock()
         self.closing = False
-        self.drain_ref = self.frontend_atoms.reference("frontend.drain@1")
 
     @property
     def codec(self):
@@ -115,19 +112,22 @@ class EngineService:
 
     @property
     def ready(self):
-        return self.gate.ready
+        return self.gate is not None and self.gate.ready
 
     @ready.setter
     def ready(self, value):
-        self.gate.ready = value
+        if self.gate is not None:
+            self.gate.ready = value
+        elif value:
+            raise RuntimeError("frontend not started")
 
     @property
     def failed(self):
-        return self.gate.failed
+        return self.gate is not None and self.gate.failed
 
     @property
     def active(self):
-        return self.gate.active
+        return self.gate.active if self.gate is not None else None
 
     async def run(self, function, *args):
         return await asyncio.get_running_loop().run_in_executor(self.executor, function, *args)
@@ -177,6 +177,15 @@ class EngineService:
                 "runtime": engine["runtime"] if engine else None}
 
     async def start(self):
+        # App construction and ASGI lifespan need not run on the same thread.
+        if self.frontend_atoms is not None or self.closing:
+            raise RuntimeError("service cannot be started twice")
+        self.frontend_atoms = Bindings(self._initial_plan, self._initial_factories)
+        self.frontend_atoms.start()
+        self.gate = self.frontend_atoms.get("frontend.gate@1")
+        self.executor = self.frontend_atoms.get("frontend.executor@1")
+        self.codec_ref = self.frontend_atoms.reference("frontend.codec@1")
+        self.drain_ref = self.frontend_atoms.reference("frontend.drain@1")
         await self.run(self.initialize)
         self.ready = True
         from nanoxpu.deployment.state import OWNER_ENV
@@ -482,7 +491,8 @@ class EngineService:
             if self.engine is not None:
                 await self.run(self.close_engine)
         finally:
-            self.frontend_atoms.close()
+            if self.frontend_atoms is not None and not self.frontend_atoms.closed:
+                self.frontend_atoms.close()
 
 
 def create_app(config, engine_factory, *, internal_token=None, frontend_manifest=None, frontend_providers=(), drain_limits=()):

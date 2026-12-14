@@ -266,6 +266,32 @@ def test_frontend_and_owner_thread_engine_have_actual_atom_snapshots(tmp_path):
     asyncio.run(scenario())
 
 
+def test_frontend_belongs_to_lifespan_thread_not_app_constructor(tmp_path):
+    # Like the real P/D router fixture, construct on one thread and serve on another.
+    cfg = ServerConfig(str(tmp_path), served_model_name="qwen-test")
+    engine = TestEngine(cfg)
+    app = create_app(cfg, lambda _: engine)
+    service = app.state.service
+    creator = threading.get_ident()
+    assert not service.ready and not engine.calls
+
+    async def serve():
+        owner = threading.get_ident()
+        assert owner != creator
+        async with app.router.lifespan_context(app):
+            assert service.frontend_atoms.owner == owner
+            assert service.ready and service.codec_ref.get() is service.codec
+            with pytest.raises(RuntimeError, match="owner thread"):
+                await service.run(service.codec_ref.get)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
+        assert service.frontend_atoms.closed and not service.ready
+        assert [method for method, _ in engine.calls] == ["start", "complete", "close"]
+        assert len({tid for _, tid in engine.calls} | {owner, creator}) == 3
+
+    asyncio.run(asyncio.to_thread(asyncio.run, serve()))
+
+
 def test_service_change_closes_admission_and_waits_for_owner_thread(tmp_path):
     async def scenario():
         async with client_for(tmp_path) as (client, app, engine):
