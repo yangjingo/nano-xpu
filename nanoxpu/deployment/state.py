@@ -23,8 +23,21 @@ def safe_name(value):
     return value
 
 
+def _io_path(path):
+    if os.name != "nt":
+        return Path(path)
+    # Allow space for the same-directory temporary file, even on hosts
+    # without the Windows long-path policy. Normalize before adding the prefix.
+    absolute = os.path.abspath(path)
+    if len(absolute) < 210 or absolute.startswith(("\\\\?\\", "\\\\.\\")):
+        return Path(path)
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
+
+
 def private_dir(path):
-    path = Path(path)
+    path = _io_path(path)
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name != "nt":
         path.chmod(0o700)
@@ -32,9 +45,9 @@ def private_dir(path):
 
 
 def atomic_json(path, data):
-    path = Path(path)
+    path = _io_path(path)
     private_dir(path.parent)
-    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    temporary = path.with_name(uuid.uuid4().hex + ".tmp")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
@@ -69,7 +82,7 @@ def durable_json(path, data):
 def read_json(path):
     for attempt in range(101):
         try:
-            return json.loads(Path(path).read_text(encoding="utf-8"))
+            return json.loads(_io_path(path).read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
         except PermissionError:
@@ -81,7 +94,7 @@ def read_json(path):
 
 @contextmanager
 def file_lock(path, timeout=10):
-    path = Path(path)
+    path = _io_path(path)
     private_dir(path.parent)
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     stream = os.fdopen(descriptor, "r+b", buffering=0)
