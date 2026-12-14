@@ -142,13 +142,17 @@ class ConfigStore:
         identity = (reader, instance)
         if identity in hooks:
             raise ValueError("duplicate config hook")
-        hooks[identity] = handler
+        # A handler object can be registered again after removal. An older
+        # release callback must not remove the newer registration.
+        def registered(value):
+            return handler(value)
+        hooks[identity] = registered
         self.staged.clear()
 
         def unregister():
             self._check(disposing=True)
             current = self.hooks.get(key, {})
-            if current.get(identity) is not handler:
+            if current.get(identity) is not registered:
                 return
             self.staged.clear()
             current.pop(identity, None)

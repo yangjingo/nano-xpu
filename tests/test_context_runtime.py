@@ -216,6 +216,21 @@ def test_live_hooks_must_cover_every_observed_instance_including_late_readers():
     assert not called and store.values["limit"] == 8
 
 
+def test_old_unregister_cannot_retire_a_reinstalled_identical_handler():
+    store = ConfigStore(declarations())
+    seen = []
+    handler = seen.append
+    store.read("limit", reader="scheduler", instance="a")
+    old = store.on_config("limit", reader="scheduler", instance="a", handler=handler)
+    old()
+    current = store.on_config("limit", reader="scheduler", instance="a", handler=handler)
+    candidate = store.stage({"limit": 4}, base_epoch=0)
+    old()
+    assert store.commit(candidate).epoch == 1 and seen == [4]
+    current()
+    assert not store.hooks
+
+
 def test_config_rollback_failure_blocks_use_but_allows_disposal():
     store = ConfigStore(declarations())
     atom = Atom("scheduler", "logic", "scheduler", ("scheduler@1",))
