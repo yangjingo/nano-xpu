@@ -91,6 +91,8 @@ def test_controller_manages_real_cpu_worker_after_helpers_exit(tmp_path, example
         receipt = controller.rpc(worker, "drain", owner=entry["owner"], generation=entry["generation"],
                                  transaction="drain1", drain_seconds=2.0)
         assert receipt["outcome"] == "empty" and receipt["transaction"] == "drain1"
+        assert receipt["owner"] == entry["owner"] and receipt["generation"] == entry["generation"]
+        assert receipt["admitted"] == 0 and receipt["seconds"] == 2
         assert probes.client.get(worker.url + "/ready").status_code == 503
         assert probes.client.post(worker.url + "/v1/chat/completions", json=payload()).status_code == 503
         assert controller.rpc(worker, "drain", owner=entry["owner"], generation=entry["generation"],

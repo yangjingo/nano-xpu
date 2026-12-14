@@ -2,6 +2,35 @@ import pytest
 from nanoxpu.change_journal import ChangeJournal
 
 
+def test_restart_requires_new_generation_at_step_zero_and_preserves_old_fence(tmp_path, monkeypatch):
+    from nanoxpu.change_journal import process_stamp
+    monkeypatch.setattr("nanoxpu.change_journal.require_stopped", lambda _: None)
+    journal = ChangeJournal(tmp_path / "steps.json")
+    journal.begin("tx", "old", "new", generation="g1", step_epoch=7, processes=[process_stamp()],
+                  base_epoch=3, target_epoch=4)
+    journal.decide("tx", "commit")
+    assert journal.query_decision("tx")["step_epoch"] == 7
+    with pytest.raises(RuntimeError, match="rank proofs"):
+        journal.recover(identity="new", generation="g2", stopped=lambda: True, verified=lambda: True, epoch=4)
+    journal.prepare_restart(identity="new", generation="g2", stopped=lambda: True)
+    report = dict(rank=0, ready=True, generation="g2", process=process_stamp(), plan_identity="new", epoch=4)
+    def accept(reports):
+        journal.accept_restart(identity="new", generation="g2", verified=lambda: True, epoch=4, reports=reports)
+    for invalid in (None, [], [report], [dict(report, completed_steps=False)], [dict(report, completed_steps=7)]):
+        with pytest.raises(RuntimeError, match="rank proof"):
+            accept(invalid)
+        assert journal.read()["phase"] == "recovering"
+    accept([dict(report, completed_steps=0)])
+    assert journal.read()["prior_safe_point"] == {"generation": "g1", "step_epoch": 7}
+    assert journal.read()["step_epoch"] == 0
+    journal.begin("next", "new", "next", generation="g2", base_epoch=4, target_epoch=5, step_epoch=2)
+    journal.decide("next", "abort")
+    journal.resumed("next", "new", epoch=4)
+    for invalid in (None, 1, True):
+        with pytest.raises(ValueError, match="step epoch"):
+            journal.begin("back", "new", "next", generation="g2", base_epoch=4, target_epoch=5, step_epoch=invalid)
+
+
 def _lost_coordinator(path, decision):
     from nanoxpu.change_journal import process_stamp
     journal = ChangeJournal(path)

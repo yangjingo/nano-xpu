@@ -143,6 +143,9 @@ These CPU-safe commands report composition plans, source ownership and contract
 dependencies. Omit both filters from `inspect contracts` to enumerate all scopes.
 Each entry includes the literal manifest, direct consumers, and conservative
 source impact with required tests. Shared files can affect multiple units.
+`registered_replacement` describes changing one trusted implementation without
+changing its interface. It does not authorize reuse of a running instance.
+See the [CPU replacement and recovery checks](docs/testing.md#cpu-p0).
 See [R5 recovery and acceptance](docs/testing.md#r5-acceptance) for the
 generation and admission checks required before a cold rollout. Use
 `nano-xpu inspect manifest PLAN.json --base BASE.json --changed-file PATH`

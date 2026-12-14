@@ -1,7 +1,78 @@
 import pytest
 
 from nanoxpu.atoms import Atom, Bound, resolve
-from nanoxpu.unit_runtime import UnitRuntime
+from nanoxpu.unit_runtime import UnitRuntime, UnitSpec
+
+
+def test_prepared_shards_start_only_on_owner_and_invalidate_after_registry_change():
+    from threading import get_ident
+    rt, calls = UnitRuntime(), []
+    def factory(d):
+        calls.append((d.context.unit_id, get_ident()))
+        return Bound(d.context.unit_id)
+    a = UnitSpec(Atom("a", "logic", "a", ("a@1",)), factory)
+    b = UnitSpec(Atom("b", "logic", "b", ("b@1",), ("a@1",)), factory)
+    with pytest.raises(ValueError, match="missing contracts"):
+        rt.prepare([[b]])
+    with pytest.raises(ValueError, match="duplicate"):
+        rt.prepare([[a], [a]])
+    ticket = rt.prepare([[b], [a]])
+    assert not calls and not rt.services and not rt.registry_epoch
+    rt.abort(ticket)
+    with pytest.raises(ValueError, match="foreign"):
+        rt.execute(ticket)
+    ticket = rt.prepare([[b], [a]])
+    rt.register(Atom("z", "logic", "z", ("z@1",)), lambda _: Bound(42))
+    with pytest.raises(RuntimeError, match="stale"):
+        rt.execute(ticket)
+    assert not calls
+    result = rt.execute(rt.prepare([[b], [a]], expected_epoch=1))
+    assert result["registry_epoch"] == 2 and result["load_order"] == ("z", "a", "b")
+    assert calls == [("a", get_ident()), ("b", get_ident())]
+    rt.close()
+
+
+def test_batch_failure_restores_prior_pending_and_unrelated_references():
+    rt, closed = UnitRuntime(), []
+    rt.register(Atom("x", "logic", "x", ("x@1",)), lambda _: Bound(1))
+    ref = rt.reference("x@1")
+    rt.register(Atom("wait", "logic", "wait", ("w@1",), ("a@1",)),
+                lambda _: Bound("wait", lambda: closed.append("wait")))
+    a = UnitSpec(Atom("a", "logic", "a", ("a@1",)), lambda _: Bound("a", lambda: closed.append("a")))
+    b = UnitSpec(Atom("b", "logic", "b", ("b@1",), ("w@1",)), lambda _: rt.unregister("x"))
+    with pytest.raises(RuntimeError, match="nested"):
+        rt.execute(rt.prepare([[b], [a]]))
+    assert closed == ["wait", "a"]
+    assert rt.states == {"x": "ACTIVE", "wait": "PENDING"} and ref.get() == 1
+    assert rt.snapshot()["services"] == ["x@1"]
+    rt.execute(rt.prepare([[a]]))
+    assert rt.use("w@1") == "wait"
+    rt.close()
+
+
+def test_background_compile_does_not_execute_and_owner_rechecks_bytes(tmp_path, monkeypatch):
+    from pathlib import Path
+    from threading import get_ident
+    from nanoxpu.source_snapshot import SnapshotFactory, stage_provider
+
+    atom = Atom("a", "logic", "a", ("a@1",))
+    source = tmp_path / "candidate.py"
+    source.write_text("raise AssertionError('executed during prepare')\n", encoding="utf-8")
+    provider = stage_provider(atom, source, tmp_path / "objects")
+    rt, calls = UnitRuntime(), []
+    verify = SnapshotFactory.verified_code
+    def traced(self):
+        calls.append(get_ident())
+        return verify(self)
+    monkeypatch.setattr(SnapshotFactory, "verified_code", traced)
+    batch = rt.prepare([[UnitSpec(provider.atom, provider.factory)]])
+    assert len(calls) == 1 and calls[0] != get_ident()
+    Path(provider.factory.path).write_text("raise AssertionError('changed')\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        rt.execute(batch)
+    assert calls[-1] == get_ident()
+    assert not rt.specs and not rt.owned and not rt.services
+    rt.close()
 
 
 def test_registry_epoch_is_monotonic_and_reported_by_runtime_snapshots():
@@ -24,6 +95,28 @@ def test_registry_epoch_is_monotonic_and_reported_by_runtime_snapshots():
 
     runtime.close()
     assert runtime.registry_epoch == 3
+
+
+def test_batch_failed_fence_keeps_provider_owned_and_blocks_dispatch():
+    rt, closed = UnitRuntime(), []
+    def fail():
+        raise RuntimeError("start")
+    def fence():
+        if not closed:
+            raise RuntimeError("not fenced")
+        closed.append("b")
+    a = UnitSpec(Atom("a", "logic", "a", ("a@1",)), lambda _: Bound("a", lambda: closed.append("a")))
+    b = UnitSpec(Atom("b", "logic", "b", ("b@1",), ("a@1",)), lambda _: Bound(None, fence, fail))
+    with pytest.raises(RuntimeError, match="still owned"):
+        rt.execute(rt.prepare([[b], [a]]))
+    with pytest.raises(RuntimeError, match="close required"):
+        rt.use("a@1")
+    with pytest.raises(RuntimeError, match="not fenced"):
+        rt.close()
+    assert not closed and rt.owned.keys() == {"a", "b"}
+    closed.append("fenced")
+    rt.close()
+    assert closed == ["fenced", "b", "a"]
 
 
 def test_registry_epoch_advances_for_failed_registration_and_retry():

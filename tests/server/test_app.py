@@ -258,11 +258,38 @@ def test_frontend_and_owner_thread_engine_have_actual_atom_snapshots(tmp_path):
             assert {a["status"] for a in report["frontend"]["atoms"]} == {"ACTIVE"}
             assert {a["status"] for a in report["engine"]["atoms"]} == {"ACTIVE"}
             assert report["engine"]["load_order"] == ("service_engine", "service_capabilities")
+            assert report["engine"]["registry_epoch"] == 1
             assert app.state.service.engine is engine
             assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
         assert app.state.service.frontend_atoms.closed
         assert engine.closed == 1
     asyncio.run(scenario())
+
+
+def test_frontend_belongs_to_lifespan_thread_not_app_constructor(tmp_path):
+    # Like the real P/D router fixture, construct on one thread and serve on another.
+    cfg = ServerConfig(str(tmp_path), served_model_name="qwen-test")
+    engine = TestEngine(cfg)
+    app = create_app(cfg, lambda _: engine)
+    service = app.state.service
+    creator = threading.get_ident()
+    assert not service.ready and not engine.calls
+
+    async def serve():
+        owner = threading.get_ident()
+        assert owner != creator
+        async with app.router.lifespan_context(app):
+            assert service.frontend_atoms.owner == owner
+            assert service.ready and service.codec_ref.get() is service.codec
+            with pytest.raises(RuntimeError, match="owner thread"):
+                await service.run(service.codec_ref.get)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                assert (await client.post("/v1/chat/completions", json=payload())).status_code == 200
+        assert service.frontend_atoms.closed and not service.ready
+        assert [method for method, _ in engine.calls] == ["start", "complete", "close"]
+        assert len({tid for _, tid in engine.calls} | {owner, creator}) == 3
+
+    asyncio.run(asyncio.to_thread(asyncio.run, serve()))
 
 
 def test_service_change_closes_admission_and_waits_for_owner_thread(tmp_path):
@@ -309,13 +336,27 @@ def test_frontend_codec_apply_reaches_actual_http_response_and_retains_gate(tmp_
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 service = app.state.service
                 gate, executor = service.gate, service.executor
+                original = service.codec_ref
                 with pytest.raises(ValueError, match="verification failed"):
                     await service.apply_frontend_atoms(target, base_identity=base.identity, verify=lambda _: False)
+                with pytest.raises(RuntimeError, match="stale service reference"):
+                    original.get()
                 assert "provider_test" not in (await client.post("/v1/chat/completions", json=payload())).json()
                 report = await service.apply_frontend_atoms(target, base_identity=base.identity, verify=lambda _: True)
                 assert set(report["retained_state"]) == {"admission_gate", "engine_executor"}
                 assert service.gate is gate and service.executor is executor
                 assert (await client.post("/v1/chat/completions", json=payload())).json()["provider_test"] is True
+    asyncio.run(scenario())
+
+
+def test_http_owner_rejects_stale_engine_generation(tmp_path):
+    async def scenario():
+        async with client_for(tmp_path) as (client, app, engine):
+            service = app.state.service
+            await service.run(service.engine_atoms.unregister, "service_engine")
+            with pytest.raises(RuntimeError, match="stale Unit service reference"):
+                await service.run(service._invoke, "complete", None)
+            assert not engine.started.is_set()
     asyncio.run(scenario())
 
 

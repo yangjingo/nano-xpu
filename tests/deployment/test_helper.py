@@ -114,6 +114,9 @@ def test_stop_wrong_owner_does_not_kill_worker(tmp_path, request_data):
     try:
         response = helper(root, {"action": "stop", "name": "fixture", "role_id": "worker", "owner": "wrong"}, check=False)
         assert not response["ok"]
+        response = helper(root, {"action": "stop", "name": "fixture", "role_id": "worker",
+                                 "owner": record["owner"], "generation": "stale"}, check=False)
+        assert not response["ok"] and "generation" in response["error"]
         assert owned_process(record["worker"]) is not None
     finally:
         stop(root, record["owner"])

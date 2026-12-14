@@ -139,7 +139,7 @@ atoms:
 | 代码 | 已实现行为 | 边界 |
 | --- | --- | --- |
 | nanoxpu/atoms.py | Atom、resolve、Plan、Bindings、change_plan、candidate_identity | 版本化契约、唯一 provider、能力检查、确定性 DAG、owner-thread 初始化与逆序关闭；离线影响分析，冷启动不保留 live state。candidate_identity 绑定调用方已验证的 fingerprints，不伪造 attestation。 |
-| engine/policy.py + scheduler.py | 不可变 PrefillSnapshot → token admission；BlockManager、Policy 与 Scheduler 构成实际绑定计划 | 仅 prefill admission 原子化，decode/preemption 等仍属 Scheduler。每次决定先校验后修改该请求；若非法决定发生在已部分组装的 batch 中，标记 candidate 失败并禁止继续 schedule，不承诺全 batch 原子回滚。 |
+| engine/policy.py + scheduler.py | 不可变 PrefillSnapshot → token admission；BlockManager、Policy 与 Scheduler 构成实际绑定计划 | 首版只验证单次 prefill admission。§4.17 已将 prefill、decode 和抢占改为整批预演；拒绝不改队列或 KV，不承诺撤销已经执行的设备写入。 |
 | platform.py + model_runner.py | CUDA/NCCL 初始化与关闭通过独立 PlatformLifecycle Atom 绑定 | 未抽象 device memory、stream、event、graph 与 operator，也未接入 NPU。工厂负责自身未完成初始化的清理；真实设备故障验收仍待完成。 |
 | atom_catalog.py + cli.py | 实际 scheduler 与 CUDA lifecycle 的静态 plan / identity；nano-xpu inspect atoms 无设备导入 | 不是全引擎 inventory 或 device doctor。 |
 | .github/ci/code_budget.py | 12K 非空物理行预算门禁 | 包含第一方 Python/native/build/config 与 vendor glue；当前无第三方源码排除。测试和文档排除。 |
@@ -530,6 +530,17 @@ startup 字段、通用配置钩子及任意 Provider 配置重绑定仍未覆�
 4. `inspect contracts` 展示离线契约。源文件变化可能同时影响多个 Unit。静态归属、动态执行、独立冷验和设备验证各有单独的结果。参见 [R5 验收](../testing.md#r5-acceptance)。
 
 本地 `b2dae85` 上 491 项 CPU 测试通过，真实 Qwen 模型完成进程崩溃后接管与独立冷验。设备和多机验收仍开放。
+
+### 4.17 CPU P0：可替换边界与执行步（2026-12-14）
+
+**Scheduler 先验证整批决定，Host 和 Worker 只在同一代、同一步、同一批实例上执行一次已准备的变更。**
+
+1. 调度器预演 prefill 的前缀命中、引用与空闲块顺序，以及 decode 的选择和抢占。后续任一决定非法，停止该策略，不移动请求或修改 KV 引用。新请求要扣除正在运行的请求数；下调并发上限不抢占已经接入的分块 prefill。两个阶段都遵守每步 token 上限。单个调度域的 `StepEpoch(generation, number)` 从 0 开始。Host 发送下一步，Worker 拒绝跳步、旧步或错代；Scheduler 检查整批输出数量、类型和词表范围，完成后处理才推进。执行中断或双方不同步时关闭入口。它不是跨集群时钟，也不是配置、注册表或 Apply 的 epoch。
+2. `LLM.prepare_change` 接受 host、scheduler、worker 三种作用域。调用方持有一次性的准备结果，选择 `execute_change` 或 `abort_change`。准备不暂停接单；执行前再次检查空载、实例、计划、配置及步数。每个 Rank 在 Prepare 固定已注册的工厂、验证快照并同步设备，在 Execute 消费同一份准备结果。拒绝可在安全释放后恢复旧实现；提交可能已经落盘时不得擅自恢复旧实现。
+3. 一次 CPU 接管要求旧进程均已退出。启动指纹、Host 和 Scheduler 身份、Worker 计划与内核锁、启动上限、有效并发数、实际 KV 容量必须与对应试验一致。沿用原启动配置及跟踪选项，重放有效并发数。新的 generation 从 step 0 重建；独立验证通过且再次核对 Rank 证明后才写 resumed。没有完整上下文的旧 CPU 日志不支持自动接管。
+4. 每个 Unit 使用自己的配置读取记录、标志及资源租约。先停止消费者，再撤销注册和释放资源。租约关闭失败保留所有权，允许重试尚未完成的步骤。ServiceRef 在执行边界校验双方实例；张量和算子仍在绑定时直接传入，不提供全局 Python 对象代理。动态 Unit 分片在后台检查源码和声明，所有者检查合并后的依赖与能力，成批启动；清理失败只允许继续关闭。
+5. `inspect contracts` 区分 `source_impact` 与 `registered_replacement`。前者描述共享源码影响，后者只针对已注册、接口不变的单个实现。状态只允许在所有者和实现均不变时显式授权空载重建。CPU 改 GQA 可保留权重与 KV 存储，必须清除旧前缀；直接改 Warmup 必须重启才会执行。每次重启均重新分配资源。内置 GQA、FFN、Dense、Pointwise、Sampler、Collective 的锁包含声明源码、实现、设备及 dtype，不替代厂商二进制验收。
+6. 合部部署在停止前和恢复时均检查每份排空证明、实际角色参数、归属与代次。新组启动记录关联原事务。缺失、重复、超时或不匹配不允许停旧组。详见 [P0 复验](../testing.md#cpu-p0)。本节不开放公共 HTTP Apply、设备间在线更新或自动推广。
 
 ## 5. 备选方案与取舍
 

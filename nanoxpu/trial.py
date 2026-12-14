@@ -18,9 +18,34 @@ def digest(value):
                                      allow_nan=False).encode()).hexdigest()
 
 
-def startup_inputs(config):
+def startup_fields(startup):
+    """Diagnostic hashes, never a substitute for the complete startup digest."""
+    fields = {k: digest(v) for k, v in startup.items() if k != "hardware"}
+    fields.update({"hardware." + k: digest(v) for k, v in startup["hardware"].items()})
+    return fields
+
+
+def validate_recovery(context, trials, startup, launch):
+    """Reject drift before claiming the journal; report names, not model or host values."""
+    mismatch = []
+    if startup is None or context.get("startup") != digest(startup):
+        recorded = context.get("fields", {})
+        if startup is not None and recorded:
+            mismatch.extend(k for k, v in startup_fields(startup).items() if recorded.get(k) != v)
+        if not mismatch:
+            mismatch.append("startup")
+    if not trials:
+        mismatch.append("trials")
+    previous = context.get("launch")
+    if previous != launch:
+        changed = ["launch." + k for k, v in launch.items() if not isinstance(previous, dict) or previous.get(k) != v]
+        mismatch.extend(changed or ["launch"])
+    if mismatch:
+        raise ValueError("recovery execution context mismatch: " + ", ".join(mismatch))
+
+
+def startup_inputs(config, *, untracked=False):
     import torch
-    from nanoxpu.server.metadata import model_fingerprints
 
     package = Path(__file__).resolve().parent
     sources = {p.relative_to(package).as_posix(): sha256_file(p) for p in sorted(package.rglob("*.py"))}
@@ -37,22 +62,37 @@ def startup_inputs(config):
             ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
             text=True, timeout=10).splitlines()
         hardware["devices"] = [str(torch.cuda.get_device_properties(i)) for i in range(config.tensor_parallel_size)]
-    return {"source": digest(sources), "model": model_fingerprints(config.model),
+    if untracked:
+        # Offline generation need not have a chat template or the server dependencies.
+        model = {p.name: sha256_file(p) for p in Path(config.model).iterdir()
+                 if p.is_file() and p.suffix in (".safetensors", ".json", ".jinja", ".model", ".txt")}
+    else:
+        from nanoxpu.server.metadata import model_fingerprints
+        model = model_fingerprints(config.model)
+    return {"source": digest(sources), "model": model,
             "packages": package_versions(), "locks": locks, "python": sys.version, "hardware": hardware}
+
+
+def launch_settings(config, profile):
+    launch = {key: getattr(config, key) for key in (
+        "device", "tensor_parallel_size", "enforce_eager", "gpu_memory_utilization", "kvcache_block_size",
+        "max_num_seqs", "max_model_len", "max_num_batched_tokens", "cpu_kv_blocks")}
+    launch["scheduler_policy"] = profile
+    return launch
 
 
 def trial_record(llm, atoms=None):
     llm._require_serving()
     if llm._trial_inputs is None:
         raise ValueError("start the engine with track_trial=True")
-    config = llm._launch_config
-    launch = {key: getattr(config, key) for key in (
-        "device", "tensor_parallel_size", "enforce_eager", "gpu_memory_utilization", "kvcache_block_size",
-        "max_num_seqs", "max_model_len", "max_num_batched_tokens", "cpu_kv_blocks")}
-    launch["scheduler_policy"] = llm._scheduler_profile
     if atoms is None:
         atoms = llm.inspect_atoms()
-    payload = {"schema_version": 1, **deepcopy(llm._trial_inputs), "launch": launch,
+    return group_record(llm, atoms, llm._trial_inputs)
+
+
+def group_record(llm, atoms, startup):
+    config = llm._launch_config
+    payload = {"schema_version": 1, **deepcopy(startup), "launch": launch_settings(config, llm._scheduler_profile),
                "max_num_seqs": llm.scheduler.max_num_seqs, "physical_blocks": config.num_kvcache_blocks,
                "host": atoms["host"]["plan_identity"], "scheduler": atoms["scheduler"]["plan_identity"],
                "kernel_locks": atoms["local_worker"]["kernel_locks"],

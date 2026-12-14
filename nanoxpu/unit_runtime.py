@@ -1,10 +1,11 @@
 """Dynamic process-local Unit lifecycle matching RSInfer PENDING/ACTIVE/FAILED semantics."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import get_ident
 from types import MappingProxyType
 from uuid import uuid4
 
-from nanoxpu.atoms import Atom, Bound, EffectScope
+from nanoxpu.atoms import Atom, Bound, EffectScope, resolve
 from nanoxpu.context import UnitContext, UnitDependencies, RuntimeFlags, ResourceLeases
 
 
@@ -12,6 +13,34 @@ from nanoxpu.context import UnitContext, UnitDependencies, RuntimeFlags, Resourc
 class UnitSpec:
     atom: Atom
     factory: object
+
+
+@dataclass(frozen=True)
+class UnitBatch:
+    epoch: int
+    specs: tuple[UnitSpec, ...]
+
+
+def prepare_shards(shards):
+    """Validate immutable declarations and compile trusted blobs without importing or starting Units."""
+    from nanoxpu.source_snapshot import SnapshotFactory
+    def check(shard):
+        if not shard:
+            raise ValueError("empty Unit shard")
+        for spec in shard:
+            if not isinstance(spec, UnitSpec) or not isinstance(spec.atom, Atom) or not callable(spec.factory):
+                raise TypeError("expected a UnitSpec with a callable factory")
+            if isinstance(spec.factory, SnapshotFactory):
+                if spec.atom.impl != spec.factory.implementation:
+                    raise ValueError("snapshot does not match Unit")
+                spec.factory.verified_code()
+                spec.factory.check_boundary(spec.atom)
+        return shard
+    shards = tuple(tuple(s) for s in shards)
+    if not shards:
+        raise ValueError("missing Unit shards")
+    with ThreadPoolExecutor(max_workers=min(len(shards), 4)) as pool:
+        return tuple(spec for shard in pool.map(check, shards) for spec in shard)
 
 
 class UnitServiceRef:
@@ -52,17 +81,77 @@ class UnitRuntime:
         self.states, self.instances, self.contexts, self.owned = {}, {}, {}, {}
         self.load_order, self.diagnostics = [], []
         self.closed = False
+        self._batch = None
+        self._publishing = self._poisoned = False
 
-    def _check(self):
+    def _check(self, *, closing=False):
         if get_ident() != self.owner:
             raise RuntimeError("UnitRuntime belongs to its owner thread")
         if self.closed:
             raise RuntimeError("UnitRuntime is closed")
+        if not closing and self._poisoned:
+            raise RuntimeError("Unit batch cleanup incomplete; close required")
 
     def _check_epoch(self, expected_epoch):
+        if self._publishing:
+            raise RuntimeError("nested Unit mutation during batch")
         if expected_epoch is not None and (
                 type(expected_epoch) is not int or expected_epoch != self.registry_epoch):
             raise RuntimeError("stale Unit registry epoch")
+
+    def prepare(self, shards, *, capabilities=(), expected_epoch=None):
+        self._check()
+        self._check_epoch(expected_epoch)
+        if self._batch or set(self.states.values()) - {"ACTIVE", "PENDING"}:
+            raise RuntimeError("Unit registry not ready for preparation")
+        epoch = self.registry_epoch
+        specs = prepare_shards(shards)
+        self._check_epoch(epoch)
+        resolve((s.atom for s in (*self.specs.values(), *specs)), capabilities)
+        self._batch = UnitBatch(epoch, specs)
+        return self._batch
+
+    def abort(self, batch):
+        self._check()
+        if batch is None or self._batch is not batch:
+            raise ValueError("stale or foreign Unit batch")
+        self._batch = None
+
+    def execute(self, batch):
+        self.abort(batch)
+        self._check_epoch(batch.epoch)
+        old_states = self.states.copy()
+        self.registry_epoch += 1
+        self._publishing = True
+        try:
+            for spec in batch.specs:
+                self._install(spec)
+            self._activate_pending()
+        except BaseException:
+            # Failed cleanup is not a fence. Leave the whole closure owned for close().
+            self._poisoned = True
+            if any(self.states[n] == "FAILED" for n in self.owned):
+                raise
+            for name in reversed(tuple(self.load_order)):
+                if old_states.get(name) != "ACTIVE":
+                    self._unload(name)
+            for spec in batch.specs:
+                self.specs.pop(spec.atom.id)
+                for contract in spec.atom.provides:
+                    self.providers.pop(contract)
+            self.states = old_states
+            self._poisoned = False
+            raise
+        finally:
+            self._publishing = False
+        return self.snapshot()
+
+    def _install(self, spec):
+        atom = spec.atom
+        self.specs[atom.id] = spec
+        for contract in atom.provides:
+            self.providers[contract] = atom.id
+        self.states[atom.id] = "PENDING"
 
     def register(self, atom, factory, *, expected_epoch=None):
         self._check()
@@ -74,10 +163,7 @@ class UnitRuntime:
         for contract in atom.provides:
             if contract in self.providers:
                 raise ValueError(f"duplicate Unit provider {contract}")
-        self.specs[atom.id] = UnitSpec(atom, factory)
-        for contract in atom.provides:
-            self.providers[contract] = atom.id
-        self.states[atom.id] = "PENDING"
+        self._install(UnitSpec(atom, factory))
         self.registry_epoch += 1
         self._activate_pending()
         return self.states[atom.id]
@@ -101,12 +187,7 @@ class UnitRuntime:
             if not isinstance(resource, Bound):
                 raise TypeError("Unit factory must return Bound")
 
-            def close():
-                effects.close()
-                if resource.close is not None and resource.close() is not None:
-                    raise RuntimeError("Unit close must return None after safe release")
-
-            self.owned[unit_id] = Bound(resource.value, close, resource.start)
+            self.owned[unit_id] = resource.managed(effects)
             if resource.start is not None:
                 resource.start()
             context.activate()
@@ -126,7 +207,7 @@ class UnitRuntime:
             self.owned.pop(unit_id, None)
             self.contexts.pop(unit_id, None)
             self.instances.pop(unit_id, None)
-            if self.raise_on_failure:
+            if self.raise_on_failure or self._publishing:
                 raise
 
     def _activate_pending(self):
@@ -218,7 +299,7 @@ class UnitRuntime:
 
     def get(self, contract, default=None):
         self._check()
-        return self.services.get(contract, default)
+        return self.use(contract) if contract in self.services else default
 
     def reference(self, contract, *, consumer=None, consumer_instance=None):
         self.use(contract)
@@ -247,13 +328,16 @@ class UnitRuntime:
             rows.append({"id": atom.id, "kind": atom.kind, "impl": atom.impl,
                          "provides": atom.provides, "requires": atom.requires, "status": self.states[atom.id],
                          "instance_id": self.instances.get(atom.id),
+                         **(self.contexts[atom.id].snapshot() if atom.id in self.contexts else {}),
                          "dependency_instances": {c: self.instances.get(self.providers.get(c))
                                                   for c in atom.requires if c not in atom.startup_only and c not in atom.by_value}})
         return {**result, "instance_id": self.instance_id, "plan_identity": plan.identity, "atoms": rows,
                 "ready": all(r["status"] == "ACTIVE" for r in rows), "closed": self.closed}
 
     def close(self):
-        self._check()
+        self._check(closing=True)
+        self._check_epoch(None)
+        self._batch = None
         self.registry_epoch += 1
         for unit_id in reversed(tuple(self.load_order)):
             self._unload(unit_id, final=True)

@@ -1,5 +1,6 @@
 """CPU acceptance with the pinned public Qwen3 checkpoint."""
 import argparse
+import asyncio
 from contextlib import ExitStack
 import gc
 import json
@@ -19,8 +20,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from nanoxpu import LLM, SamplingParams
 from nanoxpu.engine.rank_change import ChangeRejected
 from nanoxpu.utils.hashing import sha256_file
-from tests.helpers.process import free_port
+from tests.helpers.process import free_port, remove_temp_log
 from tests.integration.test_router import process, wait_http
+from tests.manual.cpu_drain import exercise_drain
 
 
 MODEL_ID = "Qwen/Qwen3-0.6B"
@@ -69,7 +71,9 @@ def run_steps(llm, tokens, expected):
     prefill = []
     rss = psutil.Process().memory_info().rss
     while not llm.is_finished():
+        before = llm.scheduler.step_epoch
         _, count = llm.step()
+        assert before.next() == llm.scheduler.step_epoch == llm.model_runner.step_epoch
         if count > 0:
             prefill.append(count)
         if first is None and seq.num_completion_tokens:
@@ -84,34 +88,40 @@ def run_steps(llm, tokens, expected):
             "output_tokens_per_s": len(expected) / elapsed, "sampled_peak_rss_mib": rss / 2**20}
 
 
-def interrupt_commit(model, source, options, case):
-    """Fault injection in a disposable CPU process after durable Commit, before Resume."""
+def interrupt_commit(model, source, options, case, point, threads):
+    """Fault injection in a disposable CPU process before a decision or before Resume."""
+    torch.set_num_threads(threads)
     from nanoxpu.campaign import verify_candidate_step
     llm = LLM(model, **options)
+    llm.apply_config("max_num_seqs", 1, base_epoch=0)
+    run_steps(llm, case["input_ids"], case["expected_ids"])
     runner = llm.model_runner
     target = llm.stage_worker_source("cpu_gqa", source)
     journal = runner.change_journal
     decide = journal.decide
 
     def crash(txid, decision):
+        if point == "pending":
+            os._exit(73)
         decide(txid, decision)
-        if decision == "commit":
+        if decision == point:
             os._exit(73)
 
     journal.decide = crash
     llm.apply_worker_atoms(target, base_identity=runner.platform_atoms.plan.identity,
-                           verify=lambda values: verify_candidate_step(runner, values, [case]))
+                           verify=lambda values: verify_candidate_step(runner, values, [case]) and point != "abort")
     raise AssertionError("fault injection did not run")
 
 
-def exercise_takeover(root, model, case):
+def exercise_takeover(root, model, case, point="commit"):
     import multiprocessing
     from nanoxpu.change_journal import ChangeJournal
     from nanoxpu.campaign import verify_candidate_step
-    options = dict(device="cpu", instance_id="r5-takeover", max_num_seqs=1,
+    options = dict(device="cpu", instance_id="r5-takeover-" + point, max_num_seqs=2, track_trial=point != "pending",
                    max_model_len=512, max_num_batched_tokens=128, cpu_kv_blocks=8)
+    threads = torch.get_num_threads()
     process = multiprocessing.get_context("spawn").Process(
-        target=interrupt_commit, args=(model, root / "candidate.py", options, case))
+        target=interrupt_commit, args=(model, root / "candidate.py", options, case, point, threads))
     process.start()
     try:
         process.join(120)
@@ -122,22 +132,51 @@ def exercise_takeover(root, model, case):
             process.join(10)
     journal = ChangeJournal.for_instance(options["instance_id"])
     lost = journal.read()
-    assert lost["phase"] == "decided" and lost["decision"] == "commit"
+    assert lost["phase"] == ("pending" if point == "pending" else "decided")
+    assert lost["decision"] == (None if point == "pending" else point)
+    expected = "target" if point == "commit" else "base"
+    epoch = int(point == "commit")
     assert lost["processes"][0]["pid"] == process.pid
+    assert lost["step_epoch"] > 0
 
     def verify(runner, reports):
         assert reports[0]["generation"] != lost["generation"]
-        assert reports[0]["epoch"] == 1 and reports[0]["plan_identity"] == lost["target"]
+        assert reports[0]["completed_steps"] == 0
+        assert reports[0]["epoch"] == epoch and reports[0]["plan_identity"] == lost[expected]
         return verify_candidate_step(runner=runner, values={"exec.step@1": runner.step_executor}, cases=[case])
 
+    def reject(field, **changes):
+        try:
+            LLM.recover_group(model, txid=lost["txid"], verify=verify, **dict(options, **changes))
+        except ValueError as exc:
+            assert str(exc) == "recovery execution context mismatch: " + field, str(exc)
+            assert journal.read() == lost
+        else:
+            raise AssertionError("takeover accepted changed " + field)
+
+    reject("launch.cpu_kv_blocks", cpu_kv_blocks=9)
+    try:
+        torch.set_num_threads(1 if threads != 1 else 2)
+        reject("hardware.threads")
+    finally:
+        torch.set_num_threads(threads)
     llm = LLM.recover_group(model, txid=lost["txid"], verify=verify, **options)
     try:
+        assert llm.scheduler.max_num_seqs == 1
+        if options["track_trial"]:
+            assert llm.trial_record()["identity"] == lost["trials"][expected]
         run_steps(llm, case["input_ids"], case["expected_ids"])
         resumed = journal.read()
-        assert resumed["phase"] == "resumed" and resumed["identity"] == lost["target"]
+        assert resumed["phase"] == "resumed" and resumed["identity"] == lost[expected]
+        assert resumed["decision"] == ("commit" if point == "commit" else "abort")
         assert resumed["processes"][0]["pid"] == os.getpid()
+        assert resumed["prior_safe_point"] == {"generation": lost["generation"], "step_epoch": lost["step_epoch"]}
+        assert resumed["step_epoch"] == 0
         return {"transaction": lost["txid"], "lost_pid": process.pid, "new_pid": os.getpid(),
-                "epoch": resumed["target_epoch"], "identity": resumed["identity"], "phase": resumed["phase"]}
+                "prior_safe_point": resumed["prior_safe_point"], "restart_step": resumed["step_epoch"],
+                "epoch": epoch, "identity": resumed["identity"], "phase": resumed["phase"],
+                "decision": resumed["decision"], "trial": lost["trials"][expected], "threads": threads,
+                "wrong_layout_rejected": True, "wrong_threads_rejected": True}
     finally:
         llm.exit()
 
@@ -145,8 +184,22 @@ def exercise_takeover(root, model, case):
 def exercise_runtime(root, model, short, long, outputs):
     llm = LLM(model, device="cpu", max_num_batched_tokens=128, max_model_len=512,
               max_num_seqs=2, cpu_kv_blocks=8, track_trial=True)
-    assert llm.model_runner.runtime_snapshot()["kernel_locks"]["gqa"]
+    runtime, scheduler = llm.model_runner.platform_atoms, llm.scheduler.atoms
     try:
+        locks = llm.model_runner.runtime_snapshot()["kernel_locks"]
+        assert set(locks) == {"gqa", "collective", "local_ffn", "dense_ops", "pointwise", "sampler"}
+        assert len(set(locks.values())) == 6 and all(len(v) == 64 for v in locks.values())
+        def ownership():
+            return {r["id"]: (r["instance_id"], r["leases"]) for scope in (runtime, scheduler)
+                    for r in scope.snapshot()["atoms"] if r["leases"]}
+        owners = ownership()
+        assert {name: leases for name, (_, leases) in owners.items()} == {
+            "model_weights": ["buffer:weights"], "physical_kv": ["buffer:kv_pages"],
+            "blocks": ["buffer:logical_blocks"], "requests": ["buffer:request_queues"]}
+        rows = {r["id"]: r for r in runtime.snapshot()["atoms"]}
+        assert rows["cpu_device"]["flags"] == ["device"]
+        assert rows["warmup"]["config"]["unused"] == []
+        assert "cpu_kv_blocks" in rows["physical_kv"]["config"]["observed"]
         cold = run_steps(llm, long, outputs[1])
         warm = run_steps(llm, long, outputs[1])
         assert len(cold["prefill_batches"]) >= 3
@@ -177,9 +230,16 @@ def exercise_runtime(root, model, short, long, outputs):
 
         at = perf_counter()
         original_trial = llm.trial_record()["identity"]
-        result = llm.apply_worker_atoms(target, base_identity=base, base_epoch=0, base_trial=original_trial, verify=verify)
+        def prepare():
+            return llm.prepare_change("worker", target, base_identity=base, base_epoch=0,
+                                      base_trial=original_trial, verify=verify)
+        ticket = prepare()
+        assert "cpu_gqa" in ticket.affected and ticket.step == runner.step_epoch
+        llm.abort_change(ticket)
+        assert runtime.plan.identity == base and runner.change_journal.read() is None
+        result = llm.execute_change(prepare())
         record = llm.trial_record()
-        assert not record["inputs"]["kernel_locks"], "staged source must not claim the built-in GQA lock"
+        assert record["inputs"]["kernel_locks"] == {k: v for k, v in locks.items() if k != "gqa"}
         candidate_trial = record["identity"]
         assert runner.change_journal.read()["trials"] == {"base": original_trial, "target": candidate_trial}
         assert result["epoch"] == runtime.epoch == 1
@@ -188,6 +248,7 @@ def exercise_runtime(root, model, short, long, outputs):
         assert runtime.get("model.weights@1").model is weights
         assert runtime.get("kv.physical@1").cache is pool
         assert runner.change_journal.read()["decision"] == "commit"
+        assert runner.change_journal.read()["step_epoch"] == llm.scheduler.step_epoch.number
         try:
             before.get()
         except RuntimeError as exc:
@@ -213,6 +274,7 @@ def exercise_runtime(root, model, short, long, outputs):
         assert runtime.plan.identity == target.identity and llm.apply_healthy()
         assert runtime.epoch == 1
         assert runner.change_journal.read()["decision"] == "abort"
+        assert runner.change_journal.read()["step_epoch"] == llm.scheduler.step_epoch.number
         assert runtime.get("model.weights@1").model is weights
         assert runtime.get("kv.physical@1").cache is pool
         run_steps(llm, short, outputs[0])
@@ -220,6 +282,7 @@ def exercise_runtime(root, model, short, long, outputs):
         config = llm.apply_config("max_num_seqs", 1, base_epoch=0)
         assert llm.trial_record()["identity"] != prior_trial
         assert config["bindings"]["max_num_seqs"]["value"] == 1 and llm.scheduler.max_num_seqs == 1
+        assert config["bindings"]["max_num_seqs_capacity"]["value"] == 2
         try:
             llm.apply_worker_atoms(rejected, base_identity=target.identity, base_trial=prior_trial, verify=verify)
         except ValueError as exc:
@@ -231,10 +294,14 @@ def exercise_runtime(root, model, short, long, outputs):
         run_steps(llm, short, outputs[0])
         record = llm.trial_record()
         llm.export_trial(root / "archive")
-        return {"trial_identity": record["identity"], "cold": cold, "prefix_hit": warm, "apply_ms": apply_ms, "rollback_ms": rollback_ms,
+        assert ownership() == owners
+        return {"owned_buffers": owners, "trial_identity": record["identity"], "cold": cold,
+                "prefix_hit": warm, "apply_ms": apply_ms, "rollback_ms": rollback_ms,
                 "retained": result["retained_state"], "selected_plan": target.identity}
     finally:
         llm.exit()
+        for scope in (runtime, scheduler):
+            assert not scope.resources.buffers and not scope.flags.overrides and not scope.resources.streams
 
 
 def check_response(client, url, expected, tokenizer):
@@ -280,6 +347,7 @@ def exercise_http(root, model, expected, tokenizer, router):
                "--max-num-batched-tokens", "128", "--max-num-seqs", "1", "--cpu-kv-blocks", "8"]
     with ExitStack() as stack, httpx.Client(timeout=60, trust_env=False) as client:
         log = root / "real-worker.log"
+        stack.callback(remove_temp_log, log)
         token = secrets.token_urlsafe(32)
         command.append("--track-trial")
         worker = stack.enter_context(process(command, log, env={**os.environ, "NANO_XPU_INTERNAL_TOKEN": token}))
@@ -299,6 +367,7 @@ def exercise_http(root, model, expected, tokenizer, router):
             command = [router, "--host", "127.0.0.1", "--port", str(router_port), "--policy", "round_robin",
                        "--health-check-endpoint", "/ready", "--disable-retries", "--worker-urls", worker_url]
             log = root / "real-router.log"
+            stack.callback(remove_temp_log, log)
             child = stack.enter_context(process(command, log))
             wait_http(url, child, log, "/health")
             for _ in range(100):
@@ -332,6 +401,8 @@ def main():
         gc.collect()
         refs = [{"input_ids": ids, "expected_ids": result} for ids, result in zip((short, long), expected)]
         report["coordinator_takeover"] = exercise_takeover(root, model, refs[0])
+        report["abort_recovery"] = {point: exercise_takeover(root, model, refs[0], point)
+                                    for point in ("pending", "abort")}
         gc.collect()
         reference_path = root / "reference.json"
         reference_path.write_text(json.dumps(refs), encoding="utf-8")
@@ -344,6 +415,14 @@ def main():
         report["cold_verification"] = json.loads(cold)
         assert report["cold_verification"]["identity"] == report["trial_identity"]
         assert report["cold_verification"]["pid"] != os.getpid()
+        slots = subprocess.check_output([sys.executable, "-m", "tests.manual.cpu_slots", model, str(reference_path)],
+            timeout=300, text=True, env={**os.environ, "NANO_XPU_STATE_DIR": str(root / "slot-state")})
+        report["component_probes"] = json.loads(slots)
+        assert report["component_probes"]["pid"] != os.getpid()
+        assert report["component_probes"]["reference_sha256"] == report["cold_verification"]["reference_sha256"]
+        report["active_drain"] = asyncio.run(exercise_drain(
+            model, MESSAGES, expected[2], tokenizer.decode(expected[2], skip_special_tokens=True)))
+        gc.collect()
         cli = subprocess.check_output([sys.executable, "-m", "nanoxpu", "generate", model, PROMPT],
                                       text=True, timeout=90)
         assert json.loads(cli)["token_ids"] == expected[0]

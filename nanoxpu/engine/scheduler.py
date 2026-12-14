@@ -1,5 +1,6 @@
 from nanoxpu.config import Config, scheduler_declarations
 from nanoxpu.context import ConfigStore
+from nanoxpu.execution_epoch import StepEpoch
 from nanoxpu.engine.sequence import Sequence, SequenceStatus
 from nanoxpu.engine.block_manager import BlockManager
 from nanoxpu.engine.policy import (FCFSPrefill, PrefillPolicy, PrefillSnapshot, checked_admission,
@@ -17,6 +18,8 @@ class Scheduler:
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
+        self.vocab_size = getattr(getattr(config, "hf_config", None), "vocab_size", None)
+        self.step_epoch = StepEpoch(getattr(config, "engine_generation", "standalone"), 0)
         self.block_size = config.kvcache_block_size
         self.context_store = context_store if context_store is not None else ConfigStore(scheduler_declarations(config))
         if (policy_atom == PREFILL) != (prefill_policy is None):
@@ -28,8 +31,7 @@ class Scheduler:
         if decode_atom.kind != "logic" or decode_atom.provides != ("sched.decode@1",) or decode_atom.requires:
             raise ValueError("expected pure sched.decode@1 logic atom")
         default = scheduler_plan(policy_atom, decode_atom)
-        profile = self.context_store.read("scheduler_policy", reader="scheduler", instance="scheduler-plan",
-                                          phase="plan_build", plan_id="scheduler")
+        profile = self.context_store.inspect()["bindings"]["scheduler_policy"]["value"]
         if profile != "fcfs" and (prefill_policy is not None or decode_policy is not None):
             raise ValueError("named scheduler profile conflicts with explicit policy providers")
         selected = default if profile == "fcfs" else scheduler_profile_plan(profile)
@@ -38,16 +40,23 @@ class Scheduler:
         )
         # The scheduler remains the owner; bind once, not in the hot path.
         def bind_scheduler(deps):
+            self._plan_reader = deps.context
+            self.record_profile()
             self.max_num_seqs = deps.context.config("max_num_seqs")
             self.max_num_batched_tokens = deps.context.config("max_num_batched_tokens")
             self.block_size = deps.context.config("kvcache_block_size")
             deps.context.on_config("max_num_seqs", lambda value: setattr(self, "max_num_seqs", value))
             return Bound(self)
 
+        def bind_blocks(deps):
+            size = deps.context.config("kvcache_block_size")
+            blocks = deps.context.lease_buffer("logical_blocks", lambda: BlockManager(config.num_kvcache_blocks, size))
+            return Bound(blocks)
+
         atoms = bind_registered(default, {
-            BLOCKS.id: lambda _: Bound(BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)),
+            BLOCKS.id: bind_blocks,
             policy_atom.id: lambda _: Bound(FCFSPrefill() if prefill_policy is None else prefill_policy),
-            REQUESTS.id: lambda _: Bound(RequestState()),
+            REQUESTS.id: lambda d: Bound(d.context.lease_buffer("request_queues", RequestState)),
             decode_atom.id: lambda _: Bound(FCFSDecode() if decode_policy is None else decode_policy),
             "scheduler": bind_scheduler,
         }, selected=selected, alternatives=alternatives, config_store=self.context_store).start()
@@ -65,13 +74,28 @@ class Scheduler:
     def close(self):
         self.atoms.close()
 
+    def record_profile(self):
+        with self._plan_reader.plan_scope("scheduler"):
+            return self._plan_reader.config("scheduler_policy")
+
     def runtime_snapshot(self):
         result = self.atoms.snapshot()
         result["request_counts"] = {"waiting": len(self.waiting), "running": len(self.running)}
         result["used_blocks"] = len(self.block_manager.used_block_ids)
         result["policy_failed"] = self.policy_failed
         result["config_epoch"] = self.context_store.epoch
+        result.update(generation=self.step_epoch.generation, completed_steps=self.step_epoch.number)
         return result
+
+    def complete_step(self, step, seqs, token_ids, is_prefill):
+        self.atoms._check_owner()
+        self.step_epoch.next().require(step)
+        if (not isinstance(token_ids, (list, tuple)) or len(token_ids) != len(seqs)
+                or any(type(t) is not int or t < 0 or (self.vocab_size is not None and t >= self.vocab_size)
+                       for t in token_ids)):
+            raise RuntimeError("missing, extra or invalid worker step outputs")
+        self.postprocess(seqs, token_ids, is_prefill)
+        self.step_epoch = step
 
     def apply_policies(self, *, base_identity, prefill, prefill_atom, decode, decode_atom,
                        quiesce, verify):
@@ -133,71 +157,79 @@ class Scheduler:
 
     def schedule(self) -> tuple[list[Sequence], bool]:
         self.atoms._check_owner()
-        if self._changing_policy:
+        if self._changing_policy or not self.atoms.ready:
             raise RuntimeError("scheduler admission is closed during policy change")
         if self.policy_failed:
             raise RuntimeError("scheduler policy failed; discard candidate and restart")
         scheduled_seqs = []
         num_batched_tokens = 0
 
-        # prefill
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self.waiting[0]
-            remaining = self.max_num_batched_tokens - num_batched_tokens
-            if remaining == 0:
+        admissions = []
+        for seq, cached in self.block_manager.preview_admissions(self.waiting):
+            # A partially prefilled request already owns its slot, even when a
+            # live limit reduction temporarily leaves more owners than slots.
+            if cached is not None and len(self.running) + len(admissions) >= self.max_num_seqs:
                 break
-            if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
-                if num_cached_blocks == -1:
-                    break
-                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
-            else:
-                num_tokens = seq.num_tokens - seq.num_cached_tokens
+            remaining = self.max_num_batched_tokens - num_batched_tokens
+            num_tokens = seq.num_tokens - (seq.num_cached_tokens if cached is None else cached * self.block_size)
             try:
-                amount = checked_admission(self.prefill_policy, PrefillSnapshot(remaining, num_tokens, len(scheduled_seqs)))
+                amount = checked_admission(self.prefill_policy, PrefillSnapshot(remaining, num_tokens, len(admissions)))
             except Exception:
-                # No mutation for this admission. Earlier valid admissions in this
-                # batch may exist; never continue a failed candidate.
                 self.policy_failed = True
                 raise
             if amount == 0:
                 break
-            if not seq.block_table:
-                self.block_manager.allocate(seq, num_cached_blocks)
+            admissions.append((seq, cached, amount))
+            num_batched_tokens += amount
+            if amount < num_tokens or amount == remaining or len(admissions) == self.max_num_seqs:
+                break
+
+        for seq, cached, amount in admissions:
+            if cached is not None:
+                self.block_manager.allocate(seq, cached)
             seq.num_scheduled_tokens = amount
-            num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
             scheduled_seqs.append(seq)
-            if seq.num_cached_tokens + amount < seq.num_tokens:
-                # Custom policies may cap a chunk below the remaining budget.
-                # A partially processed head must not be scheduled again in this step.
-                break
 
         if scheduled_seqs:
             return scheduled_seqs, True
 
-        # decode
-        while self.running and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self._select(self.running)
-            self.running.remove(seq)
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    victim = self._select(self.running, preempt=True)
-                    self.running.remove(victim)
-                    self.preempt(victim)
-                else:
-                    self.preempt(seq)
-                    break
-            else:
-                seq.num_scheduled_tokens = 1
-                seq.is_prefill = False
-                self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq)
-        assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs))
+        # Validate the whole decode batch before touching queues or KV. A shared
+        # page gives us capacity only when the last planned owner releases it.
+        remaining = list(self.running)
+        victims, released = [], {}
+        free = len(self.block_manager.free_block_ids)
+        while remaining and len(scheduled_seqs) < min(self.max_num_seqs, self.max_num_batched_tokens):
+            seq = self._select(remaining)
+            remaining.remove(seq)
+            needed = max(0, seq.num_blocks - len(seq.block_table))
+            while free < needed and remaining:
+                victim = self._select(remaining, preempt=True)
+                remaining.remove(victim)
+                victims.append(victim)
+                for page in victim.block_table:
+                    released[page] = released.get(page, 0) + 1
+                    if released[page] == self.block_manager.blocks[page].ref_count:
+                        free += 1
+            if free < needed:
+                victims.append(seq)
+                break
+            free -= needed
+            scheduled_seqs.append(seq)
+        if not scheduled_seqs:
+            raise RuntimeError("insufficient KV capacity for decode")
+        for victim in victims:
+            self.preempt(victim)
+        for seq in scheduled_seqs:
+            seq.num_scheduled_tokens = 1
+            seq.is_prefill = False
+            self.block_manager.may_append(seq)
+        self.running.clear()
+        self.running.extend(scheduled_seqs)
+        self.running.extend(remaining)
         return scheduled_seqs, False
 
     def _select(self, candidates, *, preempt=False):

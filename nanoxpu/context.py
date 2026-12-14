@@ -100,12 +100,12 @@ class ConfigStore:
                 raise TypeError(f"invalid initial value for {k}")
         self.runtime_reads, self.startup_reads, self.plan_reads = {}, {}, {}
         self.hooks, self.staged = {}, {}
-        self.failed = False
+        self.failed = self.committing = False
 
-    def _check(self):
+    def _check(self, *, disposing=False):
         if get_ident() != self.owner:
             raise ContextError("config store belongs to its owner thread")
-        if self.failed:
+        if self.failed and not disposing:
             raise ContextError("config store is poisoned; restart required")
 
     def read(self, key, *, reader, instance, phase="runtime", plan_id=None):
@@ -118,12 +118,16 @@ class ConfigStore:
         value = self.values[key]
         record = ConfigRead(key, reader, instance, phase, _hash(value), plan_id)
         identity = (key, reader, instance)
+        if (identity not in self.runtime_reads and identity not in self.startup_reads) or phase == "plan_build":
+            self.staged.clear()
         if phase == "runtime":
             self.runtime_reads.setdefault(identity, record)
         elif phase == "startup":
             self.startup_reads.setdefault(identity, record)
         else:
-            self.plan_reads.setdefault(plan_id, []).append(record)
+            records = self.plan_reads.setdefault(plan_id, [])
+            records[:] = [r for r in records if (r.key, r.reader, r.instance) != identity]
+            records.append(record)
         _report(ValueDep("config", key, value, lambda: self.values[key]))
         return value
 
@@ -138,10 +142,19 @@ class ConfigStore:
         identity = (reader, instance)
         if identity in hooks:
             raise ValueError("duplicate config hook")
-        hooks[identity] = handler
+        # A handler object can be registered again after removal. An older
+        # release callback must not remove the newer registration.
+        def registered(value):
+            return handler(value)
+        hooks[identity] = registered
+        self.staged.clear()
 
         def unregister():
+            self._check(disposing=True)
             current = self.hooks.get(key, {})
+            if current.get(identity) is not registered:
+                return
+            self.staged.clear()
             current.pop(identity, None)
             if not current:
                 self.hooks.pop(key, None)
@@ -167,6 +180,8 @@ class ConfigStore:
                              for (reader, instance), fn in registered.items())
                 hook_readers = {reader for reader, _ in registered}
                 reload_units.update(set(decl.readers) - hook_readers)
+                reload_units.update(r.reader for r in (*self.runtime_reads.values(), *self.startup_reads.values())
+                                    if r.key == key and (r.reader, r.instance) not in registered)
             elif decl.binding == "plan":
                 plans = {pid for pid, reads in self.plan_reads.items() if any(r.key == key for r in reads)}
                 rebuild_plans.update(plans or decl.readers)
@@ -186,6 +201,8 @@ class ConfigStore:
 
     def commit(self, candidate, *, apply=None):
         self._check()
+        if self.committing:
+            raise ContextError("nested config commit")
         if (candidate.store != self.instance or self.staged.get(candidate.token) is not candidate
                 or candidate.epoch != self.epoch):
             raise ValueError("stale or foreign config candidate")
@@ -197,6 +214,7 @@ class ConfigStore:
             raise ContextError("config change requires Unit/plan actions")
         undo_actions, called = None, []
         old = {k: self.values[k] for k in candidate.changes}
+        self.committing = True
         try:
             if actions:
                 result = apply(candidate)
@@ -225,7 +243,10 @@ class ConfigStore:
                 self.failed = True
                 raise ContextError("config rollback failed; restart required") from failures[0]
             raise
+        finally:
+            self.committing = False
         self.values.update(candidate.changes)
+        self.staged.clear()
         self.epoch += 1
         return ConfigCommit(self.epoch, candidate.changes,
             tuple((k, r) for k, r, _, _ in called), candidate.reload_units,
@@ -245,11 +266,13 @@ class ConfigStore:
                 "plan_build": {key: tuple(asdict(r) for r in reads)
                                for key, reads in self.plan_reads.items()}}
 
-    def audit_reader(self, reader):
+    def audit_reader(self, reader, instance=None):
         self._check()
         declared = {k for k, d in self.declarations.items() if reader in d.readers}
-        observed = {r.key for r in (*self.runtime_reads.values(), *self.startup_reads.values()) if r.reader == reader}
-        observed.update(r.key for rs in self.plan_reads.values() for r in rs if r.reader == reader)
+        def match(r):
+            return r.reader == reader and (instance is None or r.instance == instance)
+        observed = {r.key for r in (*self.runtime_reads.values(), *self.startup_reads.values()) if match(r)}
+        observed.update(r.key for rs in self.plan_reads.values() for r in rs if match(r))
         return {"reader": reader, "unused": sorted(declared - observed), "observed": sorted(observed)}
 
     def forget_instance(self, reader, instance):
@@ -259,7 +282,7 @@ class ConfigStore:
         this instance. Invalidate them conservatively rather than committing stale
         work after a Unit reload.
         """
-        self._check()
+        self._check(disposing=True)
         if not isinstance(reader, str) or not reader or not isinstance(instance, str) or not instance:
             raise ValueError("reader and instance are required")
         removed = False
@@ -317,6 +340,7 @@ class RuntimeFlags:
     def __init__(self):
         self.owner = get_ident()
         self.values = {}
+        self.overrides = {}
 
     def _check(self):
         if get_ident() != self.owner:
@@ -324,8 +348,12 @@ class RuntimeFlags:
 
     def get(self, key, default=None):
         self._check()
-        value = self.values.get(key, default)
-        _report(ValueDep("flag", key, value, lambda: self.values.get(key, default)))
+        def current():
+            if key in self.overrides:
+                return self.overrides[key][1]
+            return self.values.get(key, default)
+        value = current()
+        _report(ValueDep("flag", key, value, current))
         return value
 
     def set(self, key, value):
@@ -336,11 +364,37 @@ class RuntimeFlags:
 
     def snapshot(self):
         self._check()
-        return MappingProxyType(dict(self.values))
+        return MappingProxyType({**self.values, **{k: v for k, (_, v) in self.overrides.items()}})
 
     def restore(self, values):
         self._check()
+        if self.overrides:
+            raise ContextError("cannot restore flags owned by active Units")
         self.values = dict(values)
+
+
+class UnitFlags:
+    """One writer per scoped key; disposing that Unit reveals the previous base value."""
+    def __init__(self, context, flags):
+        self.context, self.flags = context, flags
+
+    def get(self, key, default=None):
+        self.context._check()
+        return self.flags.get(key, default)
+
+    def set(self, key, value):
+        self.context._check()
+        self.flags._check()
+        if not isinstance(key, str) or not key:
+            raise ValueError("flag key must be nonempty")
+        entries = self.flags.overrides
+        if key in entries and entries[key][0] != self.context.instance:
+            raise ContextError("runtime flag already owned by another Unit")
+        if key not in entries:
+            def release():
+                del entries[key]
+            self.context.effects.defer(release)
+        entries[key] = self.context.instance, value
 
 
 class ResourceLeases:
@@ -364,18 +418,21 @@ class ResourceLeases:
         if owner in lease["holders"]:
             raise ValueError("duplicate stream lease")
         lease["holders"].add(owner)
+        released = False
         def release():
+            nonlocal released
             self._check()
             current = self.streams.get(key)
-            if current is None or owner not in current["holders"]:
+            if released or current is not lease or owner not in current["holders"]:
                 return
             if len(current["holders"]) == 1:
                 close = getattr(current["value"], "close", None)
-                if callable(close):
-                    close()
+                if callable(close) and close() is not None:
+                    raise ContextError("stream lease release not confirmed")
                 del self.streams[key]
             else:
                 current["holders"].remove(owner)
+            released = True
         return lease["value"], release
 
     def lease_buffer(self, owner, name, factory):
@@ -384,15 +441,18 @@ class ResourceLeases:
         if key in self.buffers:
             raise ValueError("duplicate buffer lease")
         self.buffers[key] = factory()
+        released = False
         def release():
+            nonlocal released
             self._check()
-            if key not in self.buffers:
+            if released or key not in self.buffers:
                 return
             value = self.buffers[key]
             close = getattr(value, "close", None)
-            if callable(close):
-                close()
+            if callable(close) and close() is not None:
+                raise ContextError("buffer lease release not confirmed")
             del self.buffers[key]
+            released = True
         return self.buffers[key], release
 
     def held_by(self, owner):
@@ -407,23 +467,37 @@ class UnitContext:
         self.dependencies = MappingProxyType(dict(dependencies))
         self.effects, self.store, self.resources = effects, config_store, resources
         self.reference_factory = reference_factory
-        self.flags = flags if flags is not None else RuntimeFlags()
+        self.flags = UnitFlags(self, flags if flags is not None else RuntimeFlags())
         self.phase, self.plan_id = "startup", None
         if self.store is not None and self.effects is not None:
             def forget_config():
                 self.store.forget_instance(self.unit_id, self.instance)
             self.effects.defer(forget_config)
 
+    def _check(self):
+        if self.effects is not None:
+            self.effects._check()
+            if self.effects.closed:
+                raise ContextError("Unit context disposed")
+
     def activate(self):
+        self._check()
         self.phase, self.plan_id = "runtime", None
 
+    def snapshot(self):
+        return {"leases": self.resources.held_by(self.instance),
+                "flags": sorted(k for k, (owner, _) in self.flags.flags.overrides.items() if owner == self.instance),
+                "config": self.store.audit_reader(self.unit_id, self.instance) if self.store else None}
+
     def config(self, key):
+        self._check()
         if self.store is None:
             raise ContextError("config store unavailable")
         return self.store.read(key, reader=self.unit_id, instance=self.instance,
                                phase=self.phase, plan_id=self.plan_id)
 
     def on_config(self, key, handler):
+        self._check()
         if self.store is None:
             raise ContextError("config store unavailable")
         undo = self.store.on_config(key, reader=self.unit_id, instance=self.instance, handler=handler)
@@ -431,6 +505,7 @@ class UnitContext:
 
     @contextmanager
     def plan_scope(self, plan_id):
+        self._check()
         previous = self.phase, self.plan_id
         self.phase, self.plan_id = "plan_build", plan_id
         try:
@@ -439,14 +514,17 @@ class UnitContext:
             self.phase, self.plan_id = previous
 
     def use(self, contract):
+        self._check()
         return self.dependencies[contract]
 
     def reference(self, contract):
+        self._check()
         if contract not in self.dependencies or self.reference_factory is None:
             raise KeyError(f"no reference factory for declared dependency {contract}")
         return self.reference_factory(contract)
 
     def get(self, contract, default=None):
+        self._check()
         return self.dependencies.get(contract, default)
 
     def effect(self, setup):
@@ -461,6 +539,7 @@ class UnitContext:
         self.effects.effect(setup)
 
     def lease_stream(self, name, device=0):
+        self._check()
         if self.resources is None:
             raise ContextError("resource leases unavailable")
         value, undo = self.resources.lease_stream(self.instance, name, device)
@@ -468,6 +547,7 @@ class UnitContext:
         return value
 
     def lease_buffer(self, name, factory):
+        self._check()
         if self.resources is None:
             raise ContextError("resource leases unavailable")
         value, undo = self.resources.lease_buffer(self.instance, name, factory)
@@ -481,7 +561,7 @@ class UnitDependencies(Mapping):
         self.context = context
 
     def __getitem__(self, key):
-        return self._values[key]
+        return self.context.use(key)
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._values)

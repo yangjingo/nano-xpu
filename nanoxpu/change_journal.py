@@ -43,7 +43,7 @@ class ChangeJournal:
             if record is None or record.get("txid") != txid:
                 return {"txid": txid, "phase": "unknown", "decision": "unknown"}
             keys = ("txid", "phase", "base", "target", "identity",
-                    "generation", "base_epoch", "target_epoch")
+                    "generation", "base_epoch", "target_epoch", "step_epoch")
             result = {key: record.get(key) for key in keys}
             result["decision"] = record.get("decision") or (
                 "pending" if record.get("phase") in ("pending", "recovering") else "unknown")
@@ -53,7 +53,7 @@ class ChangeJournal:
         durable_json(self.path, record)
 
     def begin(self, txid, base, target, *, generation="", plans=None, mode="apply",
-              processes=(), trials=None, base_epoch=None, target_epoch=None):
+              processes=(), trials=None, base_epoch=None, target_epoch=None, step_epoch=None, context=None):
         if mode not in ("apply", "restart"):
             raise ValueError("unknown change mode")
         if base_epoch is not None:
@@ -61,6 +61,8 @@ class ChangeJournal:
                 raise ValueError("transaction epochs must advance exactly once")
         elif target_epoch is not None:
             raise ValueError("target epoch requires a base epoch")
+        if step_epoch is not None and (not generation or type(step_epoch) is not int or step_epoch < 0):
+            raise ValueError("invalid journal step epoch")
         with file_lock(self.lock):
             old = self.read()
             if old is not None:
@@ -73,13 +75,16 @@ class ChangeJournal:
                     raise ValueError("journal base epoch differs from durable decision")
                 if old["generation"] != generation:
                     require_stopped(old.get("processes", ()))
+                elif old.get("step_epoch") is not None and (step_epoch is None or step_epoch < old["step_epoch"]):
+                    raise ValueError("journal step epoch regressed")
             if plans is not None:
                 if len(plans) != 2 or tuple(parse_manifest(p).identity for p in plans) != (base, target):
                     raise ValueError("journal manifests do not match change identities")
             self._write({"txid": txid, "base": base, "target": target,
                         "generation": generation, "phase": "pending", "decision": None,
                         "identity": base, "plans": plans, "mode": mode, "processes": list(processes),
-                        "trials": trials, "base_epoch": base_epoch, "target_epoch": target_epoch})
+                        "context": context, "trials": trials, "base_epoch": base_epoch,
+                        "target_epoch": target_epoch, "step_epoch": step_epoch})
 
     def decide(self, txid, decision):
         if decision not in ("commit", "abort"):
@@ -169,6 +174,9 @@ class ChangeJournal:
             expected_epoch = record.get("target_epoch") if decision == "commit" else record.get("base_epoch")
             if expected_epoch is not None and (type(epoch) is not int or epoch != expected_epoch):
                 raise RuntimeError("restart acceptance epoch does not match durable decision")
+            fenced = record.get("step_epoch") is not None
+            if fenced and (not reports or len(reports) != len(record["processes"])):
+                raise RuntimeError("incomplete recovery rank proofs")
             if reports is not None:
                 if not reports or len(reports) != len(record["recovery_processes"]):
                     raise RuntimeError("incomplete recovery rank proofs")
@@ -177,12 +185,17 @@ class ChangeJournal:
                             or report.get("ready") is not True or report.get("change_failed", False) is not False
                             or report.get("generation") != generation or report.get("plan_identity") != identity
                             or type(report.get("epoch")) is not int or report["epoch"] != epoch
+                            or (fenced and (type(report.get("completed_steps")) is not int
+                                            or report["completed_steps"] != 0))
                             or (record["processes"] and report.get("process") != stamp)):
                         raise RuntimeError("invalid recovery rank proof")
             if verified() is not True:
                 raise RuntimeError("restart verification rejected")
             if record["decision"] is None:
                 record["decision"] = decision
+            if fenced:
+                record.update(prior_safe_point={"generation": record["generation"], "step_epoch": record["step_epoch"]},
+                              step_epoch=0)
             record.update(phase="resumed", generation=generation, identity=identity,
                           processes=record.get("recovery_processes", []))
             for key in ("recovery_generation", "recovery_identity", "recovery_candidate", "recovery_processes"):
@@ -195,6 +208,8 @@ class ChangeJournal:
             record = self.read()
             if record is None:
                 return
+            if record.get("step_epoch") is not None:
+                raise RuntimeError("step-fenced recovery requires fresh rank proofs")
             if not generation or generation == record["generation"]:
                 raise ValueError("recovery requires a new process generation")
             if identity != record["identity"]:

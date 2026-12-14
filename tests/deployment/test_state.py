@@ -8,6 +8,27 @@ import psutil
 from nanoxpu.deployment import state
 
 
+@pytest.mark.parametrize("length", [245, 300])
+def test_long_drain_receipts_preserve_atomic_replace(tmp_path, length, monkeypatch):
+    root = tmp_path / "drains"
+    name = "a" * 32 + ".json"
+    padding = max(64, length - len(str(root / name)) - 2)
+    path = root / ("i" * (padding // 2)) / ("g" * (padding - padding // 2)) / name
+    replace = state.os.replace
+    writes = []
+
+    def observe(source, target):
+        assert source.parent == target.parent and len(source.name) <= len(name)
+        writes.append(state.read_json(path))
+        replace(source, target)
+
+    monkeypatch.setattr(state.os, "replace", observe)
+    state.durable_json(path, {"outcome": "pending"})
+    state.durable_json(path, {"outcome": "finished"})
+    assert writes == [None, {"outcome": "pending"}]
+    assert state.read_json(path) == {"outcome": "finished"}
+
+
 @pytest.mark.parametrize("after", [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD, "gone", psutil.STATUS_RUNNING])
 def test_identity_read_racing_exit_does_not_hide_live_access_denial(monkeypatch, after):
     class Process:

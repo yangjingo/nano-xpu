@@ -2,7 +2,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 import pytest
 
-from nanoxpu.atom_catalog import PREFILL
+from nanoxpu.atom_catalog import DECODE, PREFILL
 from nanoxpu.engine.scheduler import Scheduler
 from nanoxpu.engine.sequence import Sequence
 from nanoxpu.sampling_params import SamplingParams
@@ -23,6 +23,74 @@ def test_invalid_atom_policy_cannot_allocate_blocks():
     assert list(scheduler.waiting) == [seq]
     assert not seq.block_table and not scheduler.block_manager.used_block_ids
     assert seq.num_scheduled_tokens == 0
+
+
+def ownership(scheduler, seqs):
+    blocks = scheduler.block_manager
+    return (scheduler.request_state.snapshot(), tuple(blocks.free_block_ids), set(blocks.used_block_ids),
+            dict(blocks.hash_to_block_id), [(b.ref_count, b.hash, tuple(b.token_ids)) for b in blocks.blocks],
+            [(s.status, s.num_scheduled_tokens, s.num_cached_tokens, s.is_prefill, tuple(s.block_table)) for s in seqs])
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_late_prefill_rejection_preserves_idle_prefix_and_free_order(reuse):
+    class BadSecond:
+        def admit(self, snapshot):
+            return -1 if snapshot.already_scheduled else snapshot.tokens
+
+    cfg = SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16,
+                          eos=-1, kvcache_block_size=4, num_kvcache_blocks=4)
+    scheduler = Scheduler(cfg, prefill_policy=BadSecond(), policy_atom=replace(PREFILL, impl="test.bad"))
+    first = Sequence([1] * 4, SamplingParams(max_tokens=1))
+    first.block_size = 4
+    scheduler.add(first)
+    batch, prefill = scheduler.schedule()
+    scheduler.postprocess(batch, [42], prefill)
+    seqs = [Sequence([1 if reuse else 3] * 5), Sequence([2] * 4)]
+    for seq in seqs:
+        seq.block_size = 4
+        scheduler.add(seq)
+    before = ownership(scheduler, seqs)
+    with pytest.raises(ValueError, match="invalid prefill"):
+        scheduler.schedule()
+    assert scheduler.policy_failed and ownership(scheduler, seqs) == before
+    with pytest.raises(RuntimeError, match="discard candidate"):
+        scheduler.schedule()
+
+
+@pytest.mark.parametrize("failure,requests,blocks", [
+    ("victim", 2, 2), ("second-select", 3, 4), ("second-victim", 4, 4), ("raises", 2, 2),
+])
+def test_decode_rejection_keeps_whole_batch_owned_and_cancellable(failure, requests, blocks):
+    class Invalid:
+        def select(self, ids):
+            return -1 if failure == "second-select" and len(ids) < requests else ids[0]
+
+        def victim(self, ids):
+            if failure == "raises":
+                raise ValueError("victim failed")
+            if failure == "second-victim" and len(ids) == requests - 1:
+                return ids[-1]
+            return -1
+
+    cfg = SimpleNamespace(max_num_seqs=requests, max_num_batched_tokens=requests * 4,
+                          eos=-1, kvcache_block_size=4, num_kvcache_blocks=blocks)
+    scheduler = Scheduler(cfg, decode_policy=Invalid(), decode_atom=replace(DECODE, impl="test.invalid"))
+    seqs = [Sequence([i] * 4, SamplingParams(max_tokens=2)) for i in range(requests)]
+    for seq in seqs:
+        seq.block_size = 4
+        scheduler.add(seq)
+    batch, prefill = scheduler.schedule()
+    scheduler.postprocess(batch, [42] * requests, prefill)
+    before = ownership(scheduler, seqs)
+    with pytest.raises(ValueError, match="invalid decode|victim failed"):
+        scheduler.schedule()
+    assert scheduler.policy_failed and ownership(scheduler, seqs) == before
+    with pytest.raises(RuntimeError, match="discard candidate"):
+        scheduler.schedule()
+    for seq in seqs:
+        scheduler.cancel(seq)
+    assert scheduler.is_finished() and not scheduler.block_manager.used_block_ids
 
 
 def test_custom_chunk_cap_makes_progress_without_duplicate_sequence():

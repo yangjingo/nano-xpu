@@ -46,7 +46,8 @@ class ControlFixture:
             assert record["owner"] == payload["owner"] and record["generation"] == payload["generation"]
             return {"contract": "frontend.drain@1", "transaction": payload["transaction"],
                     "generation": record["generation"], "instance": record["spec"]["instance_id"],
-                    "mode": "wait", "units": ["*"], "outcome": "empty", "drain_id": "fixture"}
+                    "mode": "wait", "units": ["*"], "outcome": "empty", "drain_id": record["generation"],
+                    "owner": record["owner"], "admitted": 0, "seconds": payload["drain_seconds"]}
         if action == "stop":
             record = self.records.get(role_id)
             if record is None:

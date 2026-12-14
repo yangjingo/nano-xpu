@@ -1,6 +1,6 @@
 """Implemented atom catalog. Does not import device libraries."""
 from dataclasses import replace
-from nanoxpu.atoms import resolve
+from nanoxpu.atoms import change_plan, resolve
 from nanoxpu.atom_manifest import read_unit
 
 
@@ -114,6 +114,25 @@ def worker_execution_plan(config):
     if getattr(config, "device", "cuda") == "cpu":
         return cpu_execution_plan()
     return cuda_execution_plan(config.enforce_eager, config.tensor_parallel_size)
+
+
+def worker_change(old, target, *, tp):
+    impact = change_plan(old, target, rebuild_empty_state=("physical_kv",))
+    affected = set(impact["affected_atoms"])
+    restart = bool(affected & {"cuda_platform", "cuda_device", "cpu_device", "collective", "model_weights", "tp_channel"}
+                   or ("cpu" in old.capabilities and "warmup" in impact["changed_atoms"])
+                   or any(s["action"] == "restart" for s in impact["state_actions"].values())
+                   or (tp and affected - {"step"}))
+    if restart:
+        for state in impact["state_actions"].values():
+            state["action"] = "restart"
+        return {**impact, "operations": ["restart_group"], "action": "restart_group"}
+    operations = ["reload_logic"] if affected else []
+    if "physical_kv" in affected:
+        operations.append("rebuild_empty_kv")
+    if impact["invalidate_artifacts"]:
+        operations.append("rebuild_artifacts")
+    return {**impact, "operations": operations, "action": "empty_apply" if affected else "no_change"}
 
 
 def host_plan():

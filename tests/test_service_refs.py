@@ -3,6 +3,35 @@ import pytest
 from nanoxpu.atoms import Atom, Bound, Bindings, resolve
 
 
+@pytest.mark.parametrize("accept", [True, False])
+def test_retained_provider_does_not_keep_disposed_consumer_handle_alive(accept):
+    state = Atom("state", "state", "cache", ("kv@1",), owner="scheduler")
+    logic = Atom("logic", "logic", "old", ("op@1",), ("kv@1",))
+    target = resolve((state, replace(logic, impl="new")))
+    refs = []
+    def factory(deps):
+        ref = deps.context.reference("kv@1")
+        refs.append(ref)
+        return Bound(ref)
+    b = Bindings(resolve((state, logic)), {"state": lambda _: Bound(42), "logic": factory}).start()
+    provider = b.reference("kv@1")
+    previous = b.get("op@1")
+    assert previous.get() == 42
+    def apply():
+        b.apply(target, base_identity=b.plan.identity, replacements={"logic": factory},
+                quiesce=lambda: True, verify=lambda values: values["op@1"].get() == 42 and accept)
+    if accept:
+        apply()
+    else:
+        with pytest.raises(ValueError, match="verification failed"):
+            apply()
+    assert b.get("op@1").get() == provider.get() == 42
+    for stale in refs[:-1]:
+        with pytest.raises(RuntimeError, match="stale service reference: consumer"):
+            stale.get()
+    b.close()
+
+
 def test_dependency_instances_and_stale_handles_across_reload_and_rollback():
     state = Atom("state", "state", "state", ("state@1",), owner="test")
     logic = Atom("logic", "logic", "old", ("logic@1",), ("state@1",))

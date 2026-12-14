@@ -98,7 +98,7 @@ def resolve(atoms, capabilities=()) -> Plan:
     return Plan(tuple(order), tuple(sorted(caps)))
 
 
-def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_files=()):
+def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_files=(), rebuild_empty_state=()):
     """Conservative offline impact analysis, not a live update protocol."""
     before = {a.id: a for a in old.atoms}
     after = {a.id: a for a in new.atoms}
@@ -120,7 +120,21 @@ def change_plan(old: Plan, new: Plan, *, environment_changed=False, changed_file
         if not added:
             break
         affected.update(added)
+    actions = {}
+    for a in all_atoms:
+        if a.kind == "logic":
+            continue
+        if a.id not in affected:
+            action = "retain_candidate"
+        elif (before.get(a.id) != after.get(a.id) or a.id in changed) and a.kind == "state":
+            action = "restart"
+        elif a.kind == "artifact":
+            action = "invalidate_rebuild"
+        else:
+            action = "rebuild_empty" if a.id in rebuild_empty_state else "restart"
+        actions[a.id] = {"owner": a.owner, "kind": a.kind, "action": action}
     return {
+        "state_actions": actions,
         "changed_atoms": sorted(changed),
         "unmapped_files": sorted(unmapped),
         "affected_atoms": sorted(affected),
@@ -186,6 +200,18 @@ class Bound:
     close: Callable[[], None] | None = None
     start: Callable[[], None] | None = None
 
+    def managed(self, effects):
+        """Stop the consumer before releasing its leases, including after partial startup."""
+        fence = self.close
+        def close():
+            nonlocal fence
+            if fence is not None:
+                if fence() is not None:
+                    raise RuntimeError("close must return None after safe release")
+                fence = None
+            effects.close()
+        return Bound(self.value, close, self.start)
+
 
 @dataclass(frozen=True)
 class ServiceRef:
@@ -195,6 +221,7 @@ class ServiceRef:
     provider_id: str
     instance_id: str
     consumer_instance: str | None = None
+    consumer_id: str | None = None
 
     def get(self):
         runtime = self.runtime
@@ -202,12 +229,30 @@ class ServiceRef:
         if (runtime._instances.get(self.provider_id) != self.instance_id
                 or self.provider_id not in runtime._active):
             raise RuntimeError(f"stale service reference: {self.contract}")
-        if self.consumer_instance is not None and runtime._constructing == self.consumer_instance:
-            return runtime._values[self.contract]
+        if self.consumer_instance is not None:
+            if runtime._instances.get(self.consumer_id) != self.consumer_instance:
+                raise RuntimeError(f"stale service reference: consumer {self.consumer_id}")
+            if runtime._constructing == self.consumer_instance or (
+                    runtime._verifying and self.consumer_id in runtime._active):
+                return runtime._values[self.contract]
         return runtime.get(self.contract)
 
     def __call__(self, *args, **kwargs):
         return self.get()(*args, **kwargs)
+
+
+class DecisionUncertain(RuntimeError):
+    """The owner may have committed. Never rebind the old resources on this signal."""
+
+
+@dataclass(frozen=True)
+class PreparedAtoms:
+    """Single-use owner-local ticket. Preparation never runs provider code."""
+    base: Plan
+    epoch: int
+    target: Plan
+    factories: MappingProxyType
+    affected: frozenset[str]
 
 
 class Bindings:
@@ -226,11 +271,13 @@ class Bindings:
         self._instances = {}
         self._dependency_instances = {}
         self._changing = False
+        self._prepared = None
         self._disposed = set()
         self._owned = []
         self._values = {}
         self._contexts = {}
         self._constructing = None
+        self._verifying = False
         from nanoxpu.context import RuntimeFlags, ResourceLeases
         self.config_store = config_store
         self.flags = flags if flags is not None else RuntimeFlags()
@@ -271,7 +318,7 @@ class Bindings:
         effects = EffectScope()
         context = UnitContext(atom.id, instance_id, deps_values, config_store=self.config_store,
                               flags=self.flags, resources=self.resources, effects=effects,
-                              reference_factory=lambda c: ServiceRef(self, c, providers[c], instances[c], instance_id))
+                              reference_factory=lambda c: ServiceRef(self, c, providers[c], instances[c], instance_id, atom.id))
         self._contexts[atom.id] = context
         # Own the effect scope before executing factory code. If construction
         # raises after registering callbacks/leases, close() still sees them.
@@ -284,12 +331,7 @@ class Bindings:
             if not isinstance(resource, Bound):
                 raise TypeError(f"{atom.id}: factory must return Bound")
 
-            def close():
-                effects.close()
-                if resource.close is not None and resource.close() is not None:
-                    raise RuntimeError("close must return None after safe release")
-
-            owned = Bound(resource.value, close, resource.start)
+            owned = resource.managed(effects)
             self._owned[-1] = (atom, owned)
             if owned.start is not None:
                 owned.start()
@@ -316,18 +358,9 @@ class Bindings:
                 self._values.pop(contract, None)
             return
 
-    def apply(self, target: Plan, *, base_identity: str, replacements, quiesce,
-              verify, rebuild_empty_state=(), before_commit=lambda: None, base_epoch=None):
-        """Owner-local transaction with explicit quiescence and trusted factories.
-
-        Only unaffected atoms are retained. Affected state is rejected unless
-        explicitly declared empty/reconstructible by the caller. Rollback
-        reconstructs the old affected atoms, not their prior mutable contents.
-        If cleanup or rollback fails, leave ready false and retain owned handles.
-        No source imports, device quiescence inference or distributed commit.
-        """
+    def prepare(self, target: Plan, *, base_identity: str, replacements, rebuild_empty_state=(), base_epoch=None):
         self._check_owner()
-        if not self.ready or self.closed or self._changing:
+        if not self.ready or self.closed or self._changing or self._prepared is not None:
             raise RuntimeError("atom runtime unavailable for change")
         old, old_factories = self.plan, self.factories
         if base_identity != old.identity:
@@ -336,20 +369,43 @@ class Bindings:
             raise ValueError("stale atom epoch")
         if resolve(target.atoms, target.capabilities) != target:
             raise ValueError("apply requires a resolved plan")
-        impact = change_plan(old, target)
+        impact = change_plan(old, target, rebuild_empty_state=rebuild_empty_state)
         affected = set(impact["affected_atoms"])
         direct = set(impact["changed_atoms"])
         next_ids = {a.id for a in target.atoms}
         replacements = dict(replacements)
-        if set(replacements) != direct & next_ids:
+        if set(replacements) != direct & next_ids or not all(map(callable, replacements.values())):
             raise ValueError("replacement factories must match changed target atoms")
-        allowed = set(rebuild_empty_state)
-        state_changes = {a.id for a in old.atoms + target.atoms if a.kind == "state" and a.id in affected}
-        if not state_changes <= allowed:
-            raise ValueError("affected state requires explicit empty rebuild authorization")
+        owners = {a.id: (a.kind, a.owner) for a in old.atoms if a.kind != "logic"}
+        if (old.capabilities != target.capabilities or
+                owners != {a.id: (a.kind, a.owner) for a in target.atoms if a.kind != "logic"} or
+                any(v["action"] == "restart" for v in impact["state_actions"].values())):
+            raise ValueError("affected state requires restart or compatible empty rebuild authorization")
+        next_factories = {key: replacements[key] if key in replacements else old_factories[key] for key in next_ids}
+        self._prepared = PreparedAtoms(old, self.epoch, target, MappingProxyType(next_factories), frozenset(affected))
+        return self._prepared
+
+    def _consume(self, prepared):
+        self._check_owner()
+        if prepared is None or prepared is not self._prepared:
+            raise ValueError("stale or foreign atom preparation")
+        self._prepared = None
+
+    def abort(self, prepared):
+        self._consume(prepared)
+
+    def execute(self, prepared, *, quiesce, verify, before_commit=lambda: None):
+        """Only execution may fence, unload or verify. An uncertain close retains its owners."""
+        self._consume(prepared)
+        old, old_factories = self.plan, self.factories
+        if not self.ready or old is not prepared.base or prepared.epoch != self.epoch:
+            raise ValueError("atom preparation no longer matches the runtime")
+        target, affected = prepared.target, prepared.affected
+        impact = change_plan(old, target, rebuild_empty_state=affected)
         if not affected:
             return impact
-        next_factories = {key: replacements[key] if key in replacements else old_factories[key] for key in next_ids}
+        if not all(map(callable, (quiesce, verify, before_commit))):
+            raise TypeError("quiescence, verifier and commit callbacks required")
         self._changing = True
         try:
             if quiesce() is not True:
@@ -360,14 +416,21 @@ class Bindings:
                 if atom.id in affected:
                     self._unload(atom.id)
             self.plan = target
-            self.factories = MappingProxyType(next_factories)
+            self.factories = prepared.factories
             try:
                 for atom in target.atoms:
                     if atom.id in affected:
                         self._load(atom)
-                if verify(MappingProxyType(dict(self._values))) is not True:
-                    raise ValueError("candidate atom verification failed")
+                self._verifying = True
+                try:
+                    if verify(MappingProxyType(dict(self._values))) is not True:
+                        raise ValueError("candidate atom verification failed")
+                finally:
+                    self._verifying = False
                 before_commit()
+            except DecisionUncertain:
+                # No admission, rollback or release without a known decision.
+                raise
             except BaseException:
                 # Do not reinstall the old graph unless all candidate users are fenced.
                 for atom in reversed(target.atoms):
@@ -386,6 +449,12 @@ class Bindings:
         finally:
             self._changing = False
 
+    def apply(self, target: Plan, *, base_identity: str, replacements, quiesce,
+              verify, rebuild_empty_state=(), before_commit=lambda: None, base_epoch=None):
+        prepared = self.prepare(target, base_identity=base_identity, replacements=replacements,
+                                rebuild_empty_state=rebuild_empty_state, base_epoch=base_epoch)
+        return self.execute(prepared, quiesce=quiesce, verify=verify, before_commit=before_commit)
+
     def get(self, contract):
         self._check_owner()
         if not self.ready or self._changing:
@@ -397,7 +466,7 @@ class Bindings:
         self._check_owner()
         atom = next(a for a in self.plan.atoms if a.id == atom_id)
         providers = {c: a.id for a in self.plan.atoms for c in a.provides}
-        address_ids = tuple(providers[c] for c in atom.by_address)
+        captured_ids = (atom.id, *(providers[c] for c in atom.by_address + atom.by_value))
         address_values = tuple(self._values[c] for c in atom.by_address)
         value_values = tuple(self._values[c] for c in atom.by_value)
 
@@ -414,13 +483,14 @@ class Bindings:
             return capture()
 
         def signature():
-            return (tuple(self._instances.get(i) for i in address_ids),
+            return (tuple(self._instances.get(i) for i in captured_ids),
                     tuple(storage_token(value) for value in address_values),
                     tuple(value_token(value) for value in value_values))
 
         captured = signature()
         def check():
-            if signature() != captured:
+            self._check_owner()
+            if captured[0] != tuple(self._instances.get(i) for i in captured_ids) or signature() != captured:
                 raise RuntimeError("stale artifact capture; rebuild before replay")
         return check
 
@@ -441,6 +511,7 @@ class Bindings:
             rows.append({"id": atom.id, "kind": atom.kind, "impl": atom.impl,
                          "provides": atom.provides, "requires": atom.requires, "status": status,
                          "instance_id": self._instances.get(atom.id),
+                         **(self._contexts[atom.id].snapshot() if atom.id in self._contexts else {}),
                          "dependency_instances": dict(self._dependency_instances.get(atom.id, {}))})
         return {"instance_id": self.instance_id, "plan_identity": self.plan.identity, "epoch": self.epoch,
                 "ready": self.ready, "closed": self.closed, "atoms": rows}
@@ -449,6 +520,7 @@ class Bindings:
         self._check_owner()
         if self._changing:
             raise RuntimeError("cannot close during atom apply")
+        self._prepared = None
         self.ready = False
         # Apply can retain an atom while rebuilding its startup-only predecessor.
         # Use resolved dependency order, not insertion order, when closing.
