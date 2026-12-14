@@ -100,12 +100,12 @@ class ConfigStore:
                 raise TypeError(f"invalid initial value for {k}")
         self.runtime_reads, self.startup_reads, self.plan_reads = {}, {}, {}
         self.hooks, self.staged = {}, {}
-        self.failed = False
+        self.failed = self.committing = False
 
-    def _check(self):
+    def _check(self, *, disposing=False):
         if get_ident() != self.owner:
             raise ContextError("config store belongs to its owner thread")
-        if self.failed:
+        if self.failed and not disposing:
             raise ContextError("config store is poisoned; restart required")
 
     def read(self, key, *, reader, instance, phase="runtime", plan_id=None):
@@ -118,6 +118,8 @@ class ConfigStore:
         value = self.values[key]
         record = ConfigRead(key, reader, instance, phase, _hash(value), plan_id)
         identity = (key, reader, instance)
+        if (identity not in self.runtime_reads and identity not in self.startup_reads) or phase == "plan_build":
+            self.staged.clear()
         if phase == "runtime":
             self.runtime_reads.setdefault(identity, record)
         elif phase == "startup":
@@ -139,9 +141,14 @@ class ConfigStore:
         if identity in hooks:
             raise ValueError("duplicate config hook")
         hooks[identity] = handler
+        self.staged.clear()
 
         def unregister():
+            self._check(disposing=True)
             current = self.hooks.get(key, {})
+            if current.get(identity) is not handler:
+                return
+            self.staged.clear()
             current.pop(identity, None)
             if not current:
                 self.hooks.pop(key, None)
@@ -167,6 +174,8 @@ class ConfigStore:
                              for (reader, instance), fn in registered.items())
                 hook_readers = {reader for reader, _ in registered}
                 reload_units.update(set(decl.readers) - hook_readers)
+                reload_units.update(r.reader for r in (*self.runtime_reads.values(), *self.startup_reads.values())
+                                    if r.key == key and (r.reader, r.instance) not in registered)
             elif decl.binding == "plan":
                 plans = {pid for pid, reads in self.plan_reads.items() if any(r.key == key for r in reads)}
                 rebuild_plans.update(plans or decl.readers)
@@ -186,6 +195,8 @@ class ConfigStore:
 
     def commit(self, candidate, *, apply=None):
         self._check()
+        if self.committing:
+            raise ContextError("nested config commit")
         if (candidate.store != self.instance or self.staged.get(candidate.token) is not candidate
                 or candidate.epoch != self.epoch):
             raise ValueError("stale or foreign config candidate")
@@ -197,6 +208,7 @@ class ConfigStore:
             raise ContextError("config change requires Unit/plan actions")
         undo_actions, called = None, []
         old = {k: self.values[k] for k in candidate.changes}
+        self.committing = True
         try:
             if actions:
                 result = apply(candidate)
@@ -225,7 +237,10 @@ class ConfigStore:
                 self.failed = True
                 raise ContextError("config rollback failed; restart required") from failures[0]
             raise
+        finally:
+            self.committing = False
         self.values.update(candidate.changes)
+        self.staged.clear()
         self.epoch += 1
         return ConfigCommit(self.epoch, candidate.changes,
             tuple((k, r) for k, r, _, _ in called), candidate.reload_units,
@@ -245,11 +260,13 @@ class ConfigStore:
                 "plan_build": {key: tuple(asdict(r) for r in reads)
                                for key, reads in self.plan_reads.items()}}
 
-    def audit_reader(self, reader):
+    def audit_reader(self, reader, instance=None):
         self._check()
         declared = {k for k, d in self.declarations.items() if reader in d.readers}
-        observed = {r.key for r in (*self.runtime_reads.values(), *self.startup_reads.values()) if r.reader == reader}
-        observed.update(r.key for rs in self.plan_reads.values() for r in rs if r.reader == reader)
+        def match(r):
+            return r.reader == reader and (instance is None or r.instance == instance)
+        observed = {r.key for r in (*self.runtime_reads.values(), *self.startup_reads.values()) if match(r)}
+        observed.update(r.key for rs in self.plan_reads.values() for r in rs if match(r))
         return {"reader": reader, "unused": sorted(declared - observed), "observed": sorted(observed)}
 
     def forget_instance(self, reader, instance):
@@ -259,7 +276,7 @@ class ConfigStore:
         this instance. Invalidate them conservatively rather than committing stale
         work after a Unit reload.
         """
-        self._check()
+        self._check(disposing=True)
         if not isinstance(reader, str) or not reader or not isinstance(instance, str) or not instance:
             raise ValueError("reader and instance are required")
         removed = False
@@ -395,10 +412,12 @@ class ResourceLeases:
         if owner in lease["holders"]:
             raise ValueError("duplicate stream lease")
         lease["holders"].add(owner)
+        released = False
         def release():
+            nonlocal released
             self._check()
             current = self.streams.get(key)
-            if current is None or owner not in current["holders"]:
+            if released or current is not lease or owner not in current["holders"]:
                 return
             if len(current["holders"]) == 1:
                 close = getattr(current["value"], "close", None)
@@ -407,6 +426,7 @@ class ResourceLeases:
                 del self.streams[key]
             else:
                 current["holders"].remove(owner)
+            released = True
         return lease["value"], release
 
     def lease_buffer(self, owner, name, factory):
@@ -415,15 +435,18 @@ class ResourceLeases:
         if key in self.buffers:
             raise ValueError("duplicate buffer lease")
         self.buffers[key] = factory()
+        released = False
         def release():
+            nonlocal released
             self._check()
-            if key not in self.buffers:
+            if released or key not in self.buffers:
                 return
             value = self.buffers[key]
             close = getattr(value, "close", None)
             if callable(close) and close() is not None:
                 raise ContextError("buffer lease release not confirmed")
             del self.buffers[key]
+            released = True
         return self.buffers[key], release
 
     def held_by(self, owner):
@@ -454,6 +477,11 @@ class UnitContext:
     def activate(self):
         self._check()
         self.phase, self.plan_id = "runtime", None
+
+    def snapshot(self):
+        return {"leases": self.resources.held_by(self.instance),
+                "flags": sorted(k for k, (owner, _) in self.flags.flags.overrides.items() if owner == self.instance),
+                "config": self.store.audit_reader(self.unit_id, self.instance) if self.store else None}
 
     def config(self, key):
         self._check()

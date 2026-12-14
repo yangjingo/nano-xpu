@@ -489,6 +489,7 @@ class Bindings:
             rows.append({"id": atom.id, "kind": atom.kind, "impl": atom.impl,
                          "provides": atom.provides, "requires": atom.requires, "status": status,
                          "instance_id": self._instances.get(atom.id),
+                         **(self._contexts[atom.id].snapshot() if atom.id in self._contexts else {}),
                          "dependency_instances": dict(self._dependency_instances.get(atom.id, {}))})
         return {"instance_id": self.instance_id, "plan_identity": self.plan.identity, "epoch": self.epoch,
                 "ready": self.ready, "closed": self.closed, "atoms": rows}

@@ -179,6 +179,61 @@ def test_all_units_share_one_runtime_flag_namespace():
     assert not runtime.flags.snapshot()
 
 
+def test_old_release_cannot_free_reacquired_buffer_or_shared_stream():
+    leases = ResourceLeases(lambda _: object())
+    _, shared = leases.lease_stream("peer", "compute")
+    _, old = leases.lease_stream("a", "compute")
+    _, first = leases.lease_buffer("a", "cache", object)
+    old()
+    first()
+    _, new = leases.lease_stream("a", "compute")
+    _, second = leases.lease_buffer("a", "cache", object)
+    old()
+    first()
+    shared()
+    assert leases.held_by("a") == ["buffer:cache", "stream:compute@0"]
+    new()
+    second()
+    assert not leases.streams and not leases.buffers
+
+
+def test_live_hooks_must_cover_every_observed_instance_including_late_readers():
+    store = ConfigStore(declarations())
+    called = []
+    store.read("limit", reader="scheduler", instance="a")
+    remove = store.on_config("limit", reader="scheduler", instance="a", handler=called.append)
+    candidate = store.stage({"limit": 2}, base_epoch=0)
+    store.read("limit", reader="scheduler", instance="b")
+    with pytest.raises(ValueError, match="stale"):
+        store.commit(candidate)
+    with pytest.raises(RuntimeError, match="split live"):
+        store.stage({"limit": 2}, base_epoch=0)
+    store.on_config("limit", reader="scheduler", instance="b", handler=called.append)
+    candidate = store.stage({"limit": 2}, base_epoch=0)
+    remove()
+    with pytest.raises(ValueError, match="stale"):
+        store.commit(candidate)
+    assert not called and store.values["limit"] == 8
+
+
+def test_config_rollback_failure_blocks_use_but_allows_disposal():
+    store = ConfigStore(declarations())
+    atom = Atom("scheduler", "logic", "scheduler", ("scheduler@1",))
+    def build(deps):
+        deps.context.config("limit")
+        def broken(_):
+            raise RuntimeError("unrecoverable")
+        deps.context.on_config("limit", broken)
+        return Bound(object())
+    runtime = Bindings(resolve((atom,)), {"scheduler": build}, config_store=store).start()
+    with pytest.raises(RuntimeError, match="rollback failed"):
+        store.commit(store.stage({"limit": 2}, base_epoch=0))
+    with pytest.raises(RuntimeError, match="poisoned"):
+        store.inspect()
+    runtime.close()
+    assert not store.hooks and not store.startup_reads
+
+
 def test_candidate_flags_cannot_escape_rollback_or_replace_another_writer():
     from dataclasses import replace
     original = Atom("op", "logic", "old", ("op@1",))

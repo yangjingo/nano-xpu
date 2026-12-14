@@ -242,6 +242,7 @@ class UnitRuntime:
             rows.append({"id": atom.id, "kind": atom.kind, "impl": atom.impl,
                          "provides": atom.provides, "requires": atom.requires, "status": self.states[atom.id],
                          "instance_id": self.instances.get(atom.id),
+                         **(self.contexts[atom.id].snapshot() if atom.id in self.contexts else {}),
                          "dependency_instances": {c: self.instances.get(self.providers.get(c))
                                                   for c in atom.requires if c not in atom.startup_only and c not in atom.by_value}})
         return {**result, "instance_id": self.instance_id, "plan_identity": plan.identity, "atoms": rows,
