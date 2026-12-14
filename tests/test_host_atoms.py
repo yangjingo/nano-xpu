@@ -13,6 +13,8 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
     calls = []
 
     class Runner:
+        block_close = False
+
         def __init__(self, config, rank, events, **options):
             assert options["selected_plan"].identity == selected.identity
             assert options["providers"][0].atom == alternate
@@ -23,6 +25,9 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
             self.step_epoch = StepEpoch(config.engine_generation, 0)
 
         def call(self, name, *args):
+            if name == "exit" and self.block_close:
+                self.block_close = False
+                raise RuntimeError("worker still in use")
             calls.append(name)
             if name == "run":
                 self.step_epoch.next().require(args[2])
@@ -145,8 +150,18 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         with pytest.raises(RuntimeError, match="step epoch mismatch"):
             llm.apply_scheduler_profile("fcfs", base_identity=llm.scheduler.atom_plan.identity)
         assert not llm.apply_healthy()
+        llm.model_runner.block_close = True
+        with pytest.raises(RuntimeError, match="still in use"):
+            llm.exit()
+        assert not llm._closed and not llm.host_atoms.closed and llm.model_runner is not None
+        states = {a["id"]: a["status"] for a in llm.host_atoms.snapshot()["atoms"]}
+        assert states["host_runner"] == states["host_workers"] == "CLEANUP_REQUIRED"
+        assert states["host_step"] == "DISPOSED"
+        with pytest.raises(RuntimeError, match="admission is closed"):
+            llm.add_request("closed", SamplingParams(max_tokens=1))
     finally:
         llm.exit()
+    llm.exit()
     assert calls == [("start", 0), "apply", "run", "run", "exit"]
     assert llm.host_atoms.closed and not llm.workers.processes
 

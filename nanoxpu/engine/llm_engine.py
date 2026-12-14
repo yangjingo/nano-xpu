@@ -230,6 +230,7 @@ class LLMEngine:
                     conn.close()
             raise
         self._closed = False
+        self._closing = False
         self._applying = False
         self._in_step = False
         self._execution_failed = False
@@ -239,20 +240,28 @@ class LLMEngine:
     def exit(self):
         if self._closed:
             return
-        if self._applying or self._in_step:
+        self.host_atoms._check_owner()
+        if self._applying or self._in_step or self._closing:
             raise RuntimeError("host is executing a step or change")
-        self._closed = True
+        self._closing = self._execution_failed = True
         self._prepared = None
-        atexit.unregister(self.exit)
         try:
             self.host_atoms.close()
             self.host_step = None
             self.model_runner = None
-        finally:
-            if not self.host_atoms.closed:
+            self._closed = True
+            atexit.unregister(self.exit)
+        except BaseException:
+            if self.change_peers:
+                # Never redispatch a collective exit to a partially stopped group.
+                atexit.unregister(self.exit)
                 self.workers.stop(timeout=5, graceful=True)
                 for conn in self.change_peers:
                     conn.close()
+            else:
+                # The single owner can retry only the unfinished close operations.
+                self._closing = False
+            raise
 
     def _checked_group(self):
         step = self.scheduler.step_epoch
