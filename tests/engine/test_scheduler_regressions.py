@@ -140,3 +140,22 @@ def test_rejected_allocation_does_not_mutate_block_ownership():
     assert list(blocks.free_block_ids) == [0, 1]
     assert not blocks.used_block_ids
     assert not seq.block_table
+
+
+def test_prefill_preview_observes_both_idle_eviction_and_shared_prefix():
+    blocks = BlockManager(4, 4)
+    initial = Sequence(list(range(8)))
+    blocks.allocate(initial, 0)
+    initial.num_scheduled_tokens = 8
+    blocks.hash_blocks(initial)
+    blocks.deallocate(initial)
+    first, second = Sequence(list(range(5))), Sequence(list(range(5)))
+    third = Sequence(list(range(8)) + [8])
+    # Both pin page 0, then consume pages 2 and 3. A further two-page
+    # suffix cannot fit; the last free page contains the second prefix.
+    before = tuple(blocks.free_block_ids)
+    assert list(blocks.preview_admissions([first, second, third])) == [(first, 1), (second, 1)]
+    assert tuple(blocks.free_block_ids) == before
+    evict = Sequence([9] * 9)
+    assert list(blocks.preview_admissions([evict, first])) == [(evict, 0)]
+    assert blocks.can_allocate(first) == 1

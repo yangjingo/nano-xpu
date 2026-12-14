@@ -62,22 +62,38 @@ class BlockManager:
         for block in self.blocks:
             block.update(-1, [])
 
-    def can_allocate(self, seq: Sequence) -> int:
+    def _prefix(self, seq, evicted=()):
         h = -1
-        num_cached_blocks = 0
-        num_new_blocks = seq.num_blocks
         for i in range(seq.num_blocks - 1):
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
             block_id = self.hash_to_block_id.get(h, -1)
-            if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
+            if block_id == -1 or block_id in evicted or self.blocks[block_id].token_ids != token_ids:
                 break
-            num_cached_blocks += 1
-            if block_id in self.used_block_ids:
-                num_new_blocks -= 1
-        if len(self.free_block_ids) < num_new_blocks:
-            return -1
-        return num_cached_blocks
+            yield block_id
+
+    def can_allocate(self, seq: Sequence) -> int:
+        prefix = list(self._prefix(seq))
+        needed = seq.num_blocks - sum(i in self.used_block_ids for i in prefix)
+        return len(prefix) if needed <= len(self.free_block_ids) else -1
+
+    def preview_admissions(self, waiting):
+        """Mirror free-list order and prefix eviction without reserving real pages."""
+        pinned, evicted = set(), set()
+        free = (page for page in self.free_block_ids if page not in pinned)
+        for seq in waiting:
+            if seq.block_table:
+                yield seq, None
+                continue
+            prefix = list(self._prefix(seq, evicted))
+            for page in prefix:
+                if page not in self.used_block_ids and page not in pinned:
+                    pinned.add(page)
+            needed = seq.num_blocks - len(prefix)
+            if needed + len(pinned) + len(evicted) > len(self.free_block_ids):
+                return
+            evicted.update(next(free) for _ in range(needed))
+            yield seq, len(prefix)
 
     def allocate(self, seq: Sequence, num_cached_blocks: int):
         assert not seq.block_table

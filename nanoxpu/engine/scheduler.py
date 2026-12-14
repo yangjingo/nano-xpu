@@ -140,64 +140,68 @@ class Scheduler:
         scheduled_seqs = []
         num_batched_tokens = 0
 
-        # prefill
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self.waiting[0]
+        admissions = []
+        for seq, cached in self.block_manager.preview_admissions(self.waiting):
             remaining = self.max_num_batched_tokens - num_batched_tokens
-            if remaining == 0:
-                break
-            if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
-                if num_cached_blocks == -1:
-                    break
-                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
-            else:
-                num_tokens = seq.num_tokens - seq.num_cached_tokens
+            num_tokens = seq.num_tokens - (seq.num_cached_tokens if cached is None else cached * self.block_size)
             try:
-                amount = checked_admission(self.prefill_policy, PrefillSnapshot(remaining, num_tokens, len(scheduled_seqs)))
+                amount = checked_admission(self.prefill_policy, PrefillSnapshot(remaining, num_tokens, len(admissions)))
             except Exception:
-                # No mutation for this admission. Earlier valid admissions in this
-                # batch may exist; never continue a failed candidate.
                 self.policy_failed = True
                 raise
             if amount == 0:
                 break
-            if not seq.block_table:
-                self.block_manager.allocate(seq, num_cached_blocks)
+            admissions.append((seq, cached, amount))
+            num_batched_tokens += amount
+            if amount < num_tokens or amount == remaining or len(admissions) == self.max_num_seqs:
+                break
+
+        for seq, cached, amount in admissions:
+            if cached is not None:
+                self.block_manager.allocate(seq, cached)
             seq.num_scheduled_tokens = amount
-            num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
             scheduled_seqs.append(seq)
-            if seq.num_cached_tokens + amount < seq.num_tokens:
-                # Custom policies may cap a chunk below the remaining budget.
-                # A partially processed head must not be scheduled again in this step.
-                break
 
         if scheduled_seqs:
             return scheduled_seqs, True
 
-        # decode
-        while self.running and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self._select(self.running)
-            self.running.remove(seq)
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    victim = self._select(self.running, preempt=True)
-                    self.running.remove(victim)
-                    self.preempt(victim)
-                else:
-                    self.preempt(seq)
-                    break
-            else:
-                seq.num_scheduled_tokens = 1
-                seq.is_prefill = False
-                self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq)
-        assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs))
+        # Validate the whole decode batch before touching queues or KV. A shared
+        # page gives us capacity only when the last planned owner releases it.
+        remaining = list(self.running)
+        victims, released = [], {}
+        free = len(self.block_manager.free_block_ids)
+        while remaining and len(scheduled_seqs) < self.max_num_seqs:
+            seq = self._select(remaining)
+            remaining.remove(seq)
+            needed = max(0, seq.num_blocks - len(seq.block_table))
+            while free < needed and remaining:
+                victim = self._select(remaining, preempt=True)
+                remaining.remove(victim)
+                victims.append(victim)
+                for page in victim.block_table:
+                    released[page] = released.get(page, 0) + 1
+                    if released[page] == self.block_manager.blocks[page].ref_count:
+                        free += 1
+            if free < needed:
+                victims.append(seq)
+                break
+            free -= needed
+            scheduled_seqs.append(seq)
+        if not scheduled_seqs:
+            raise RuntimeError("insufficient KV capacity for decode")
+        for victim in victims:
+            self.preempt(victim)
+        for seq in scheduled_seqs:
+            seq.num_scheduled_tokens = 1
+            seq.is_prefill = False
+            self.block_manager.may_append(seq)
+        self.running.clear()
+        self.running.extend(scheduled_seqs)
+        self.running.extend(remaining)
         return scheduled_seqs, False
 
     def _select(self, candidates, *, preempt=False):
