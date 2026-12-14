@@ -248,8 +248,10 @@ profile and localhost SSH. Both verify checkout and model provenance.
 After `serve status` reports readiness, both JSON and SSE curl requests go through the returned
 Router URL. The test checks the text and generated token count against the
 HF-verified reference. It checks the streamed text, finish reason and final
-`[DONE]` marker, calls `serve down`, and verifies both roles stopped and
-both HTTP ports closed.
+`[DONE]` marker. After inference it drains the recorded generation twice
+under the same transaction, requiring an identical receipt, HTTP 200 on
+`/health` and HTTP 503 on both `/ready` and new worker requests. It then
+calls `serve down` and verifies both roles stopped and both HTTP ports closed.
 The run publishes `real-cpu-serve.xml` and a `real-serve-report.json` for each entry point.
 See the [serve and curl example](../examples/server.md#qwen3-cpu-启动与请求).
 
@@ -453,3 +455,38 @@ Worker 的事务、实例和代次，超时保留原组与账本。原请求自�
 计时三次。4 组调度配置和 3 个 GQA 实现均逐 token 一致。调度组选择 greedy、并发上限 2，
 源码组选择内置 GQA。两组选中项均通过独立进程冷验。没有修改默认配置或部署候选。
 本次未执行外部 Agent 自主生成多轮代码、Linux Router/SSH 集成、真实多机恢复及设备 Gate。
+
+<a id="cpu-p0"></a>
+
+## CPU P0：调度、变更与接管
+
+**可替换的对象是已注册并保持原接口的实现。改动它所在的文件时，要另外检查所有使用该文件的组件。**
+例如 `nano-xpu inspect contracts --scope worker/cpu/tp1 --unit cpu_gqa` 中，
+`source_impact` 描述源码改动；`registered_replacement` 描述单个实现的替换。
+这两个字段都不证明线上有可用的状态。实际执行前要在所属线程上调用
+`LLM.prepare_change`，随后只调用一次 `execute_change` 或 `abort_change`。
+期间执行过新的一步、配置变更、实例或工厂变化都会使准备失效。此 API 不接收任意远程代码。
+
+| 验收对象 | 测试及判定 |
+| --- | --- |
+| Scheduler | `tests/engine/test_atom_scheduler.py`、`test_scheduler_regressions.py`：整批验证 prefill、decode 与抢占。检查等待队列、运行队列、前缀索引、空闲顺序、共享块引用，以及小批量下的调度上限。 |
+| R1–R4 契约 | `tests/test_component_matrix.py`：16 个作用域、65 份声明、127 个位置。用模拟资源检查初始化失败、清理与重新构造。31 个空载替换和 4 个策略重绑还验证拒绝、恢复和成功提交；44 个执行组重启和 48 个冷重启要求重新分配资源。没有在 CUDA 或 P/D 硬件上执行这张表。 |
+| CPU 组件 | `tests/manual/cpu_slots.py`：逐个替换 FFN、Batch、GQA、Dense、Pointwise、Sampler、ModelExecution、Step。记录实际调用，验证拒绝后、提交后和恢复基线后的 token，核对权重和 KV 地址。Warmup 从新进程启动时执行；另测 HostStep 和 Decode。探针转调用原实现，不是外部 Agent 生成的独立算子。 |
+| R5 接管 | `tests/manual/real_cpu.py`：生成 8 步后，在决定落盘前、Abort 或 Commit 落盘后分别让进程退出。错误 KV 容量必须被拒绝；新一代从 step 0 启动，前两种恢复基线，后一种恢复候选。用 HF 参考检查输出，并核对启动容量 2、有效并发数 1。 |
+| 排空 | `tests/manual/cpu_drain.py`：真实 CPU 引擎在第一个 step 后等待测试信号，忙时默认拒绝；wait 保留旧请求，force 在步边界中止。检查持久回执、排空时的新请求、完成后 KV 归还和再次推理。部署侧 `tests/deployment/test_evolution.py` 注入回执与账本错误，缺证据不得停止原组。 |
+
+复验命令见[真实模型 CPU](#real-qwen3-cpu-acceptance)和 [CI 指南](ci.md)。
+本地报告中，`component_probes`、`active_drain`、`coordinator_takeover`、
+`abort_recovery` 和 `cold_verification` 分别记录以上结果。Linux CI 在
+`tests/integration/real_cpu_serve.py` 中另跑两种公开启动方式，产物见
+`real-cpu-serve.xml` 和两个 `real-serve-report.json`。
+单机 localhost SSH 不能证明跨机恢复。真实多轮 Agent 对照与任务扩展按
+[R6.4、R6.5](roadmap.md#r6cpu-上的多轮代码实验)另行验收。
+
+2026-12-14 本地分阶段记录：`cd4d31282982255ce821e69a9d42f35c0ac50347`
+在 Windows x64 / Python 3.12.13 / PyTorch 2.7.1+cpu / Transformers 4.57.6、
+4 线程、FP32 greedy 上通过 706 项 CPU 回归及上述固定 Qwen3-0.6B 的
+8 个 Worker 组件探针、3 个崩溃点和独立冷验。长输入的 prefill 分块为
+128、128、76；复用前缀后只处理 76。HTTP 和 8 段 SSE 文本一致。
+该提交尚不含在途请求探针与后续小预算修复。本机使用 regex 2026.5.9 和
+MarkupSafe 3.0.4，非 Linux 锁定环境。最终提交按 PR 的 CI 和 JUnit 制品单独核验。

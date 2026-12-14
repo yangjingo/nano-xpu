@@ -10,6 +10,8 @@
 | `nanoxpu/engine/` | `tests/engine/` | Scheduler、阶段执行、实例与子进程生命周期 |
 | `nanoxpu/deployment/` | `tests/deployment/` | 配置规划、Controller、helper/supervisor、ledger |
 | `nanoxpu/kv/` | `tests/kv/` | 描述符、lease、预算与回收协议 |
+| 组合与事务 | `tests/test_component_matrix.py`、`test_host_atoms.py`、`test_worker_apply.py` | 全部声明位置的模拟替换与重启、执行步、准备失效和回滚 |
+| Qwen3 CPU | `tests/manual/real_cpu.py`、`cpu_slots.py`、`cpu_drain.py` | 固定权重、独立 HF 参考、真实组件调用、在途请求排空与进程接管；[复验方法](../docs/testing.md#cpu-p0) |
 | 多个模块协作 | `tests/integration/` | 真实 Linux SSH、固定源码 router、HTTP StageEngine |
 | 无生产对应模块 | `tests/helpers/` | 共享测试数据、CPU model/connector、HTTP/进程夹具与测试 worker |
 
@@ -26,7 +28,7 @@ python -m pytest -q tests --ignore=tests/integration --strict-markers
 python -m pytest -q tests/integration --strict-markers
 ```
 
-CI 的 `cpu` 和 `cpu-integration` 分别完整执行这两个互不重叠的范围，`ci-gate` 要求两者及 static 全部成功。缺少 Linux/router/SSH 前置时明确失败，不用 skip 得到绿色结果。直接 `pytest tests` 会包含所有集成用例，因此普通 CPU 开发环境应使用上面的第一条命令。
+CI 的 `cpu` 和 `cpu-integration` 分别完整执行这两个互不重叠的范围，`ci-gate` 要求两者及 `static`、`cpu-model` 全部成功。缺少 Linux/router/SSH 前置时明确失败，不用 skip 得到绿色结果。直接 `pytest tests` 会包含常规集成用例，因此普通 CPU 开发环境应使用上面的第一条命令。`tests/integration/real_cpu_serve.py` 由 CI 在准备好真实模型、Router 和 SSH 后单独指定运行。
 
 ## 借鉴依据与边界
 
