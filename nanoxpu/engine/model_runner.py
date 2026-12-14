@@ -310,27 +310,31 @@ class ModelRunner:
         self.platform_atoms._check_owner()
         if base_identity != self.platform_atoms.plan.identity:
             raise ValueError("stale atom plan identity")
-        select_factories(self.default_plan, self.default_factories,
-                         selected=target, alternatives=self.providers)
+        self.change_factories(target, self.providers)
         return self._change_impact(target)
 
     def _change_impact(self, target):
         return worker_change(self.platform_atoms.plan, target, tp=self.world_size > 1)
+
+    def change_factories(self, target, providers):
+        self.platform_atoms._check_owner()
+        _, factories = select_factories(self.default_plan, self.default_factories, selected=target, alternatives=providers)
+        for atom in target.atoms:
+            factory = factories[atom.id]
+            if isinstance(factory, SnapshotFactory):
+                factory.verified_code()
+                factory.check_boundary(atom)
+        return factories
 
     def _prepare_change(self, target, base, providers, empty, epoch):
         runtime = self.platform_atoms
         runtime._check_owner()
         if not self.apply_healthy(base) or empty() is not True:
             return False
-        _, factories = select_factories(self.default_plan, self.default_factories, selected=target, alternatives=providers)
+        factories = self.change_factories(target, providers)
         impact = self._change_impact(target)
         if impact["action"] != "empty_apply":
             return False
-        for atom in target.atoms:
-            factory = factories[atom.id]
-            if isinstance(factory, SnapshotFactory):
-                factory.verified_code()
-                factory.check_boundary(atom)
         replacements = {key: factories[key] for key in impact["changed_atoms"]}
         ticket = runtime.prepare(target, base_identity=base, replacements=replacements,
                                  rebuild_empty_state=("physical_kv",), base_epoch=epoch)

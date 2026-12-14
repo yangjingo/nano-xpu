@@ -262,6 +262,8 @@ class LLMEngine:
         for rank, report in enumerate(reports):
             if type(report.get("rank")) is not int or report["rank"] != rank:
                 raise RuntimeError("unexpected execution rank")
+            if report.get("ready") is not True or report.get("change_failed") is not False:
+                raise RuntimeError("execution rank is not healthy")
             step.require(StepEpoch(report["generation"], report["completed_steps"]))
         return reports
 
@@ -307,6 +309,15 @@ class LLMEngine:
                       tuple(a["instance_id"] for a in scope["atoms"]))
                      for scope in (snap["host"], snap["scheduler"], *snap["workers"]))
 
+    def _change_factories(self, scope, target):
+        if scope == "scheduler":
+            return {}
+        if scope == "worker":
+            runner = self.model_runner
+            return runner.change_factories(target, runner.providers)
+        return select_factories(self.host_default_plan, self.host_factories,
+                                selected=target, alternatives=self.host_providers)[1]
+
     def prepare_change(self, scope, target, *, base_identity, verify=None, base_epoch=None, base_trial=None):
         """Inspect one trusted change without unloading Units or opening a rank transaction."""
         self._require_serving()
@@ -333,8 +344,6 @@ class LLMEngine:
             if impact.get("action") == "restart_group":
                 raise ValueError("use prepare_worker_restart for this change")
         elif scope == "host":
-            select_factories(self.host_default_plan, self.host_factories,
-                             selected=target, alternatives=self.host_providers)
             impact = change_plan(runtime.plan, target)
             if set(impact["affected_atoms"]) - {"host_step"}:
                 raise ValueError("host ownership or scheduler changes require their own lifecycle transaction")
@@ -344,25 +353,28 @@ class LLMEngine:
             raise ValueError("stale trial identity")
         ticket = PreparedChange(scope, target, base_identity, runtime.epoch, self.scheduler.step_epoch,
                                 self.scheduler.context_store.epoch, tuple(impact["affected_atoms"]))
-        self._prepared = ticket, self._change_fence(), verify, base_trial
+        self._prepared = ticket, self._change_fence(), verify, base_trial, self._change_factories(scope, target)
         return ticket
 
     def _take_change(self, ticket):
         self._require_serving()
         if self._prepared is None or self._prepared[0] is not ticket:
             raise ValueError("stale or foreign change preparation")
-        _, fence, verify, base_trial = self._prepared
+        _, fence, verify, base_trial, factories = self._prepared
         self._prepared = None
-        return fence, verify, base_trial
+        return fence, verify, base_trial, factories
 
     def abort_change(self, ticket):
         self._take_change(ticket)
 
     def execute_change(self, ticket):
-        fence, verify, base_trial = self._take_change(ticket)
+        fence, verify, base_trial, factories = self._take_change(ticket)
         if (not self._empty_for_change() or ticket.step != self.scheduler.step_epoch
                 or ticket.config_epoch != self.scheduler.context_store.epoch or fence != self._change_fence()):
             raise RuntimeError("stale change safe point; prepare again")
+        current = self._change_factories(ticket.scope, ticket.target)
+        if any(current[key] is not fn for key, fn in factories.items()):
+            raise RuntimeError("prepared provider changed; prepare again")
         if base_trial is not None and self.trial_record()["identity"] != base_trial:
             raise ValueError("stale trial identity")
         if ticket.scope == "scheduler":

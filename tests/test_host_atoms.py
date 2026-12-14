@@ -16,6 +16,7 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         def __init__(self, config, rank, events, **options):
             assert options["selected_plan"].identity == selected.identity
             assert options["providers"][0].atom == alternate
+            self.providers = options["providers"]
             config.num_kvcache_blocks = 16
             calls.append(("start", rank))
             self.platform_atoms = SimpleNamespace(ready=True, epoch=0, plan=selected)
@@ -31,6 +32,9 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         def plan_change(self, target, base_identity):
             return {"affected_atoms": ["step"]}
 
+        def change_factories(self, target, providers):
+            return {p.atom.id: p.factory for p in providers}
+
         def apply_atoms(self, target, *, base_identity, verify, empty, base_epoch=None):
             assert base_epoch == 0
             assert empty() and verify({})
@@ -39,6 +43,7 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
 
         def inspect_group(self):
             return [{"rank": 0, "generation": self.step_epoch.generation, "completed_steps": self.step_epoch.number,
+                     "ready": True, "change_failed": False,
                      "instance_id": "worker", "epoch": 0, "plan_identity": selected.identity, "atoms": []}]
 
     tokenizer = SimpleNamespace(eos_token_id=-1, encode=lambda prompt: [1, 2],
@@ -87,6 +92,18 @@ def test_host_atom_plan_executes_step_and_closes_owned_runner(tmp_path, monkeypa
         assert llm.apply_scheduler_profile("greedy", base_identity=sched_base)["action"] == "empty_policy_rebind"
         assert llm.scheduler.block_manager is original_blocks
         old_step = llm.host_step.get()
+        for scope, entity, attribute, target, identity in (
+            ("host", llm, "host_providers", selected_host, host_default.identity),
+            ("worker", llm.model_runner, "providers", selected, selected.identity),
+        ):
+            pending = llm.prepare_change(scope, target, base_identity=identity,
+                                         verify=lambda _: pytest.fail("unprepared factory executed"))
+            original = getattr(entity, attribute)
+            setattr(entity, attribute, (replace(original[0], factory=lambda _: pytest.fail("factory swapped")),))
+            with pytest.raises(RuntimeError, match="prepared provider changed"):
+                llm.execute_change(pending)
+            setattr(entity, attribute, original)
+            assert llm.host_step.get() is old_step and llm.apply_healthy()
         assert llm.apply_host_atoms(selected_host, base_identity=host_default.identity, verify=lambda _: True)["action"] == "empty_apply"
         with pytest.raises(RuntimeError, match="stale service reference: consumer"):
             old_step.run()
@@ -197,6 +214,7 @@ def test_host_restart_acceptance_uses_durable_plan_and_real_constructor(tmp_path
                 assert provider.factory.verified_code() is not None
         def inspect_group(self):
             return [{"rank": 0, "generation": self.config.engine_generation, "completed_steps": self.step_epoch.number,
+                     "change_failed": False,
                      "plan_identity": self.plan.identity, "ready": True, "epoch": self.platform_atoms.epoch}]
         def call(self, name, *args):
             if name == "exit":

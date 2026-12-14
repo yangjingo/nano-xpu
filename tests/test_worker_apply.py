@@ -192,6 +192,21 @@ def test_actual_worker_stages_and_commits_local_source_with_journal(tmp_path, mo
     runner.platform_atoms.close()
 
 
+def test_worker_preflight_rejects_edited_snapshot_before_quiescence(tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.setenv("NANO_XPU_STATE_DIR", str(tmp_path / "state"))
+    runner, _, _, events = fixture(monkeypatch)
+    source = tmp_path / "provider.py"
+    source.write_text("from nanoxpu.atoms import Bound\ndef build(deps): return Bound('snapshot')\n")
+    base = runner.platform_atoms.plan.identity
+    target = runner.stage_source("cuda_gqa", source)
+    Path(runner.providers[-1].factory.path).write_text("raise RuntimeError('edited')")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        runner.plan_change(target, base)
+    assert not events and runner.apply_healthy(base)
+    runner.platform_atoms.close()
+
+
 def test_tp_collective_bearing_change_plans_restart_instead_of_unsafe_apply(monkeypatch):
     runner, target, _, _ = fixture(monkeypatch)
     runner.world_size = 2
